@@ -1,0 +1,14 @@
+.codex/
+.vs/
+build/
+out/
+CMakeUserPresets.json
+*.user
+*.suo
+*.pdb
+*.zip
+*.exe
+*.lib
+*.dll
+*.obj
+*.log

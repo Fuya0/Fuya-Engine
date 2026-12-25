@@ -1,0 +1,47 @@
+param([switch]$SkipTests,[switch]$CoreOnly)
+$ErrorActionPreference='Stop'
+$root=Split-Path -Parent $PSScriptRoot
+$work=Join-Path $root '.codex'
+$build=Join-Path $work 'build'
+[void][IO.Directory]::CreateDirectory((Join-Path $work 'tmp'))
+$oldTemp=$env:TEMP
+$oldTmp=$env:TMP
+$env:TMP=$env:TEMP=Join-Path $work 'tmp'
+try {
+    $cmake=(Get-Command cmake.exe -ErrorAction SilentlyContinue).Source
+    if(-not $cmake) {
+        $finder=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $vs=& $finder -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        $cmake=Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+    }
+    $ctest=Join-Path (Split-Path -Parent $cmake) 'ctest.exe'
+    $desktop='ON'
+    if ($CoreOnly) { $desktop='OFF' } else {
+        $deps=Join-Path $work 'deps'
+        [void][IO.Directory]::CreateDirectory($deps)
+        $zip=Join-Path $deps 'SDL3-devel-3.4.22-VC.zip'
+        if(-not (Test-Path -LiteralPath $zip)) {
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-VC.zip' -OutFile $zip
+        }
+        $expected='8e2abf2c6a0d91593b1cc9af6da5368f916da7fc8defae1bb1921247ba30954b'
+        if((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected){throw 'SDL download checksum mismatch'}
+        if(-not (Test-Path -LiteralPath (Join-Path $deps 'SDL3-3.4.22\cmake\SDL3Config.cmake'))) {
+            Expand-Archive -LiteralPath $zip -DestinationPath $deps -Force
+        }
+    }
+    & $cmake -S $root -B $build -G 'Visual Studio 17 2022' -A x64 "-DFUYA_DESKTOP=$desktop" -DBUILD_TESTING=ON
+    if ($LASTEXITCODE) { throw 'Configuration failed' }
+    & $cmake --build $build --config Release --parallel 4
+    if ($LASTEXITCODE) { throw 'Compilation failed' }
+    if (-not $SkipTests) {
+        & $ctest --test-dir $build -C Release --output-on-failure
+        if ($LASTEXITCODE) { throw 'Regression tests failed' }
+    }
+    if(-not $CoreOnly){
+        & $cmake --install $build --config Release --prefix (Join-Path $work 'bin')
+        if ($LASTEXITCODE){ throw 'Packaging failed' }
+    }
+} finally {
+    $env:TEMP=$oldTemp
+    $env:TMP=$oldTmp
+}
