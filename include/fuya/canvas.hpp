@@ -2,6 +2,7 @@
 
 #include "fuya/core.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -17,6 +18,14 @@ struct SpriteRect {
 };
 
 enum class Align { Left, Center, Right };
+
+// An immutable in-memory texture. Change id whenever the data changes.
+// Dimensions of zero indicate encoded PNG, otherwise supply premultiplied BGRA8.
+struct ImageView {
+    std::uint64_t id;
+    std::string_view data;
+    unsigned width{}, height{};
+};
 
 // Single-threaded canvas. Dimensions passed to open/resize are client pixels.
 // Each successful begin() starts in pixel coordinates and requires one end().
@@ -35,6 +44,9 @@ public:
 
     // Replaces the current transform. Screen = logical * scale + offset.
     void transform(float scale, float dx, float dy);
+    // Compose local coordinates with the existing viewport, then restore it.
+    void pushTransform(float x, float y, float degrees = 0, float sx = 1, float sy = 1);
+    void popTransform();
     void clip(float x, float y, float w, float h);
     void unclip();
 
@@ -54,6 +66,7 @@ public:
     void sprite(std::wstring_view path, float x, float y, float w, float h,
                 float degrees = 0, float opacity = 1, SpriteRect src = {});
 
+    void sprite(ImageView image, float x, float y, float w, float h, unsigned tint = 0xffffff);
     void text(std::wstring_view s, float x, float y, float w, float h, float size, Color c,
               Align align = Align::Left, bool bold = false);
 

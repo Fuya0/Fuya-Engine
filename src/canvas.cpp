@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cwchar>
 #include <cstdint>
 #include <map>
 #include <stdexcept>
@@ -127,21 +128,46 @@ class Textures {
     size_t bytes_{};
     uint64_t clock_{};
 
-    ComPtr<ID2D1Bitmap1> load(ID2D1DeviceContext* painter, const std::wstring& name) {
+    ComPtr<ID2D1Bitmap1> load(ID2D1DeviceContext* painter, const std::wstring& name,
+                             const ImageView* image, unsigned tint) {
+        const auto props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
+        ComPtr<ID2D1Bitmap1> bitmap;
+        if (image && (image->width || image->height)) {
+            const auto w = image->width, h = image->height;
+            if (!w || !h || w > painter->GetMaximumBitmapSize() || h > painter->GetMaximumBitmapSize() ||
+                size_t(w) * h * 4 != image->data.size() || tint != 0xffffff) {
+                throw std::invalid_argument("Raw texture requires BGRA8 data and neutral tint");
+            }
+            check(painter->CreateBitmap(D2D1::SizeU(w, h), image->data.data(), w * 4, &props, &bitmap),
+                  "Direct2D upload BGRA texture");
+            return bitmap;
+        }
+        ComPtr<IWICStream> stream;
         ComPtr<IWICBitmapDecoder> decoder;
         ComPtr<IWICBitmapFrameDecode> frame;
         ComPtr<IWICFormatConverter> converted;
-        check(wic()->CreateDecoderFromFilename(name.c_str(), nullptr, GENERIC_READ,
-                                               WICDecodeMetadataCacheOnLoad, &decoder),
-              "WIC open sprite");
+        if (image) {
+            if (image->data.empty() || image->data.size() > UINT_MAX)
+                throw std::invalid_argument("Invalid PNG data length");
+            check(wic()->CreateStream(&stream), "WIC CreateStream for PNG");
+            // WIC's memory stream accepts a mutable pointer. The decoder only
+            // reads, and all stream references die before this call returns.
+            auto* data = reinterpret_cast<BYTE*>(const_cast<char*>(image->data.data()));
+            check(stream->InitializeFromMemory(data, static_cast<DWORD>(image->data.size())),
+                  "WIC InitializeFromMemory");
+            check(wic()->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad,
+                                                  &decoder), "WIC decode embedded PNG");
+        } else {
+            check(wic()->CreateDecoderFromFilename(name.c_str(), nullptr, GENERIC_READ,
+                                                   WICDecodeMetadataCacheOnLoad, &decoder),
+                  "WIC open sprite");
+        }
         check(decoder->GetFrame(0, &frame), "WIC decode sprite frame");
         check(wic()->CreateFormatConverter(&converted), "WIC CreateFormatConverter");
         check(converted->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
                                     nullptr, 0, WICBitmapPaletteTypeCustom), "WIC premultiply sprite");
-        // Ignore embedded print DPI. Atlas coordinates are always physical texels.
-        const auto props = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_NONE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
         // Copy pixels before upload so neither Direct2D nor its deferred command
         // stream retains the WIC decoder's file handle.
         UINT width{}, height{};
@@ -154,7 +180,14 @@ class Textures {
         std::vector<BYTE> pixels(size_t(width) * height * 4);
         check(converted->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data()),
               "WIC read sprite pixels");
-        ComPtr<ID2D1Bitmap1> bitmap;
+        if (tint != 0xffffff) {
+            for (size_t i = 0; i < pixels.size(); i += 4) {
+                for (unsigned c = 0; c < 3; ++c) {
+                    const auto channel = (tint >> (c * 8)) & 255u;
+                    pixels[i + c] = static_cast<BYTE>((pixels[i + c] * channel + 127) / 255);
+                }
+            }
+        }
         check(painter->CreateBitmap(D2D1::SizeU(width, height), pixels.data(), width * 4, &props, &bitmap),
               "Direct2D upload sprite");
         return bitmap;
@@ -169,7 +202,8 @@ public:
         return factory_.Get();
     }
 
-    ID2D1Bitmap1* get(ID2D1DeviceContext* painter, std::wstring_view path) {
+    ID2D1Bitmap1* get(ID2D1DeviceContext* painter, std::wstring_view path,
+                     const ImageView* image = nullptr, unsigned tint = 0xffffff) {
         // Heterogeneous lookup lets a hot sprite draw reuse the caller's string view.
         if (auto it = cache_.find(path); it != cache_.end()) {
             it->second.used = ++clock_;
@@ -181,7 +215,7 @@ public:
         std::wstring name(path);
         ComPtr<ID2D1Bitmap1> bitmap;
         try {
-            bitmap = load(painter, name);
+            bitmap = load(painter, name, image, tint);
         } catch (const GraphicsError& error) {
             if (deviceLost(error.code)) throw;
             const int length = static_cast<int>(name.size());
@@ -481,6 +515,7 @@ struct Canvas::Impl {
     UINT width{}, height{};
     bool drawing{};
     unsigned clips{};
+    std::vector<D2D1_MATRIX_3X2_F> transforms;
     std::unique_ptr<Surface> surface;
     Labels labels;
 
@@ -548,6 +583,7 @@ bool Canvas::begin(Color clear) {
 void Canvas::end(bool vsync) {
     auto& frame = impl_->frame();
     while (impl_->clips) unclip();
+    impl_->transforms.clear();
     impl_->drawing = false;
     try {
         check(frame.painter->EndDraw(), "Direct2D EndDraw");
@@ -561,6 +597,21 @@ void Canvas::end(bool vsync) {
 
 void Canvas::transform(float scale, float dx, float dy) {
     impl_->frame().painter->SetTransform(D2D1::Matrix3x2F(scale, 0, 0, scale, dx, dy));
+}
+
+void Canvas::pushTransform(float x, float y, float degrees, float sx, float sy) {
+    auto* dc = impl_->frame().painter.Get();
+    D2D1::Matrix3x2F parent;
+    dc->GetTransform(&parent);
+    impl_->transforms.push_back(parent);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Rotation(degrees) *
+                     D2D1::Matrix3x2F::Translation(x, y) * parent);
+}
+
+void Canvas::popTransform() {
+    if (impl_->transforms.empty()) throw std::logic_error("Missing Canvas::pushTransform");
+    impl_->frame().painter->SetTransform(impl_->transforms.back());
+    impl_->transforms.pop_back();
 }
 
 void Canvas::clip(float x, float y, float w, float h) {
@@ -675,6 +726,23 @@ void Canvas::sprite(std::wstring_view path, float x, float y, float w, float h,
     const auto filter = (full || shrinking) ? D2D1_INTERPOLATION_MODE_LINEAR
                                             : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
     f.painter->DrawBitmap(bitmap, &target, std::min(1.f, opacity), filter, &source, nullptr);
+}
+
+void Canvas::sprite(ImageView image, float x, float y, float w, float h, unsigned tint) {
+    if (w <= 0 || h <= 0) return;
+    auto& f = impl_->frame();
+    if (f.lost) return;
+    // Leading colon separates this cache namespace from Windows filenames.
+    wchar_t name[48]{};
+    std::swprintf(name, std::size(name), L":image:%llu:%06X", image.id, tint);
+    try {
+        auto* bitmap = f.textures.get(f.painter.Get(), name, &image, tint);
+        const auto target = D2D1::RectF(x, y, x + w, y + h);
+        f.painter->DrawBitmap(bitmap, &target, 1.f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+    } catch (const GraphicsError& error) {
+        if (!deviceLost(error.code)) throw;
+        f.lost = true;
+    }
 }
 
 void Canvas::text(std::wstring_view s, float x, float y, float w, float h, float size, Color c,

@@ -1,4 +1,4 @@
-param([string]$Executable,[string[]]$Scenes=@('temple','editor','river','sun','demo','sweep'))
+param([string]$Executable,[string[]]$Scenes=@('studio','temple','editor','river','sun','demo','sweep'))
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 if(-not $Executable){$Executable=Join-Path $root '.codex\bin\FuyaEngine.exe'}
@@ -8,8 +8,9 @@ $dir=Join-Path $root '.codex\qa'
 foreach ($scene in $Scenes) {
     $flags=@('--smoke')
     $target=$exe
-    if($scene -notin @('demo','sweep')) { $target=Join-Path (Split-Path -Parent $exe) 'FuyaTemple.exe' }
-    if($scene -notin @('demo','temple')) { $flags += "--$scene" }
+    if($scene -in @('demo','sweep')) { $target=Join-Path (Split-Path -Parent $exe) 'FuyaLab.exe' }
+    if($scene -notin @('demo','sweep','studio')) { $target=Join-Path (Split-Path -Parent $exe) 'FuyaTemple.exe' }
+    if($scene -notin @('demo','temple','studio')) { $flags += "--$scene" }
     $start=[datetime]::UtcNow
     $err=Join-Path $dir "$scene.err"
     $p=Start-Process -FilePath $target -WorkingDirectory $root -ArgumentList $flags -WindowStyle Hidden -PassThru -RedirectStandardError $err
@@ -21,4 +22,22 @@ foreach ($scene in $Scenes) {
     $shot=Get-Item -LiteralPath (Join-Path $dir "$scene.png")
     if ($shot.LastWriteTimeUtc -lt $start -or $shot.Length -lt 1024){throw "No fresh capture for $scene"}
     "Passed $scene  $($shot.FullName)"
+}
+
+if('studio' -in $Scenes){
+    foreach($game in @('FromBlank','StarRun')){
+        $isolated=Join-Path $dir ("solo-"+[guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($isolated)
+        $target=Join-Path $isolated "$game.exe"
+        Copy-Item -LiteralPath (Join-Path $dir "$game.exe") -Destination $target
+        if(@(Get-ChildItem -LiteralPath $isolated -Force).Count -ne 1){throw 'Expected a single executable'}
+        $qa=Join-Path $isolated '.codex\qa'
+        [void][IO.Directory]::CreateDirectory($qa)
+        $p=Start-Process -FilePath $target -WorkingDirectory $isolated -WindowStyle Hidden -ArgumentList '--smoke' -PassThru -RedirectStandardError (Join-Path $dir "$game.err")
+        if(-not $p.WaitForExit(45000)){throw "Timeout $game"}
+        $shot=Join-Path $qa 'player.png'
+        if($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $shot)){throw "Standalone player failed $game"}
+        Copy-Item -LiteralPath $shot -Destination (Join-Path $dir "$game.png") -Force
+        "Passed standalone $game"
+    }
 }

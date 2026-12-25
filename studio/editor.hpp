@@ -1,0 +1,78 @@
+#pragma once
+#include "session.hpp"
+#include "fuya/stage.hpp"
+#include <windows.h>
+#include <functional>
+#include <optional>
+
+namespace studio {
+using fuya::Color;
+using fuya::Canvas;
+using fuya::Align;
+using fuya::Viewport;
+inline constexpr float W=1520,H=940;
+struct Box {
+    float x,y,w,h;
+    bool hit(Vec2 v) const {return v.x>=x && v.y>=y && v.x<x+w && v.y<y+h;}
+};
+enum class Op {
+    New,Open,Save,Play,Pause,Stop,Export,BuildFolder,Folder,Help,Example,
+    Select,Visible,Up,Down,Duplicate,Delete,Create,Grid,Import,PickAsset,Bind,NewScript,EditScript,
+    RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next
+};
+enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Title, Goal, Lives, Back};
+enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Stars, Hud};
+struct Hit {Box box;Op op;int arg;};
+struct ScriptWindow;
+struct App {
+    Session s;
+    Stage stage;
+    Canvas c;
+    fs::path home,projects;
+    HWND window{};
+    Viewport view;
+    std::vector<Hit> hot;
+    Vec2 mouse{-10,-10},start{},base{};
+    int layerScroll{},assetScroll{},assetIndex{-1},fps{},frames{};
+    unsigned loaded{~0u};
+    bool grid{},drag{},resize{},moved{},quit{},automated{},stale{true};
+    double watchTime{},frameTime{};
+    Pad pad;
+    std::unique_ptr<ScriptWindow> script;
+    App();
+    ~App();
+    void refresh();
+    bool canLeave();
+    void go(Op,int arg=0);
+    void play(bool restart=false);
+    void edit(int field);
+    void changeSwitch(int field);
+    void click(Vec2,bool twice);
+    void move(Vec2);
+    void wheel(int);
+    void key(unsigned v,bool down,bool repeat);
+    void tick();
+    void paint(const fs::path& shot={});
+    void header();
+    void hierarchy();
+    void inspector();
+    void resources();
+    void viewport();
+    void status();
+    Box surface() const;
+    Vec2 logical(Vec2 p) const;
+    void button(Box,std::wstring_view,Op,int arg=0,bool strong=false,bool active=false,float size=15);
+    void text(std::wstring_view,Box,float,Color,Align a=Align::Left,bool bold=false);
+    void zone(Box box,Op op,int arg=0) { hot.push_back({box,op,arg}); }
+    void openScript(int i);
+    bool closeScript();
+    bool scriptKeys(MSG&);
+    void smoke(const fs::path& dir);
+    bool testEdit(std::wstring_view code);
+};
+
+std::optional<std::wstring> prompt(HWND,std::wstring_view title,std::wstring value);
+fs::path choose(HWND,bool project,const fs::path& start);
+void reveal(HWND,const fs::path&);
+void help(HWND);
+} // namespace studio

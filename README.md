@@ -1,17 +1,79 @@
-# Fuya Engine 0.2
+# Fuya Engine 0.3
 
-面向 Windows x64 的 C++20 原生 2D 运行时。仓库中有两个独立应用，它们链接同一份 `Fuya::Runtime`。物理实验室验证时序、输入和碰撞。神庙祖玛验证完整游戏的关卡、图形、音效、存档和编辑能力。
+Windows x64 原生 2D 游戏编辑器。可以从一个空场景开始，组合对象、脚本与声音，在编辑器内试玩，最后导出一份独立 EXE。运行编辑器和导出游戏都无需安装编译器或 Lua。
 
-## 运行
+## 先玩一局
 
-从 [v0.2.0 预览版](https://github.com/Fuya0/Fuya-Engine/releases/tag/v0.2.0) 下载 ZIP，先完整解压，再打开应用。保留同目录的 `assets`、`SDL3.dll` 和 `SDL3-LICENSE.txt`。程序在 Windows 11 x64 验证，无需浏览器、Node.js 或游戏编辑器。
+从 [v0.3.0](https://github.com/Fuya0/Fuya-Engine/releases/tag/v0.3.0) 下载工具包，完整解压到可写目录。双击 **FuyaEngine.exe**。首次打开会生成可编辑的《星海拾光》。按 F5，方向键或 WASD 移动飞船，收集五颗星核并避开刺球。按 P 暂停，R 重开，Esc 回到编辑状态。
 
-| 文件 | 内容 |
+| 程序 | 用途 |
 | --- | --- |
-| `FuyaTemple.exe` | 神庙祖玛，包含三座庭院、轨道编辑器与本地存档 |
-| `FuyaEngine.exe` | 物理实验室，包含引力靶场和高速碰撞 |
+| FuyaEngine.exe | 主编辑器。打开 .fuya 文件也可从命令行传入完整路径 |
+| FuyaPlayer.exe | 导出模板，由编辑器自动使用。请保留在编辑器旁，模板本身没有项目 |
+| FuyaLab.exe | 上一版的物理实验室，保留引力靶场和高速碰撞 |
+| FuyaTemple.exe | 原生神庙祖玛与专用轨道编辑器 |
 
-两个程序都支持 F3 性能面板和 F11 全屏。画面右下角或 F3 面板会标明 GPU 或 WARP。
+完整工具包请保留 assets、SDL3.dll 和许可文件。后两个独立示例共用 SDL3。主编辑器和导出的游戏使用原生 Win32、Direct3D 11、Direct2D 和 XAudio2。
+
+## 从空白做一个小游戏
+
+1. 点击 **新建**，输入名称。工程存放在编辑器旁的 `.codex/projects/项目名称/` 下。点右上角“项目目录”即可打开它。迁移工程时同时保留 .fuya 文件和 assets 文件夹。
+2. 点击工具栏的 **飞船**，拖到画布左边。点击 **宝石**，放到右边。选中对象后可以拖右下角缩放、输入精确坐标、修改颜色、微调位置或 Ctrl+D 复制。勾选网格可按 16 像素吸附。
+3. 在左侧将 **目标分数** 设为 1。按 F5，向右移动拿到宝石即可获胜。回到编辑状态，再加几颗宝石和刺球，按宝石数量更新目标分数。
+4. 选中刺球并勾选 **运动体** 和 **边界反弹**，将速度 X 设成 100。重新试玩观察移动。若希望移动更特殊，点击“新建 Lua 脚本”。
+5. 点击 **导出 EXE** 或按 Ctrl+B。编辑器会先保存、验证脚本，再生成 `Build/工程文件名.exe`。点底部“打开产物”。只需分发这一个 EXE，玩家不用安装编辑器，也无需携带场景和资源目录。
+
+同一个导出位置只会替换可识别的 Fuya 游戏文件。若已有导出正在运行，请先关闭它。导出文件内嵌项目数据、Lua 与所有项目资源，其他人可以读取这些内容。请勿放入密钥或不应分发的资源。
+
+### 对象、组件和资源
+
+- 顺序即绘制顺序，靠下的对象后画。左侧可显隐、上移、下移、复制和删除对象。Ctrl+Z 和 Ctrl+Y 为场景属性提供最多 64 步撤销与重做。脚本文件、资源移除和导出不在场景撤销历史中。
+- 外观有方块、圆球、星星、飞船、文字、图片、宝石和刺球。行为组件可组合。玩家移动、速度与重力、边界反弹、碰撞、拾取和危险物都能在右侧设置。拾取物加一分并隐藏，危险物扣一命，受伤后有短暂无敌时间。碰撞需要双方都开启碰撞体。
+- **导入资源** 支持 PNG、PCM WAV 和 UTF-8 Lua。选中对象，选中资源后点卡片的“绑定”。点击资源名右侧的 × 解除绑定。“移除资源”保留原始文件。导入后请保存工程。重名文件需先改名。
+- 图片尺寸上限 4096×4096。PCM WAV 支持单或双声道，8/16 位。最多 256 份资源、4096 个对象。单个资源上限 32 MiB，单个 Lua 上限 1 MiB，全部资源上限 128 MiB。这些是格式限制，场景的实时性能还取决于设备与脚本数量。
+
+### 脚本热更新
+
+选中对象，点击“新建 Lua 脚本”即可生成并绑定脚本。双击 Lua 卡片可重新编辑。试玩中修改下方示例的转速并按 Ctrl+S，观察对象旋转速度改变。也可用外部文本编辑器修改工程 assets 目录下的 Lua 文件。
+
+```lua
+function update(self, dt)
+    self.angle = (self.angle + 60 * dt) % 360
+    if key("action") then
+        self.y = math.max(32, self.y - 90 * dt)
+    end
+end
+
+function on_collision(self, other)
+    if other.pickup then
+        self.color = 0xFFD054
+    end
+end
+```
+
+每个对象独立运行自己的脚本。update 每个 120 Hz 逻辑步调用一次，dt 的单位是秒。on_collision 可省略，在重叠开始时触发，other 是快照。按 Ctrl+S 会编译并预跑候选版本。通过后保留世界中的位置、分数、生命和游戏时间，脚本局部变量会重建。预检不通过时保留上一版，外部文件的错误需要在磁盘上修正。
+
+| 接口 | 内容 |
+| --- | --- |
+| self | 可改 x、y、w、h、angle、vx、vy、gravity、speed、visible、text、color |
+| key | left、right、up、down、action（空格）、click（左键） |
+| 全局变量 | mouse_x、mouse_y、time、width、height、score、lives |
+| 函数 | add_score(n)、play("pickup.wav")、win()、lose() |
+| 脚本环境 | 受限的基础函数、math 和部分 string。没有开放文件、网络和系统调用 |
+
+引擎限制脚本的指令数、时间与内存。只运行信任的项目和可执行文件。此预览版面向单场景 2D 小游戏，使用轴对齐矩形碰撞。暂不含多场景切换、任意刚体求解、移动端和网页导出。导出 EXE 未做商业代码签名。
+
+## 编辑器实现
+
+| 模块 | 说明 |
+| --- | --- |
+| [项目接口](include/fuya/project.hpp) 和 [工程文件](src/project.cpp) | 版本化工程、资源校验、保存、Windows 资源导出 |
+| [组件和脚本](src/gameplay.cpp) | 共享世界、输入、碰撞与 Lua 更新 |
+| [共享舞台](src/stage.cpp) | 几何对象、内存 PNG、星空与 WAV |
+| [编辑器](studio) | 场景编辑、属性检查器、项目资源、文本编辑、热重载与试玩 |
+| [播放器](player/main.cpp) | 从 EXE 自身的 RCDATA 读取数据，用同一套玩法和舞台运行游戏 |
+
+Lua 使用 [Lua 官方 5.4.8 源码](https://www.lua.org/ftp/)，由构建脚本核对 SHA-256 并静态链接。保留 [Lua 许可](studio/LUA-LICENSE.txt)，编辑器和导出模板均内嵌许可文本。
 
 ## 神庙祖玛
 
@@ -46,7 +108,7 @@
 | 顶部标签 | 切换独立场景，清理旧输入，并从初始状态开始 |
 | 高速碰撞场景的轨道 | 点击移动两条轨道的靶心，比较同一发射条件下的命中结果 |
 
-也可以直接运行 `FuyaEngine.exe --sweep` 打开碰撞演示。
+也可以直接运行 `FuyaLab.exe --sweep` 打开碰撞演示。
 
 ### 可以直接验证的问题
 
@@ -74,20 +136,20 @@
 
 ## 构建与验证
 
-开发机需要 Visual Studio 2022 的 C++ 桌面组件、Windows SDK、CMake 3.24 以上和 PowerShell。构建脚本会寻找 VS 自带的 CMake，首次下载并核对 SDL3 官方 MSVC 开发包的 SHA-256。生成目录统一在项目内的 `.codex`，不随 Git 提交。
+开发机需要 Visual Studio 2022 的 C++ 桌面组件、Windows SDK、CMake 3.24 以上和 PowerShell。构建脚本会寻找 VS 自带的 CMake，首次下载并核对 Lua 与 SDL3 官方开发包的 SHA-256。生成目录统一在项目内的 `.codex`，不随 Git 提交。
 
 ```powershell
 .\scripts\build.ps1
-.\.codex\bin\FuyaTemple.exe
+.\.codex\bin\FuyaEngine.exe
 ```
 
 - `scripts\build.ps1 -CoreOnly` 只编译和测试标准库核心。其他平台可用 CMake 配置 `-DFUYA_DESKTOP=OFF`，本次仅验证了 Windows。
-- `scripts\smoke.ps1` 依次运行六个隐藏窗口用例，覆盖三个庭院、轨道编辑器和两个物理示例，检查暂停、单步、限步、窗口尺寸、模拟点击和场景结果。在 `.codex\qa` 输出六张实际渲染的 PNG。点击走宿主事件处理函数，未测量真实鼠标到屏幕的硬件延迟。
-- `scripts\package.ps1` 依次执行 Release 构建、CTest、窗口测试和打包，产出 `.codex\artifacts` 内的 ZIP 与 SHA-256 校验值。
+- `scripts\smoke.ps1` 检查三座庭院、轨道编辑器、两个物理实验和主编辑器。在隐藏窗口中通过编辑器实际控件从零建项目、拖动、试玩、改 Lua、回退错误并导出，再将两个导出物各自放入空目录独立启动。截图在项目 .codex/qa。
+- `scripts\package.ps1` 依次执行 Release 构建、CTest、窗口测试和打包，产出 `.codex\artifacts` 内的工具包 ZIP、单文件示例 StarRun.exe 与 SHA-256 校验值。
 
 ## 依赖与参考
 
-窗口与键鼠事件使用 [SDL 3.4.22 官方开发包](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22)。随发布包保留其 zlib 许可文本。图形和文字使用 [Windows 图形接口](https://learn.microsoft.com/en-us/windows/win32/direct2d/devices-and-device-contexts)。程序的时间推进、输入缓冲、场景接口、碰撞查询及实验逻辑均在本仓库实现。
+物理实验室与神庙祖玛的窗口与键鼠事件使用 [SDL 3.4.22 官方开发包](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22)。随发布包保留其 zlib 许可文本。图形和文字使用 [Windows 图形接口](https://learn.microsoft.com/en-us/windows/win32/direct2d/devices-and-device-contexts)。程序的时间推进、输入缓冲、场景接口、碰撞查询及实验逻辑均在本仓库实现。
 
 设计时参考了 [SDL 高像素密度说明](https://wiki.libsdl.org/SDL3/README-highdpi)、[SDL 键盘状态说明](https://wiki.libsdl.org/SDL3/SDL_GetKeyboardState)、[固定时间步分析](https://gafferongames.com/post/fix_your_timestep/)、[Godot 物理插值说明](https://docs.godotengine.org/en/stable/tutorials/physics/interpolation/physics_interpolation_introduction.html) 和 [Box2D 模拟与连续碰撞说明](https://box2d.org/documentation/md_simulation.html)。Godot 和 Box2D 未作为运行依赖。物理实验室的图形均由程序绘制。
 
@@ -97,7 +159,7 @@
 
 ## 验收与边界
 
-- CTest 运行核心、物理实验室、曲线、音效、游戏规则和游戏交互六组测试。声音测试使用 SDL 虚拟设备。原生窗口验收关闭音频并隔离存档。
+- CTest 覆盖核心、物理实验室、曲线、音效、神庙游戏规则和交互、项目存储、组件运行、脚本与编辑会话共十组测试。
 - [规则测试](tests/temple_tests.cpp) 覆盖第一关三连锁 1800 分、第二关穿隙奖励、三关自动通关、闲置失败、快速发射、冻结与爆炸。自动玩家使用确定性随机种子，正式游戏使用运行时种子。
 - [应用测试](tests/temple_scene_tests.cpp) 检查自定义路线重载、取消修改、异常文件回退、输入隔离、暂停与失焦。
-- 当前主机和渲染后端面向 Windows x64。尚未提供网页版导出、通用刚体求解、脚本热更新和通用场景编辑器。此预览版未做商业代码签名。
+- 神庙祖玛和物理实验室是直接链接 C++ 运行时的独立示例。场景编辑器使用 .fuya 工程，无法直接导入这些示例的 C++ 源码。

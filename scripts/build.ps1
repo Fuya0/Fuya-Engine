@@ -19,6 +19,15 @@ try {
     if ($CoreOnly) { $desktop='OFF' } else {
         $deps=Join-Path $work 'deps'
         [void][IO.Directory]::CreateDirectory($deps)
+        $luaPath=Join-Path $deps 'lua-5.4.8.tar.gz'
+        if(-not (Test-Path -LiteralPath $luaPath)){
+           Invoke-WebRequest -UseBasicParsing -Uri 'https://www.lua.org/ftp/lua-5.4.8.tar.gz' -OutFile $luaPath
+        }
+        if((Get-FileHash -LiteralPath $luaPath -Algorithm SHA256).Hash -ne '4f18ddae154e793e46eeab727c59ef1c0c0c2b744e7b94219710d76f530629ae'){throw 'Lua checksum mismatch'}
+        if (-not (Test-Path -LiteralPath (Join-Path $deps 'lua-5.4.8\src\lua.h'))) {
+            tar.exe -xzf $luaPath -C $deps
+            if ($LASTEXITCODE){throw 'Lua extraction failed'}
+        }
         $zip=Join-Path $deps 'SDL3-devel-3.4.22-VC.zip'
         if(-not (Test-Path -LiteralPath $zip)) {
             Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-VC.zip' -OutFile $zip
