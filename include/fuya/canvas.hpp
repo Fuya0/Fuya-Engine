@@ -1,12 +1,19 @@
 #pragma once
 
+#include "fuya/core.hpp"
+
 #include <memory>
+#include <span>
 #include <string_view>
 
 namespace fuya {
 
 struct Color {
     float r, g, b, a = 1.f; // Straight (unpremultiplied) channels in [0, 1].
+};
+
+struct SpriteRect {
+    float x{}, y{}, w{}, h{}; // Source pixels. An empty rectangle selects the entire image.
 };
 
 enum class Align { Left, Center, Right };
@@ -38,6 +45,15 @@ public:
     void ring(float x, float y, float radius, Color c, float weight = 1);
     void ellipse(float x, float y, float rx, float ry, Color c, float weight = 1, float degrees = 0);
     void glow(float x, float y, float radius, Color center);
+    // Paths use logical points. Strokes have rounded caps, fills close automatically.
+    void path(std::span<const Vec2> points, Color color, float thickness = 1);
+    void fillPath(std::span<const Vec2> points, Color color);
+
+    // Requires COM. A filename identifies a cached texture for this device.
+    // Destination is top-left plus size. Positive degrees rotate clockwise about its center.
+    void sprite(std::wstring_view path, float x, float y, float w, float h,
+                float degrees = 0, float opacity = 1, SpriteRect src = {});
+
     void text(std::wstring_view s, float x, float y, float w, float h, float size, Color c,
               Align align = Align::Left, bool bold = false);
 

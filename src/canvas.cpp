@@ -1,7 +1,7 @@
 #include "fuya/canvas.hpp"
 
 #include <windows.h>
-#include <d2d1_1.h>
+#include <d2d1_2.h>
 #include <d3d11.h>
 #include <dwrite.h>
 #include <dxgi1_5.h>
@@ -11,8 +11,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace fuya {
 namespace {
@@ -95,6 +99,201 @@ public:
     }
 };
 
+class Rotation {
+    ID2D1DeviceContext* painter_{};
+    D2D1::Matrix3x2F previous_;
+
+public:
+    Rotation(ID2D1DeviceContext* painter, D2D1_POINT_2F center, float degrees) {
+        if (degrees == 0) return;
+        painter_ = painter;
+        painter_->GetTransform(&previous_);
+        painter_->SetTransform(D2D1::Matrix3x2F::Rotation(degrees, center) * previous_);
+    }
+
+    ~Rotation() {
+        if (painter_) painter_->SetTransform(previous_);
+    }
+};
+
+class Textures {
+    struct Entry {
+        ComPtr<ID2D1Bitmap1> bitmap;
+        size_t bytes{};
+        uint64_t used{};
+    };
+    ComPtr<IWICImagingFactory> factory_;
+    std::map<std::wstring, Entry, std::less<>> cache_;
+    size_t bytes_{};
+    uint64_t clock_{};
+
+    ComPtr<ID2D1Bitmap1> load(ID2D1DeviceContext* painter, const std::wstring& name) {
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        ComPtr<IWICFormatConverter> converted;
+        check(wic()->CreateDecoderFromFilename(name.c_str(), nullptr, GENERIC_READ,
+                                               WICDecodeMetadataCacheOnLoad, &decoder),
+              "WIC open sprite");
+        check(decoder->GetFrame(0, &frame), "WIC decode sprite frame");
+        check(wic()->CreateFormatConverter(&converted), "WIC CreateFormatConverter");
+        check(converted->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                    nullptr, 0, WICBitmapPaletteTypeCustom), "WIC premultiply sprite");
+        // Ignore embedded print DPI. Atlas coordinates are always physical texels.
+        const auto props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
+        // Copy pixels before upload so neither Direct2D nor its deferred command
+        // stream retains the WIC decoder's file handle.
+        UINT width{}, height{};
+        check(converted->GetSize(&width, &height), "WIC sprite dimensions");
+        const UINT limit = painter->GetMaximumBitmapSize();
+        if (!width || !height || width > limit || height > limit ||
+            size_t(width) * height > UINT_MAX / 4) {
+            throw std::runtime_error("Sprite exceeds Direct2D texture size limit");
+        }
+        std::vector<BYTE> pixels(size_t(width) * height * 4);
+        check(converted->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data()),
+              "WIC read sprite pixels");
+        ComPtr<ID2D1Bitmap1> bitmap;
+        check(painter->CreateBitmap(D2D1::SizeU(width, height), pixels.data(), width * 4, &props, &bitmap),
+              "Direct2D upload sprite");
+        return bitmap;
+    }
+
+public:
+    IWICImagingFactory* wic() {
+        if (!factory_) {
+            check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&factory_)), "Create WIC imaging factory");
+        }
+        return factory_.Get();
+    }
+
+    ID2D1Bitmap1* get(ID2D1DeviceContext* painter, std::wstring_view path) {
+        // Heterogeneous lookup lets a hot sprite draw reuse the caller's string view.
+        if (auto it = cache_.find(path); it != cache_.end()) {
+            it->second.used = ++clock_;
+            return it->second.bitmap.Get();
+        }
+        if (path.empty() || path.find(L'\0') != path.npos) {
+            throw std::invalid_argument("Canvas::sprite requires a valid filename");
+        }
+        std::wstring name(path);
+        ComPtr<ID2D1Bitmap1> bitmap;
+        try {
+            bitmap = load(painter, name);
+        } catch (const GraphicsError& error) {
+            if (deviceLost(error.code)) throw;
+            const int length = static_cast<int>(name.size());
+            const int count = WideCharToMultiByte(CP_UTF8, 0, name.data(), length, nullptr, 0, nullptr, nullptr);
+            std::string file(count, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, name.data(), length, file.data(), count, nullptr, nullptr);
+            throw std::runtime_error(file + ": " + error.what());
+        }
+        const auto size = bitmap->GetPixelSize();
+        const size_t bytes = size_t(size.width) * size.height * 4;
+        // Soft budget: a single large atlas can occupy the cache on its own.
+        constexpr size_t budget = 256u * 1024u * 1024u;
+        while (!cache_.empty() && bytes_ + bytes > budget) {
+            auto oldest = std::min_element(cache_.begin(), cache_.end(), [](const auto& a, const auto& b) {
+                return a.second.used < b.second.used;
+            });
+            bytes_ -= oldest->second.bytes;
+            cache_.erase(oldest);
+        }
+        auto it = cache_.emplace(std::move(name), Entry{std::move(bitmap), bytes, ++clock_}).first;
+        bytes_ += bytes;
+        return it->second.bitmap.Get();
+    }
+};
+
+class Paths {
+    struct Entry {
+        std::vector<Vec2> points;
+        ComPtr<ID2D1PathGeometry> geometry;
+        bool closed{};
+        uint64_t used{};
+    };
+    std::array<Entry, 48> cache_{};
+    uint64_t clock_{};
+    ComPtr<ID2D1Factory> factory_;
+    ComPtr<ID2D1StrokeStyle> rounded_;
+    // A long track is often rendered in several widths every frame. Retain
+    // the tessellated strokes as well as the original control points.
+    struct Stroke {
+        ComPtr<ID2D1PathGeometry> path;
+        float thickness{};
+        ComPtr<ID2D1GeometryRealization> mesh;
+    };
+    std::array<Stroke, 24> strokes_{};
+    size_t nextStroke_{};
+    ComPtr<ID2D1DeviceContext1> accelerated_;
+
+public:
+    void init(ID2D1Factory* factory, ID2D1DeviceContext* painter) {
+        painter->QueryInterface(IID_PPV_ARGS(&accelerated_));
+        factory_ = factory;
+        auto style = D2D1::StrokeStyleProperties();
+        style.startCap = style.endCap = D2D1_CAP_STYLE_ROUND;
+        style.lineJoin = D2D1_LINE_JOIN_ROUND;
+        check(factory_->CreateStrokeStyle(style, nullptr, 0, &rounded_), "Direct2D CreateStrokeStyle");
+    }
+
+    void stroke(ID2D1DeviceContext* painter, std::span<const Vec2> points,
+                ID2D1Brush* brush, float thickness) {
+        auto* path = get(points, false);
+        if (accelerated_ && points.size() >= 128) {
+            for (const auto& e : strokes_) {
+                if (e.path.Get() == path && e.thickness == thickness) {
+                    accelerated_->DrawGeometryRealization(e.mesh.Get(), brush);
+                    return;
+                }
+            }
+            ComPtr<ID2D1GeometryRealization> mesh;
+            if (SUCCEEDED(accelerated_->CreateStrokedGeometryRealization(
+                    path, .125f, thickness, rounded_.Get(), &mesh))) {
+                auto& e = strokes_[nextStroke_++ % strokes_.size()];
+                e.path = path;
+                e.thickness = thickness;
+                e.mesh = std::move(mesh);
+                accelerated_->DrawGeometryRealization(e.mesh.Get(), brush);
+                return;
+            }
+        }
+        painter->DrawGeometry(path, brush, thickness, rounded_.Get());
+    }
+
+    ID2D1PathGeometry* get(std::span<const Vec2> points, bool closed) {
+        // Compare values, never the address of game memory. Recoloring or changing
+        // stroke width reuses the geometry; editing any point in place invalidates it.
+        auto* oldest = &cache_.front();
+        for (auto& e : cache_) {
+            if (e.used < oldest->used) oldest = &e;
+            if (e.closed != closed || e.points.size() != points.size()) continue;
+            if (std::equal(points.begin(), points.end(), e.points.begin(), [](Vec2 a, Vec2 b) {
+                    return a.x == b.x && a.y == b.y;
+                })) {
+                e.used = ++clock_;
+                return e.geometry.Get();
+            }
+        }
+        ComPtr<ID2D1PathGeometry> geometry;
+        ComPtr<ID2D1GeometrySink> sink;
+        check(factory_->CreatePathGeometry(&geometry), "Direct2D CreatePathGeometry");
+        check(geometry->Open(&sink), "Direct2D Open geometry");
+        sink->BeginFigure({points.front().x, points.front().y},
+                          closed ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+        for (auto p : points.subspan(1)) sink->AddLine({p.x, p.y});
+        sink->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+        check(sink->Close(), "Direct2D Close geometry");
+        oldest->points.assign(points.begin(), points.end());
+        oldest->geometry = std::move(geometry);
+        oldest->closed = closed;
+        oldest->used = ++clock_;
+        return oldest->geometry.Get();
+    }
+};
+
 struct Halo {
     unsigned rgb{};
     ComPtr<ID2D1RadialGradientBrush> brush;
@@ -113,6 +312,9 @@ struct Surface {
     UINT width{}, height{};
     UINT flags{};
     bool software{};
+    bool lost{};
+    Textures textures;
+    Paths paths;
 
     Surface(HWND window, UINT w, UINT h, D3D_DRIVER_TYPE driver) {
         software = driver == D3D_DRIVER_TYPE_WARP;
@@ -135,6 +337,7 @@ struct Surface {
         check(d2d->CreateDevice(dxgi.Get(), &graphics), "Direct2D CreateDevice");
         check(graphics->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &painter),
               "Direct2D CreateDeviceContext");
+        paths.init(d2d.Get(), painter.Get());
         painter->SetDpi(96.f, 96.f);
         painter->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         check(painter->CreateSolidColorBrush(D2D1::ColorF(0.f, 0.f, 0.f), &solid),
@@ -236,12 +439,10 @@ void Surface::capture(std::wstring_view path) {
     check(device->CreateTexture2D(&desc, nullptr, &staging), "D3D11 CreateTexture2D for PNG capture");
     immediate->CopyResource(staging.Get(), source.Get());
 
-    ComPtr<IWICImagingFactory> wic;
+    auto* wic = textures.wic();
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapEncoder> encoder;
     ComPtr<IWICBitmapFrameEncode> frame;
-    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                           IID_PPV_ARGS(&wic)), "Create WIC imaging factory");
     check(wic->CreateStream(&stream), "WIC CreateStream");
     check(stream->InitializeFromFilename(std::wstring(path).c_str(), GENERIC_WRITE), "Open PNG output");
     check(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder), "WIC CreateEncoder (PNG)");
@@ -350,7 +551,8 @@ void Canvas::end(bool vsync) {
     impl_->drawing = false;
     try {
         check(frame.painter->EndDraw(), "Direct2D EndDraw");
-        frame.present(vsync);
+        if (frame.lost) impl_->surface.reset();
+        else frame.present(vsync);
     } catch (const GraphicsError& error) {
         if (!deviceLost(error.code)) throw;
         impl_->surface.reset(); // Recreate lazily on the next visible frame.
@@ -414,13 +616,8 @@ void Canvas::ring(float x, float y, float radius, Color c, float weight) {
 void Canvas::ellipse(float x, float y, float rx, float ry, Color c, float weight, float degrees) {
     if (rx <= 0 || ry <= 0 || weight <= 0 || c.a <= 0) return;
     auto& f = impl_->frame();
-    D2D1::Matrix3x2F previous;
-    if (degrees != 0) {
-        f.painter->GetTransform(&previous);
-        f.painter->SetTransform(D2D1::Matrix3x2F::Rotation(degrees, {x, y}) * previous);
-    }
+    Rotation rotation(f.painter.Get(), {x, y}, degrees);
     f.painter->DrawEllipse(D2D1::Ellipse({x, y}, rx, ry), f.color(c), weight);
-    if (degrees != 0) f.painter->SetTransform(previous);
 }
 
 void Canvas::glow(float x, float y, float radius, Color center) {
@@ -433,6 +630,51 @@ void Canvas::glow(float x, float y, float radius, Color center) {
     brush->SetRadiusY(radius);
     // Outside radius the gradient is fully transparent. A quad avoids tessellation.
     f.painter->FillRectangle(D2D1::RectF(x - radius, y - radius, x + radius, y + radius), brush);
+}
+
+void Canvas::path(std::span<const Vec2> points, Color color, float thickness) {
+    if (points.size() < 2 || color.a <= 0 || thickness <= 0) return;
+    auto& f = impl_->frame();
+    f.paths.stroke(f.painter.Get(), points, f.color(color), thickness);
+}
+
+void Canvas::fillPath(std::span<const Vec2> points, Color color) {
+    if (points.size() < 3 || color.a <= 0) return;
+    auto& f = impl_->frame();
+    f.painter->FillGeometry(f.paths.get(points, true), f.color(color));
+}
+
+void Canvas::sprite(std::wstring_view path, float x, float y, float w, float h,
+                    float degrees, float opacity, SpriteRect src) {
+    if (w <= 0 || h <= 0 || opacity <= 0) return;
+    auto& f = impl_->frame();
+    if (f.lost) return;
+    ID2D1Bitmap1* bitmap{};
+    try {
+        bitmap = f.textures.get(f.painter.Get(), path);
+    } catch (const GraphicsError& error) {
+        if (!deviceLost(error.code)) throw;
+        f.lost = true; // End the draw cleanly; next frame reuploads visible assets.
+        return;
+    }
+    const auto size = bitmap->GetSize();
+    if (src.x == 0 && src.y == 0 && src.w == 0 && src.h == 0) {
+        src = {0, 0, size.width, size.height};
+    }
+    if (!(src.x >= 0 && src.y >= 0 && src.w > 0 && src.h > 0 &&
+          src.x + src.w <= size.width && src.y + src.h <= size.height)) {
+        throw std::out_of_range("Canvas::sprite source rectangle outside texture");
+    }
+    const auto source = D2D1::RectF(src.x, src.y, src.x + src.w, src.y + src.h);
+    const auto target = D2D1::RectF(x, y, x + w, y + h);
+    Rotation rotation(f.painter.Get(), {x + w * .5f, y + h * .5f}, degrees);
+    // Preserve detail when shrinking a sprite. Avoid sampling adjacent atlas
+    // cells when stretching a subrectangle along either axis.
+    const bool full = src.w == size.width && src.h == size.height;
+    const bool shrinking = src.w > w && src.h > h;
+    const auto filter = (full || shrinking) ? D2D1_INTERPOLATION_MODE_LINEAR
+                                            : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    f.painter->DrawBitmap(bitmap, &target, std::min(1.f, opacity), filter, &source, nullptr);
 }
 
 void Canvas::text(std::wstring_view s, float x, float y, float w, float h, float size, Color c,

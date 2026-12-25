@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -100,7 +101,7 @@ struct Host {
     Input input{};
     FixedClock clock{tickHz, maxSteps};
     Mapping mapping{};
-    bool uiCaptured{};
+    bool uiCaptured{}, metrics{};
     std::array<unsigned, 4> directions{};
     bool freshFrame{true};
 
@@ -127,6 +128,24 @@ struct Host {
     }
 
     void key(SDL_Keycode code, bool down) {
+        if (code==SDLK_F3) { if (down) metrics=!metrics; return; }
+        // Scenes may override host defaults without depending on SDL key codes.
+        std::optional<Button> shortcutKey;
+        switch (code) {
+        case SDLK_ESCAPE: if (!display.fullscreen) shortcutKey=Button::Escape; break;
+        case SDLK_SPACE: shortcutKey=Button::Space; break;
+        case SDLK_RETURN: case SDLK_KP_ENTER: shortcutKey=Button::Enter; break;
+        case SDLK_P: shortcutKey=Button::P; break;
+        case SDLK_F: shortcutKey=Button::F; break;
+        case SDLK_R: shortcutKey=Button::R; break;
+        case SDLK_E: shortcutKey=Button::E; break;
+        case SDLK_Z: shortcutKey=Button::Z; break;
+        case SDLK_Y: shortcutKey=Button::Y; break;
+        case SDLK_S: shortcutKey=Button::S; break;
+        case SDLK_TAB: shortcutKey=Button::Tab; break;
+        case SDLK_LSHIFT: case SDLK_RSHIFT: shortcutKey=Button::Shift; break;
+        }
+        if (shortcutKey && scene.shortcut(*shortcutKey,down,controls)) return;
         // Physical aliases share a logical button. Releasing A while holding Left
         // must not stop the player.
         auto axis = [&](Key button, unsigned bit) {
@@ -216,10 +235,26 @@ struct Host {
         display.software = canvas.software();
         display.lostSeconds = clock.dropped();
         const auto& v = mapping.view;
+        display.view=v;
         canvas.transform(v.scale, v.dx, v.dy);
         canvas.clip(0, 0, v.width, v.height);
         const float alpha = controls.interpolate && !freshFrame ? clock.alpha() : 1.f;
         scene.draw(canvas, alpha, controls, display);
+        if (metrics) {
+            constexpr Color fg{.92f,.97f,1.f},ac{.40f,.97f,.82f};
+            canvas.rect(12,12,265,110,{.025f,.07f,.09f,.95f},8);
+            canvas.outline(12,12,265,110,{.24f,.56f,.52f},1,8);
+            canvas.text(std::format(L"{} FPS     {:.2f} ms",display.fps,display.frameMs),
+                        26,16,183,32,16,ac,Align::Left,true);
+            canvas.text(L"F3",220,16,40,32,15,fg,Align::Right);
+            canvas.text(std::format(L"{} × {}    D3D11 / {}",mapping.w,mapping.h,display.software?L"WARP":L"GPU"),
+                        26,44,246,26,14,fg);
+            for(size_t i=1;i<display.history.size();++i) {
+                const float x=26.f+2.38f*float(i);
+                canvas.line(x-2.38f,106-std::min(32.f,display.history[i-1]*.9f),
+                            x,106-std::min(32.f,display.history[i]*.9f),ac,1.3f);
+            }
+        }
         canvas.unclip();
         if (capture) canvas.savePng(capture);
         canvas.end(!smoke && controls.frameLimit == 0);
@@ -230,9 +265,9 @@ struct Host {
 // Simulation is repeatable, but the performance graph still uses measured wall time.
 void smokeAction(Host& host, SDL_Window* window, const Window& config, const SmokeCheck& test, int frame) {
     switch (frame) {
-    case 4:  host.key(SDLK_SPACE, true); break;
+    case 4:  host.controls.togglePause(); break;
     case 6:  host.key(SDLK_PERIOD, true); break;
-    case 8:  host.key(SDLK_P, true); break;
+    case 8:  host.controls.togglePause(); break;
     case 10: case 112:
         checkSDL(SDL_SetWindowSize(window, frame == 10 ? 1024 : config.width, frame == 10 ? 768 : config.height),
                  "SDL_SetWindowSize");
@@ -323,7 +358,9 @@ void play(Scene& scene, const Window& config, const SmokeCheck* test) {
         host.mapping.refresh(native, config);
         const bool invisible = (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) ||
                                !host.mapping.w || !host.mapping.h;
-        sleeping = !smoke && (invisible || !(flags & SDL_WINDOW_INPUT_FOCUS));
+        const bool inactive = !smoke && (invisible || !(flags & SDL_WINDOW_INPUT_FOCUS));
+        if (inactive!=sleeping) scene.focus(!inactive);
+        sleeping = inactive;
         if (sleeping) {
             host.releaseInput();
             if (!invisible) host.draw(canvas, false, nullptr);
@@ -369,6 +406,8 @@ int run(Scene& scene, const Window& window, const SmokeCheck* test) {
         SDL_SetMainReady();
         struct SdlSession { ~SdlSession() { SDL_Quit(); } } sdl;
         checkSDL(SDL_Init(SDL_INIT_VIDEO), "SDL_Init");
+        struct SceneSession { Scene& scene; ~SceneSession() { scene.close(); } } session{scene};
+        scene.open();
         play(scene, window, test);
         return 0;
     } catch (const std::exception& error) {

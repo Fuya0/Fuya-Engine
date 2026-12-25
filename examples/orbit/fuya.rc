@@ -3,8 +3,8 @@
 1 ICON "fuya.ico"
 
 1 VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,2,0,0
+ PRODUCTVERSION 0,2,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -19,12 +19,12 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "Fuya Engine - Gravity Lab"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileDescription", "Fuya Engine - Physics Lab"
+            VALUE "FileVersion", "0.2.0.0"
             VALUE "InternalName", "FuyaEngine"
             VALUE "OriginalFilename", "FuyaEngine.exe"
             VALUE "ProductName", "Fuya Engine"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.2.0.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -19,16 +19,23 @@ struct Display {
     float frameMs{};
     double lostSeconds{};
     bool software{}, fullscreen{};
+    Viewport view;
     Vec2 pointer{-1000,-1000};
     std::array<float,100> history{};
 };
 
 enum class Pointer { Down, Drag, Up };
+enum class Button { Space, Enter, Escape, P, F, R, E, Z, Y, S, Tab, Shift };
 
 // Each game owns its state. The native host only owns time, events and presentation.
 class Scene {
 public:
     virtual ~Scene() = default;
+    // Resources are opened after SDL starts and released before it shuts down.
+    virtual void open() {}
+    virtual void close() noexcept {}
+    virtual void focus(bool) {}
+    virtual bool shortcut(Button, bool, Controls&) { return false; }
     virtual void reset() = 0;
     virtual void update(float dt, Input& input) = 0;
     virtual void draw(Canvas&, float alpha, const Controls&, const Display&) = 0;

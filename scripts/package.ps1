@@ -5,7 +5,7 @@ $out=Join-Path $root '.codex\artifacts'
 [void][IO.Directory]::CreateDirectory($out)
 & (Join-Path $PSScriptRoot 'build.ps1')
 & (Join-Path $PSScriptRoot 'smoke.ps1')
-$files=@('FuyaEngine.exe','SDL3.dll','SDL3-LICENSE.txt') | ForEach-Object { Join-Path $bin $_ }
+$files=@('FuyaEngine.exe','FuyaTemple.exe','SDL3.dll','SDL3-LICENSE.txt','assets') | ForEach-Object { Join-Path $bin $_ }
 $version=(Get-Item -LiteralPath $files[0]).VersionInfo.ProductVersion -replace '\.0$',''
 $name="Fuya-Engine-$version-win64.zip"
 $zip=Join-Path $out $name

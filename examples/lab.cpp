@@ -25,7 +25,7 @@ void toolbar(Canvas& c,const Controls& ctrl,const Display& d,bool second) {
     c.line(45,41,62,41,rgb(0x4fa9ff),7);
     label(c,L"Fuya Engine",83,12,187,54,28,white,Left,true);
     c.rect(260,26,66,28,rgb(0x1c3040),6);
-    label(c,L"v0.1.0",260,25,66,28,14,rgb(0x9ad3ee),Center,true);
+    label(c,L"v0.2.0",260,25,66,28,14,rgb(0x9ad3ee),Center,true);
     c.line(350,23,350,57,border);
     for (int i=0;i<2;++i) {
         const Box b=tabs[i];
