@@ -308,8 +308,15 @@ void locate(App& app,const Entry& entry,Command& command) {
     if(!ui::BeginMenu("查找引用"))return;
     int count{};
     for(const auto* sc:app.s.orderedScenes()){
-        if(entry.type==Meshes)for(const auto& o:sc->space.objects){
-            if(o.mesh!=entry.name)continue;
+        if(entry.type==Images&&(sc->space.terrain.grass==entry.name||sc->space.terrain.rock==entry.name)){
+            ui::PushID(++count);
+            if(ui::MenuItem((sc->sceneName+"  /  地形").c_str(),nullptr,false,!app.s.running))
+                command={std::nullopt,0,sc->sceneId};
+            ui::PopID();
+        }
+        if(entry.type==Meshes||entry.type==Images)for(const auto& o:sc->space.objects){
+            if(o.mesh!=entry.name&&o.albedoMap!=entry.name&&o.normalMap!=entry.name&&o.aoMap!=entry.name&&
+               o.metalRoughMap!=entry.name&&o.emissiveMap!=entry.name)continue;
             ui::PushID(++count);
             const auto text=sc->sceneName+"  /  "+o.name;
             if(ui::MenuItem(text.c_str(),nullptr,false,!app.s.running))

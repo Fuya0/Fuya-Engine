@@ -27,9 +27,25 @@ void turn(Actor& a,V3 direction,float dt,bool snap=false){
     a.yaw=std::remainder(a.yaw+(snap?delta:std::clamp(delta,-920*dt,920*dt)),360.f);
     a.facing=forward(a.yaw);
 }
-void anim(Object3D& o,const char* clip,float dt,float rate=1){
-    if(o.clip!=clip){o.clip=clip;o.animTime=0;}
-    else o.animTime=std::max(0.f,o.animTime)+dt*rate;
+// Cross-fade local joint transforms. Only two clocks are kept per actor.
+void animate(Object3D& o,Actor& a,Motion3D next,float dt,float pace=1){
+    const auto& state=o.states[int(next)];
+    const auto name=state.name.empty()?std::string_view(defaultClips[int(next)]):std::string_view(state.name);
+    if(o.motion!=next||o.clip!=name){
+        o.previousClip=o.clip;o.previousTime=std::max(0.f,o.animTime);
+        a.previousRate=o.states[int(o.motion)].rate;
+        o.motion=next;o.clip=name;o.animTime=0;
+        a.fadeTime=0;o.blend=o.previousClip.empty()?1.f:0.f;
+    }
+    if(o.blend<1){
+        o.previousTime+=dt*a.previousRate;
+        a.fadeTime+=dt;
+        float u=state.fade>.0001f?std::min(1.f,a.fadeTime/state.fade):1.f;
+        o.blend=u*u*(3-2*u);
+        if(o.blend>=1)o.previousClip.clear();
+    }
+    if(next==Motion3D::Attack)o.animTime=a.swing*.595f*state.rate;
+    else o.animTime=std::max(0.f,o.animTime)+dt*state.rate*pace;
 }
 void camera(World& w,const Scene& scene,Dynamics& dyn,const Object3D& hero,float dt){
     auto& m=w.space;auto& f=w.expedition;auto& c=m.camera;
@@ -51,7 +67,7 @@ void camera(World& w,const Scene& scene,Dynamics& dyn,const Object3D& hero,float
 }
 void down(World& w,Dynamics& dyn,Actor& a,Object3D& obj){
     a.hp=0;a.death=.001f;a.swing=0;obj.swing=0;
-    dyn.enable(a.id,false);anim(obj,"death",0);
+    dyn.enable(a.id,false);animate(obj,a,Motion3D::Death,0);
     particles(w.space,obj.pos,0xffbc63,23);
     if(a.id!=w.expedition.player){
         ++w.expedition.kills;cue(w,"shatter.wav");
@@ -60,16 +76,20 @@ void down(World& w,Dynamics& dyn,Actor& a,Object3D& obj){
 void harm(World& w,Dynamics& dyn,Actor& a,Object3D& obj,int power,V3 push){
     if(a.hp<=0||a.invulnerable>0||power<=0)return;
     bool player=a.id==w.expedition.player;
+    if(!player){a.recentHit=.32f;a.think=0;}
     a.hp=std::max(0,a.hp-power);a.hit=.18f;
-    a.invulnerable=player?.62f:.13f;a.stun=player?.15f:.23f;
-    a.swing=0;obj.swing=0;
+    // A committed counterattack cannot be staggered at the last moment.
+    // Early strikes still interrupt, and a lethal hit always stops the swing.
+    const bool committed=!player&&!obj.brain.empty()&&a.swing>.20f&&a.swing<.41f;
+    a.invulnerable=player?.62f:.13f;
+    if(!committed){a.stun=player?.15f:.23f;a.swing=0;obj.swing=0;}
     w.expedition.shake=player?1.1f:.62f;
     w.expedition.freeze=player?.038f:.048f;
     if(!player)w.expedition.hitMarker=.2f;
     cue(w,player?"hurt.wav":"impact.wav");
     particles(w.space,obj.pos,player?0xff6558:0xffcf52,14);
     if(!a.hp)down(w,dyn,a,obj);
-    else dyn.impulse(a.id,push*(obj.mass*(player?3.2f:4.5f)));
+    else if(!committed)dyn.impulse(a.id,push*(obj.mass*(player?3.2f:4.5f)));
 }
 Actor* nearest(World& w,Dynamics& dyn,const Object3D& hero,float radius){
     Actor* victim=nullptr;float best=radius;
@@ -140,7 +160,7 @@ void playerStep(World& w,const Scene& scene,Dynamics& dyn,Actor& a,Object3D& her
             if(auto* hit=nearest(w,dyn,hero,hero.reach+.86f))turn(a,m.find(hit->id)->pos-hero.pos,dt,true);
             else if(sq(move)>.01f)turn(a,move,dt,true);
             a.struck=false;a.swing=.001f;a.cooldown=a.chain==3?.72f:.48f;
-            hero.animTime=0;cue(w,"slash.wav");
+            cue(w,"slash.wav");
         }
         if(!a.swing)turn(a,move,dt);
     }
@@ -149,6 +169,122 @@ void playerStep(World& w,const Scene& scene,Dynamics& dyn,Actor& a,Object3D& her
     if(a.dash)wish=a.direction*14;
     if(a.stun)wish={};
     dyn.drive(a.id,wish,jump);
+}
+// Ordered selector. An entry is a sequence (condition, task). Sensing runs
+// at a lower frequency than steering and damage, with staggered replanning.
+void decide(World& w,Dynamics& dyn,Actor& a,Object3D& o,const Object3D& hero,float dt){
+    using C=Condition3D;using T=Task3D;
+    decay(a.think,dt);decay(a.lost,dt);decay(a.recentHit,dt);decay(a.turnDelay,dt);
+    float range=dist(o.pos,hero.pos);
+    V3 direction=unit(hero.pos-o.pos);
+    auto& terrain=w.space.terrain;
+    if(!a.think){
+        a.think=.09f+(o.id%4)*.007f;
+        bool close=range<std::min(5.f,o.awareness);
+        bool view=dot(a.facing,direction)>=std::cos(.5f*o.vision*rad);
+        bool clear=range<std::max(o.awareness,o.reach)&&dyn.clear(o.pos,hero.pos);
+        a.sees=clear&&(view||close||a.recentHit>0);
+        if(a.sees||a.recentHit>0){
+            a.lost=o.memory;a.evidence=hero.pos;
+            // A shout passes an observed location. It does not grant sight through walls.
+            if(!a.awake)for(auto& other:w.expedition.actors){
+                if(!other.hp||other.id==a.id||other.id==w.expedition.player||other.sees)continue;
+                auto& peer=*w.space.find(other.id);
+                if(peer.brain.empty()||dist(o.pos,peer.pos)>std::min(15.f,o.awareness))continue;
+                other.lost=std::max(other.lost,peer.memory*.8f);other.evidence=a.evidence;
+            }
+        }
+        a.awake=a.sees||a.lost>0;
+        auto matches=[&](C test){
+            switch(test){
+                case C::InReach:return a.sees&&range<o.reach*.93f&&std::abs(hero.pos.y-o.pos.y)<1.6f;
+                case C::Sees:return a.sees;
+                case C::Alerted:return a.awake;
+                case C::Wounded:return a.awake&&a.hp*3<a.maxHp;
+                case C::Lost:return a.lost>0&&!a.sees;
+                case C::FarHome:return dist(a.home,o.pos)>std::max(o.patrol+2,3.f);
+                case C::Close:return a.sees&&range<std::max(4.f,o.reach*2);
+                default:return true;
+            }
+        };
+        int chosen=-1;
+        for(int i=0;i<int(o.brain.size());++i)if(matches(o.brain[i].when)){chosen=i;break;}
+        T next=chosen<0?T::Guard:o.brain[chosen].task;
+        if(a.task!=next){
+            a.repath=0;a.nextCorner=0;a.route.clear();a.turnDelay=0;
+        }
+        a.branch=chosen;a.task=next;
+    }
+    if(a.stun||a.swing){dyn.drive(o.id,{});return;}
+    auto reach=o.reach*.93f;
+    if(a.task==T::Guard||a.task==T::Attack){
+        if(a.sees)turn(a,direction,dt);
+        if(a.task==T::Attack&&a.sees&&!a.cooldown&&range<=o.reach&&dyn.clear(o.pos,hero.pos)){
+            turn(a,direction,dt,true);a.swing=.001f;a.struck=false;a.cooldown=1.66f;
+        }
+        dyn.drive(o.id,{});return;
+    }
+    V3 goal=a.evidence;
+    float speed=o.pace;
+    switch(a.task){
+        case T::Patrol:{
+            float angle=(o.id*127+a.waypoint*121)*rad;
+            goal=a.home+V3{std::sin(angle)*o.patrol,0,std::cos(angle)*o.patrol};
+            speed*=.46f;
+            if(dist(goal,o.pos)<.6f||(!a.turnDelay&&!a.route.empty()&&a.nextCorner>=int(a.route.size()))){
+                a.waypoint=(a.waypoint+1)%3;a.turnDelay=1.15f;a.repath=0;
+            }
+            break;
+        }
+        case T::Retreat:goal=o.pos-direction*4;break;
+        case T::Return:goal=a.home;break;
+        case T::Flank:
+            if(a.sees&&range>reach*1.7f){
+                float side=o.id%2?1.f:-1.f;
+                goal=hero.pos+V3{-direction.z,0,direction.x}*(side*std::min(4.f,range*.44f));
+            }
+            break;
+        case T::Investigate:
+            if(!a.sees&&dist(o.pos,goal)<.65f){a.lost=0;a.think=0;}
+            break;
+        default:break;
+    }
+    if(terrain.valid())goal.y=terrain.height(goal.x,goal.z)+o.size.y*.5f;
+    a.patrolGoal=goal;
+    if(!a.repath){
+        a.repath=(a.awake?.37f:1.5f)+.03f*(o.id%7);
+        a.route=dyn.path(o.pos,goal,o.size.x*.51f);a.nextCorner=0;
+        ++w.expedition.paths;
+        if(a.route.empty()&&a.task==T::Patrol)++a.waypoint;
+    }
+    while(a.nextCorner<int(a.route.size())&&dist(o.pos,a.route[a.nextCorner])<.38f)++a.nextCorner;
+    V3 move{};
+    if(a.nextCorner<int(a.route.size()))move=unit(a.route[a.nextCorner]-o.pos);
+    else if(dist(o.pos,goal)>.35f&&dist(o.pos,goal)<2.5f&&dyn.clear(o.pos,goal))move=unit(goal-o.pos);
+    if(a.task==T::Patrol&&a.turnDelay)move={};
+    // Retain NavMesh corners when sight clears a low wall. Only boxes can
+    // move after baking, so steer around a live crate along the path.
+    if(sq(move)>.01f)for(auto& box:w.space.objects)if(box.visible&&box.role==R::Crate){
+        auto d=box.pos-o.pos;
+        if(std::abs(d.y)>box.size.y*.5f+o.size.y*.47f)continue;
+        float radius=std::max(box.size.x,box.size.z)*.61f+o.size.x*.5f;
+        float ahead=dot(d,move);
+        V3 side{move.z,0,-move.x};
+        float across=dot(d,side);
+        if(ahead>.05f&&ahead<radius+.85f&&std::abs(across)<radius){
+            move=unit(move*.45f+side*(across>0?-1.f:1.f));
+            break;
+        }
+    }
+    if(a.awake&&sq(move)>.01f){
+        for(auto& peer:w.expedition.actors){
+            if(peer.id==o.id||peer.id==w.expedition.player||!peer.hp)continue;
+            auto delta=o.pos-w.space.find(peer.id)->pos;
+            if(sq(delta)<1.9f)move=move+unit(delta)*.48f;
+        }
+        move=unit(move);
+    }
+    turn(a,move,dt);dyn.drive(o.id,move*speed);
 }
 void enemyStep(World& w,Dynamics& dyn,Actor& a,Object3D& enemy,const Object3D& hero,float dt){
     auto delta=hero.pos-enemy.pos;
@@ -160,7 +296,7 @@ void enemyStep(World& w,Dynamics& dyn,Actor& a,Object3D& enemy,const Object3D& h
         const bool sight=dyn.clear(enemy.pos,hero.pos);
         if(range<=enemy.reach*.88f&&sight&&std::abs(delta.y)<1.6f){
             turn(a,delta,dt,true);
-            if(!a.cooldown){a.swing=.001f;a.struck=false;a.cooldown=1.72f;enemy.animTime=0;}
+            if(!a.cooldown){a.swing=.001f;a.struck=false;a.cooldown=1.72f;}
         }else{
             if(!a.repath){
                 a.repath=.32f+(a.id%5)*.033f;
@@ -254,7 +390,7 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
     if(w.finishClock>0){
         decay(w.finishClock,dt);
         if(!w.finishClock)w.phase=w.success?Phase::Won:Phase::Lost;
-        if(!f.actors.empty()&&!f.actors.front().hp)anim(*m.find(f.player),"death",dt);
+        if(!f.actors.empty()&&!f.actors.front().hp)animate(*m.find(f.player),f.actors.front(),Motion3D::Death,dt);
         return;
     }
     if(!f.player){dyn.step(m,dt);return;}
@@ -263,7 +399,7 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
     for(auto& a:f.actors){
         auto& o=*m.find(a.id);
         if(a.hp<=0){
-            a.death+=dt;anim(o,"death",dt);
+            a.death+=dt;animate(o,a,Motion3D::Death,dt);
             if(a.death>=.86f)o.visible=false;
             continue;
         }
@@ -271,6 +407,7 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
         decay(a.dashDelay,dt);decay(a.dash,dt);decay(a.repath,dt);
         bool player=a.id==f.player;
         if(player)playerStep(w,scene,dyn,a,o,p,dt);
+        else if(!o.brain.empty())decide(w,dyn,a,o,hero,dt);
         else enemyStep(w,dyn,a,o,hero,dt);
         if(a.swing){
             float duration=player?(a.chain==3?.59f:.46f):1.06f;
@@ -279,10 +416,15 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
             if(a.swing>=1)a.swing=0;
         }
         o.flash=std::clamp(a.hit*6,0.f,1.f);o.swing=a.swing;o.rotation.y=a.yaw;
-        if(a.stun)anim(o,"hit",dt);
-        else if(a.swing){o.clip="attack";o.animTime=a.swing*.595f;}
-        else if(sq(dyn.velocity(o.id))>.16f)anim(o,"run",dt,a.dash?2.f:player&&p.sprint?1.38f:1.f);
-        else anim(o,"idle",dt);
+        const auto v=dyn.velocity(o.id);
+        if(a.stun)animate(o,a,Motion3D::Hit,dt);
+        else if(a.swing)animate(o,a,Motion3D::Attack,dt);
+        else if(a.dash)animate(o,a,Motion3D::Dash,dt,2.f);
+        else if(player&&!dyn.grounded(o.id)&&std::abs(v.y)>1.5f)animate(o,a,Motion3D::Jump,dt,.65f);
+        else if(sq(v)>.16f){
+            const bool sprint=player&&p.sprint;
+            animate(o,a,sprint?Motion3D::Sprint:Motion3D::Run,dt,sprint?1.38f:1.f);
+        }else animate(o,a,Motion3D::Idle,dt);
     }
     dyn.step(m,dt);
     for(auto& a:f.actors)if(a.hp>0){

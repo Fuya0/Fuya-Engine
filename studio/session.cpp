@@ -264,7 +264,11 @@ bool Session::removeResource(std::size_t i) {
     auto uses=[&](const auto& list){return std::any_of(list.begin(),list.end(),[&](const Entity& e){
         return e.script==name||e.image==name||e.sound==name;});};
     auto linked=[&](const Scene& scene){
-        for(auto& o:scene.space.objects)if(o.mesh==name)return true;
+        const auto& terrain=scene.space.terrain;
+        if(terrain.grass==name||terrain.rock==name)return true;
+        for(auto& o:scene.space.objects)
+            if(o.mesh==name||o.albedoMap==name||o.normalMap==name||o.aoMap==name||
+               o.metalRoughMap==name||o.emissiveMap==name)return true;
         for(auto& sound:graphSounds(scene.graph))if(sound==name)return true;
         return uses(scene.entities);
     };

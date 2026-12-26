@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 #include <string_view>
@@ -14,7 +15,46 @@ struct V3 {
     V3 operator*(float s) const{return {x*s,y*s,z*s};}
 };
 enum class Mesh3D { Box, Sphere, Cylinder, Crystal, Ring, Model, Pyramid, Pilot };
-enum class Role3D { Decor, Platform, Player, Pickup, Exit, Hazard, Mover, Spring, Enemy, Wall, Crate, Heal, Beacon };
+enum class Role3D { Decor, Platform, Player, Pickup, Exit, Hazard, Mover, Spring, Enemy, Wall, Crate, Heal, Beacon, Light };
+struct Terrain {
+    int n{};
+    float span{160};
+    std::vector<float> heights;
+    std::vector<unsigned char> paint;
+    std::string grass,rock;
+    bool operator==(const Terrain&) const=default;
+    bool valid() const{return n>=2&&n<=257&&span>=16&&span<=512&&heights.size()==size_t(n*n)&&paint.size()==heights.size();}
+    float step() const{return n>1?span/(n-1):0;}
+    V3 point(int x,int z) const{return {x*step()-span*.5f,heights[z*n+x],z*step()-span*.5f};}
+    float height(float x,float z) const{
+        if(!valid()||!std::isfinite(x)||!std::isfinite(z))return 0;
+        x=std::clamp((x+span*.5f)/step(),0.f,float(n-1));
+        z=std::clamp((z+span*.5f)/step(),0.f,float(n-1));
+        int ix=std::min(n-2,int(x)),iz=std::min(n-2,int(z)),k=iz*n+ix;
+        x-=ix;z-=iz;
+        return x+z<=1?heights[k]*(1-x-z)+heights[k+1]*x+heights[k+n]*z:
+            heights[k+n+1]*(x+z-1)+heights[k+1]*(1-z)+heights[k+n]*(1-x);
+    }
+};
+enum class Condition3D {Always, InReach, Sees, Alerted, Wounded, Lost, FarHome, Close};
+enum class Task3D {Guard, Patrol, Pursue, Attack, Investigate, Return, Flank, Retreat};
+struct Branch3D {
+    Condition3D when{};
+    Task3D task{};
+    bool operator==(const Branch3D&) const=default;
+};
+enum class Motion3D {Idle, Run, Attack, Hit, Death, Sprint, Jump, Dash};
+struct State3D {
+    std::string name;
+    float fade{.12f},rate{1};
+    bool operator==(const State3D&) const=default;
+};
+inline constexpr const char* defaultClips[]{"idle","run","attack","hit","death","run","run","run"};
+inline std::vector<Branch3D> sentryTree(){
+    using C=Condition3D;using T=Task3D;
+    return {{C::InReach,T::Attack},{C::Sees,T::Pursue},{C::Alerted,T::Investigate},
+        {C::FarHome,T::Return},{C::Always,T::Patrol}};
+}
 struct Object3D {
     int id{};
     std::string name;
@@ -33,6 +73,15 @@ struct Object3D {
     std::string clip;
     float animationSpeed{1};
     bool authoredMaterial{true}; // use imported glTF factors in addition to tint
+    std::string albedoMap,normalMap,metalRoughMap,aoMap,emissiveMap;
+    float uvScale{1},intensity{5},radius{9},cone{},pulse{};
+    std::array<State3D,8> states{};
+    std::vector<Branch3D> brain;
+    float patrol{4},memory{5},vision{160};
+    // Transient pose of the two playing clips.
+    std::string previousClip;
+    float previousTime{},blend{1};
+    Motion3D motion{Motion3D::Idle};
     // Per-instance playback and feedback. Excluded from serialized scenes.
     float animTime{-1},flash{},swing{};
     bool operator==(const Object3D&) const=default;
@@ -57,6 +106,7 @@ struct Space {
     Camera3D camera;
     V3 sun{-.55f,.85f,-.38f}; // direction TO light
     float light{1.1f},gravity{25},speed{6.8f},jump{10.5f},fall{-7};
+    Terrain terrain;
     std::vector<Object3D> objects;
     // Transient rendering state, never saved in the project.
     std::vector<Spark3D> sparks;

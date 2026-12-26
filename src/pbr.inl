@@ -27,6 +27,47 @@ float3 specEnv(float3 reflection,float rough){
     env+=float3(1,.941,.771)*pow(saturate(bank),lerp(42.,2.,rough))*(2.-rough);
     return env;
 }
+// Data maps are linear, albedo and emissive maps use hardware sRGB decoding.
+// Build the tangent frame from the actual (possibly skinned) surface, preserving
+// the orientation of mirrored UV islands and guarding degenerate triangles.
+float3 tangentNormal(float3 p,float2 uv,float3 n,float3 t){
+    float3 u=ddx(p),v=ddy(p);
+    float2 a=ddx(uv),b=ddy(uv);
+    float det=a.x*b.y-a.y*b.x;
+    float3 tangent=(u*b.y-v*a.y)*sign(det);
+    float3 bitangent=(-u*b.x+v*a.x)*sign(det);
+    tangent-=dot(tangent,n)*n;
+    if(dot(tangent,tangent)<1e-20)return n;
+    tangent=normalize(tangent);
+    float3 ortho=cross(n,tangent);
+    ortho*=sign(dot(ortho,bitangent));
+    return normalize(n*max(.001,t.z)+normalScale*(tangent*t.x+ortho*t.y));
+}
+float3 lightSum(float3 p,float3 n,float3 v,float3 albedo,float metal,float nv,float3 f0,float a2,float k){
+    float3 total=0;
+    [loop] for(int i=0;i<int(scene.x);++i){
+        PointLight lamp=lights[i];
+        float3 delta=lamp.centrePower.xyz-p;
+        float d2=dot(delta,delta),x=d2*lamp.rgbInvRange2.w;
+        if(x>=1.)continue;
+        float3 l=delta*rsqrt(max(.001,d2));
+        float cosA=lamp.axisCone.w;
+        float cone=cosA<0.?1.:smoothstep(cosA,lerp(cosA,1.,.38),-dot(l,lamp.axisCone.xyz));
+        float nl=saturate(dot(n,l));
+        if(nl*cone<.0001)continue;
+        float weight=saturate(1.-x*x);
+        float irradiance=lamp.centrePower.w*cone*weight*weight/(.584+d2);
+        float3 h=l+v;
+        h*=rsqrt(max(.00001,dot(h,h)));
+        float nh=saturate(dot(n,h)),vh=saturate(dot(v,h));
+        float3 F=schlick(f0,vh);
+        float den=nh*nh*(a2-1)+1;
+        float D=a2/max(.00000005,3.14159265*den*den);
+        float3 spec=D*masking(nl,k)*masking(nv,k)*F/max(.00001,4*nl*nv);
+        total+=(spec+(1.-F)*(1.-metal)*albedo*.318309886)*nl*lamp.rgbInvRange2.rgb*irradiance;
+    }
+    return total;
+}
 float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough){
     float3 pos=p.world;
     if(mat==13&&dot(n,v)<0)n=-n; // two-sided cloth and imported open surfaces
@@ -99,6 +140,46 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         edgeLight=base*(.06+.12*max(0.,dot(-n,SUN)));
     }
     float3 albedo=toLinear(saturate(base));
+    float3 emissive=(albedo+base*.211)*max(0.,emission);
+    float2 uv=p.uvPaint.xy*repeatUV;
+    [branch] if(mat==18){
+        // Hand-painted rock weight plus automatic steep-face coverage. The
+        // irregular stone edge breaks up the grid at the width of a footstep.
+        float2 atlas=pos.xz*.246;
+        float fine=noise(pos.xz*16.2);
+        float low=noise(pos.xz*.317);
+        float wash=noise(pos.xz*1.953);
+        float ramp=smoothstep(.62,.965,n.y);
+        float mask=smoothstep(.12,.89,p.uvPaint.z+(wash-.5)*.32+(fine-.5)*.16);
+        float rockWeight=1.-ramp*(1.-mask);
+        float3 grass=lerp(float3(.071,.168,.046),float3(.285,.464,.088),wash*.34+low*.66);
+        float3 rock=float3(.475,.336,.209);
+        if(flags&1)grass=albedoTex.Sample(tile,atlas).rgb;
+        if(flags&2)rock=normalTex.Sample(tile,atlas*1.28).rgb;
+        grass*=lerp(float3(.692,.817,.875),float3(1.19,1.077,.754),low);
+        float detail=.789+.25*fine+.14*wash;
+        float crack=smoothstep(.83,.958,fine*.69+wash*.31);
+        albedo=lerp(grass,rock*(.928+.128*low-.19*crack),rockWeight)*detail;
+        rough=.89-.15*rockWeight;
+        ao=1.-.11*rockWeight-.12*(1-ramp);
+        float bump=.013*(fine-.5)+.04*(wash-.5);
+        float3 x=ddx(pos),y=ddy(pos),d1=cross(y,n),d2=cross(n,x);
+        float det=dot(x,d1);
+        n=normalize(n-sign(det)*(ddx(bump)*d1+ddy(bump)*d2)/max(.00001,abs(det)));
+    }else if(flags!=0){
+        if(flags&1){
+            float4 texel=albedoTex.Sample(tile,uv);
+            clip(texel.a-alphaCutoff);
+            albedo*=texel.rgb;
+        }
+        if(flags&2)n=tangentNormal(pos,uv,n,normalTex.Sample(tile,uv).xyz*2.-1.);
+        if(flags&4){
+            float2 mr=metalRoughTex.Sample(tile,uv).bg;
+            metal*=mr.x;rough*=mr.y;
+        }
+        if(flags&8)ao*=lerp(1.,aoTex.Sample(tile,uv).r,occlusionStrength);
+        if(flags&16)emissive=emissiveTex.Sample(tile,uv).rgb*max(0.,emission);
+    }
     rough=clamp(rough,.065,1.);
     float nl=saturate(dot(n,SUN)),nv=clamp(dot(n,v),.001,1.);
     float3 halfDir=SUN+v;
@@ -118,6 +199,7 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
     float3 spec=D*G*F/max(.00001,4*nl*nv);
     float3 diffuse=(1.-F)*(1.-metal)*albedo*.318309886;
     float3 direct=(diffuse+spec)*nl*shadow*sunColor*sunLight.w*2.44;
+    if(scene.x>0)direct+=lightSum(pos,n,v,albedo,metal,nv,f0,a2,k);
     float3 ambSky=palette(float3(.385,.587,.767),float3(.469,.427,.694),float3(.152,.266,.49));
     float3 bounce=palette(float3(.338,.264,.211),float3(.343,.192,.166),float3(.109,.115,.243));
     float3 ambient=lerp(bounce,ambSky,saturate(.53+.52*n.y));
@@ -125,12 +207,13 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
     float3 envF=lerp(schlick(f0,nv),f0,rough*.79);
     float3 indirect=((1.-envF)*(1.-metal)*albedo*ambient+specEnv(R,rough)*envF*(1.-.73*rough))*ao;
     float rim=pow(1.-nv,3.);
-    float3 glow=(albedo+base*.211)*max(0.,emission)+edgeLight;
+    float3 glow=emissive+edgeLight;
     if(mat==12){glow*=.8;indirect*=.91;}
     float3 color=film(direct+indirect+.217*rim*accent+glow);
     color=lerp(color,float3(1,.89,.743),saturate(p.material.y)*.91);
     if(p.params.z>.5)color=lerp(color,float3(1,.719,.2),.207+rim*.79);
     float fog=1.-exp2(-max(0.,dist-rightRay.w)*.0177);
+    if(VALLEY)fog=1.-exp2(-max(0.,dist-rightRay.w)*.0114);
     if(mat==14)fog=max(fog,saturate(.25+dist*.007));
     float3 hazeColor=lerp(haze(),sunColor,.14*saturate(dot(SUN,-v)));
     color=lerp(color,hazeColor,saturate(fog));

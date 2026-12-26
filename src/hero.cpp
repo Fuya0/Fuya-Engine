@@ -291,8 +291,8 @@ struct Writer {
         return format(R"({{"inverseBindMatrices":{},"skeleton":0,"joints":{}}})",attr(inv,"MAT4"),array(joints));
     }
     void motion(const Actor& actor,int index){
-        constexpr const char* names[]{"idle","run","attack","hit","death"};
-        float duration=std::array{2.4f,.66f,.6f,.35f,.9f}[index];
+        constexpr const char* names[]{"idle","run","attack","hit","death","sprint","jump","dash"};
+        float duration=std::array{2.4f,.66f,.6f,.35f,.9f,.63f,.44f,.395f}[index];
         constexpr int steps=20;
         std::vector<float> time;
         std::vector<V3> hips;
@@ -356,6 +356,39 @@ struct Writer {
                 r[Hip]={-87*fall,9*fall,4*fall};r[Head]={-6*fall,0,0};
                 r[ArmR].z+=51*fall;r[ArmL].z-=43*fall;r[Blade].z-=45*fall;
             }
+            if(index==5){
+                // Deep forward lean and wider leg separation on a sprint.
+                shift.y+=.086f*std::abs(breath)-.04f;
+                r[Body]={23,15*breath,6*breath};r[Head]={-13,-9*breath,0};
+                for(int side:{-1,1}){
+                    float v=side*breath;
+                    int leg=side>0?LegR:LegL,arm=side>0?ArmR:ArmL;
+                    r[leg]={-21+59*v,0,0};
+                    r[leg+1]={21+60*std::max(0.f,-std::cos(phase)*side),0,0};
+                    r[arm]={-8-46*v,0,14.f*side};
+                    r[arm+1]={-51+14*v,0,0};
+                }
+                r[Cape]={52+6*std::sin(phase*2),0,0};
+                r[Hem]={21+7*std::sin(phase*2-.84f),0,0};
+                r[Blade]={56+12*breath,0,-38};r[Crest]={-18*breath,0,0};
+            }
+            if(index==6){
+                // Flight stays in-place. The rigid body supplies the ballistic arc.
+                float tuck=std::sin(t*std::numbers::pi_v<float>);
+                r[LegR]={-42-25*tuck,0,4};r[FootR]={57+11*tuck,0,0};
+                r[LegL]={10-20*tuck,0,-4};r[FootL]={35+25*tuck,0,0};
+                r[Body]={13-12*tuck,18,0};r[Head]={-7,-11,0};
+                r[ArmL]={-58-21*tuck,0,-40};r[ArmR]={20,12,32+26*tuck};
+                r[Cape]={43-16*breath,0,5};r[Hem]={13-14*breath,0,0};
+            }
+            if(index==7){
+                float lean=std::sin(t*std::numbers::pi_v<float>);
+                shift.y-=.18f+.09f*lean;
+                r[Body]={39+14*lean,-21,11};r[Head]={-30,20,-12};
+                r[LegR]={19,0,3};r[FootR]={27,0,0};r[LegL]={-76,0,-7};r[FootL]={83,0,0};
+                r[ArmR]={34,11,37};r[ArmL]={-90,0,-22};
+                r[Cape]={37+12*lean,0,-6};r[Hem]={11,0,0};r[Blade]={43,-12,-42};
+            }
             time.push_back(t*duration);
             hips.push_back({shift.x,shift.y,-shift.z});
             for(int j=0;j<Total;++j){
@@ -377,7 +410,7 @@ struct Writer {
     std::string build(const Actor& actor){
         mesh(actor);
         auto bones=skeleton(actor);
-        for(int i=0;i<5;++i)motion(actor,i);
+        for(int i=0;i<(actor.guard?5:8);++i)motion(actor,i);
         auto json=format(R"({{"asset":{{"version":"2.0","generator":"Fuya Forge"}},"scene":0,"scenes":[{{"nodes":[0,{}]}}],"nodes":{},"skins":[{}],"animations":{},"materials":{},"meshes":[{{"primitives":{}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":{},"accessors":{}}})",
             int(Total),array(nodes),bones,array(clips),array(materials),array(meshes),binary.size(),array(views),array(accessors));
         while(json.size()%4)json+=' ';

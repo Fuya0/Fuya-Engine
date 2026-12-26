@@ -9,27 +9,48 @@ using studio::V3;
 using studio::Vertex3D;
 using studio::GltfVertex;
 constexpr auto source=R"sh(
+struct PointLight {float4 centrePower,axisCone,rgbInvRange2;};
 cbuffer Camera : register(b0) {
     row_major float4x4 viewProj, shadowVP;
     float4 eyeTime, sunLight, rightRay, upRay, fwdTheme;
+    float4 scene; // local light count, terrain mode, inverse shadow map size
+    PointLight lights[16];
+};
+cbuffer Surface : register(b1){
+    uint flags;
+    float normalScale,occlusionStrength,alphaCutoff;
+    float repeatUV;
+    float3 reserve;
 };
 Texture2D<float> occlusion : register(t0);
+Texture2D<float4> albedoTex : register(t1);
+Texture2D<float4> normalTex : register(t2);
+Texture2D<float4> metalRoughTex : register(t3);
+Texture2D<float4> aoTex : register(t4);
+Texture2D<float4> emissiveTex : register(t5);
+SamplerState tile : register(s1);
 SamplerComparisonState shadowFilter : register(s0);
 #define THEME fwdTheme.w
 #define TIME eyeTime.w
 #define EYE eyeTime.xyz
 #define SUN sunLight.xyz
 #define ADVENTURE (upRay.w > .5)
+#define VALLEY (scene.y > .5)
 
 struct Vertex {
     float3 p: POSITION;
     float3 n: NORMAL;
     float4 tint: COLOR;
     float3 pbr: MATERIAL;
+    float2 uv: TEXCOORD0;
     float4 x: INST0; float4 y: INST1; float4 z: INST2;
     float4 base: INST3;
     float4 params: INST4;
     float4 surface: INST5;
+#ifdef SKIN
+    uint4 joints: BLENDINDICES0;
+    float4 weights: BLENDWEIGHT0;
+#endif
 };
 struct Pixel {
     float4 pos: SV_POSITION;
@@ -39,16 +60,45 @@ struct Pixel {
     float4 base: TEXCOORD1;
     nointerpolation float4 params: TEXCOORD2;
     nointerpolation float2 material: TEXCOORD3;
+    float3 uvPaint: TEXCOORD4;
 };
+#ifdef SKIN
+Buffer<float4> bones : register(t6);
+#endif
+// Bind geometry is immutable. Each instance selects its own contiguous
+// palette of affine transforms and inverse-transpose normal transforms.
+void deform(inout Vertex v){
+#ifdef SKIN
+    float3 p=0, n=0;
+    [unroll] for(int j=0;j<4;++j){
+        float w=v.weights[j];
+        if(w>0){
+            uint a=(uint(v.surface.w)+v.joints[j])*8;
+            p+=w*(v.p.x*bones[a].xyz + v.p.y*bones[a+1].xyz + v.p.z*bones[a+2].xyz + bones[a+3].xyz);
+            n+=w*(v.n.x*bones[a+4].xyz + v.n.y*bones[a+5].xyz + v.n.z*bones[a+6].xyz);
+        }
+    }
+    v.p=p;
+    v.n=n;
+#endif
+}
 float3 worldPos(Vertex v){
     float4 q=float4(v.p,1);
     return float3(dot(q,v.x),dot(q,v.y),dot(q,v.z));
 }
-float4 shadowVS(Vertex v): SV_POSITION{
-    return mul(float4(worldPos(v),1),shadowVP);
+struct Depth {float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};
+Depth shadowVS(Vertex v){
+    deform(v);
+    Depth d;
+    d.pos=mul(float4(worldPos(v),1),shadowVP);
+    d.uv=v.uv;
+    return d;
 }
+void cutoutPS(Depth p){clip(albedoTex.Sample(tile,p.uv*repeatUV).a-alphaCutoff);}
 Pixel worldVS(Vertex v){
+    deform(v);
     Pixel p;
+    p.uvPaint=float3(v.uv,v.pbr.z);
     float3x3 m=float3x3(v.x.xyz,v.y.xyz,v.z.xyz);
     float3x3 t=transpose(m);
     float3 sq=float3(dot(t[0],t[0]),dot(t[1],t[1]),dot(t[2],t[2]));
@@ -134,12 +184,12 @@ float4 skyPS(SkyVertex v):SV_TARGET{
         [unroll]for(int j=0;j<3;++j){
             float2 seed=curve*(5.7+j*2.2)+7.31*j+14;
             float ridge=1.-abs(noise(seed)-.52)*1.8;
-            float altitude=.084-.083*j+.183*ridge*ridge+.053*noise(seed*5.23)+.032*noise(seed*10.4)-.116;
+            float altitude=(VALLEY?.089:.084)-.083*j+(VALLEY?.233:.183)*ridge*ridge+.053*noise(seed*5.23)+.032*noise(seed*10.4)-.116;
             float snow=smoothstep(.006,.08,altitude-.095+.055*j+noise(seed*17)*.057);
             float back=smoothstep(.003,.009,altitude-d.y);
             float fog=saturate(.18+max(.0,altitude-d.y)*4.85);
             float3 rock=palette(float3(.214,.407,.554),float3(.343,.26,.44),float3(.044,.09,.205));
-            rock=lerp(rock,white,snow*.35);
+            rock=lerp(rock,white,snow*(VALLEY?.56:.35));
             c=lerp(c,lerp(rock,mistColor,.7-.19*j),back*(1-fog));
         }
         float sunset=max(0.,dot(d,normalize(float3(-.53,.185,.87))));
@@ -154,7 +204,7 @@ float visibility(float3 p,float3 n,float NoL){
     float2 uv=q.xy*float2(.5,-.5)+.5;
     if(any(abs(q.xy)>.99)||q.z<=0||q.z>=1)return 1;
     float z=q.z-.00029-.00025*(1.-NoL);
-    float s=.72/1024;
+    float s=.75*scene.z;
     return .25*(occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(-s,s),z)
                +occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(s,s),z)
                +occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(-s,-s),z)
@@ -172,7 +222,7 @@ float4 worldPS(Pixel p):SV_TARGET{
     int mat=(int)p.base.a;
     float emission=p.params.x,rough=p.params.y;
     float nl=saturate(dot(n,SUN)),nv=saturate(dot(n,V));
-    if(ADVENTURE||mat>=10||p.material.x>.0001||p.material.y>.0001)
+    if(flags!=0||scene.x>0||ADVENTURE||mat>=10||p.material.x>.0001||p.material.y>.0001)
         return pbrShade(p,n,V,dist,base,q,mat,emission,rough);
     float lit=mat==5?1:visibility(p.world,n,nl);
     float fresnel=pow(1-nv,3);
@@ -326,12 +376,44 @@ Triangles shape(int id){
     }
     return result;
 }
+struct Lamp {
+    XMFLOAT4 centrePower,axisCone,rgbInvRange2;
+};
+constexpr unsigned shadowSize=1280;
 struct Camera {
     XMFLOAT4X4 viewProj{},shadowVP{};
     XMFLOAT4 eyeTime{},sunLight{},rightRay{},upRay{},forward{};
+    XMFLOAT4 scene{};
+    std::array<Lamp,16> lights{};
     XMMATRIX billboard{XMMatrixIdentity()};
 };
 constexpr unsigned cameraBytes=offsetof(Camera,billboard);
+float pulse(const Object3D& o,float time){
+    return o.pulse>0?1.f+.25f*std::sin(time*o.pulse*XM_2PI+o.id*2.31f):1.f;
+}
+void gatherLights(Camera& data,const studio::Space& space,float time){
+    std::vector<std::pair<float,const Object3D*>> visible;
+    for(auto& o:space.objects)if(o.visible&&o.role==Role3D::Light&&o.intensity>0&&o.radius>0){
+        auto delta=o.pos-space.camera.target;
+        float sq=delta.x*delta.x+delta.z*delta.z+delta.y*delta.y;
+        visible.emplace_back(sq,&o);
+    }
+    size_t count=std::min(visible.size(),data.lights.size());
+    std::partial_sort(visible.begin(),visible.begin()+count,visible.end(),
+       [](auto& a,auto& b){return a.first<b.first;});
+    for(size_t i=0;i<count;++i){
+        auto& o=*visible[i].second;
+        auto& lamp=data.lights[i];
+        studio::Camera3D axis;
+        axis.yaw=o.rotation.y;axis.pitch=o.rotation.x;
+        auto d=studio::viewForward(axis);
+        lamp.centrePower={o.pos.x,o.pos.y,o.pos.z,o.intensity*4.3f*pulse(o,time)};
+        lamp.axisCone={d.x,d.y,d.z,o.cone>0?std::cos(XMConvertToRadians(o.cone)):-1.f};
+        auto linear=[&](int n){return std::pow(float((o.color>>n)&255u)/255.f,2.2f);};
+        lamp.rgbInvRange2={linear(16),linear(8),linear(0),1.f/(o.radius*o.radius)};
+    }
+    data.scene={float(count),space.terrain.valid()?1.f:0.f,1.f/shadowSize,0};
+}
 Camera cameraFor(const studio::Space& space,float time,float aspect){
     const auto& cam=space.camera;
     V3 eye=studio::eyePoint(cam),d=studio::viewForward(cam);
@@ -344,7 +426,7 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     float cot=std::tan(fov*.5f);
     V3 sun=normal(space.sun); // Zero-length input falls back to vertical light.
     auto view=XMMatrixLookToLH(point(eye),dir(d),dir(up));
-    auto proj=XMMatrixPerspectiveFovLH(fov,aspect,.075f,260.f);
+    auto proj=XMMatrixPerspectiveFovLH(fov,aspect,.075f,space.terrain.valid()?880.f:260.f);
     auto lightUp=std::abs(sun.y)>.985f?V3{1,0,0}:V3{0,1,0};
     auto light=XMMatrixLookAtLH(point(cam.target+sun*74),point(cam.target),dir(lightUp));
     float extent=std::clamp(1.8f*cam.distance,26.f,99.f);
@@ -356,44 +438,187 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     data.rightRay={right.x*cot*aspect,right.y*cot*aspect,right.z*cot*aspect,cam.distance+6};
     data.upRay={up.x*cot,up.y*cot,up.z*cot,space.adventure?1.f:0.f};
     data.forward={d.x,d.y,d.z,float(space.theme)};
+    gatherLights(data,space,time);
     data.billboard=XMMATRIX(dir(right),dir(up),dir(d),XMVectorSet(0,0,0,1));
     return data;
 }
 struct Instance {
     XMFLOAT4 x,y,z,base,params,surface;
 };
+// Linear and sRGB variants cannot share an SRV or a mip chain. Entries stay
+// alive for both editor views, with content comparison once per view.
+struct MapPool {
+    struct Texture {
+        std::string bytes;
+        ComPtr<ID3D11ShaderResourceView> view;
+        unsigned seen{};
+        size_t bytesOnGpu{};
+    };
+    std::map<std::string,Texture> textures;
+    ComPtr<IWICImagingFactory> wic;
+    ID3D11Device* device{};
+    ID3D11DeviceContext* commands{};
+    size_t used{};
+    unsigned serial{};
+    void begin(ID3D11Device* d,ID3D11DeviceContext* dc){
+        device=d;commands=dc;++serial;
+        std::erase_if(textures,[&](const auto& pair){
+            auto& t=pair.second;
+            if(serial-t.seen<=2)return false;
+            used-=t.bytesOnGpu;
+            return true;
+        });
+    }
+    ID3D11ShaderResourceView* get(std::string key,const std::string& bytes,bool srgb){
+        if(bytes.empty())return nullptr;
+        key.insert(key.begin(),srgb?'s':'l');
+        auto& t=textures[key];
+        if(t.seen==serial)return t.view.Get();
+        t.seen=serial;
+        if(t.bytes==bytes)return t.view.Get();
+        used-=t.bytesOnGpu;
+        t.view.Reset();t.bytesOnGpu=0;t.bytes=bytes;
+        if(!wic)check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
+               IID_PPV_ARGS(&wic)),"Create material image decoder");
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> bitmap;
+        ComPtr<IWICFormatConverter> rgb;
+        check(wic->CreateStream(&stream),"Create material stream");
+        if(FAILED(stream->InitializeFromMemory((BYTE*)t.bytes.data(),DWORD(bytes.size())))||
+           FAILED(wic->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnLoad,&decoder))||
+           FAILED(decoder->GetFrame(0,&bitmap)))return nullptr;
+        UINT w=0,h=0;
+        if(FAILED(bitmap->GetSize(&w,&h))||!w||!h||w>4096||h>4096)return nullptr;
+        const size_t bytesNeeded=(size_t(w)*h*16+2)/3;
+        if(used+bytesNeeded>size_t(384)*1024*1024){
+            // May be a transient overlap between two projects.
+            t.bytes.clear();return nullptr;
+        }
+        check(wic->CreateFormatConverter(&rgb),"Create material converter");
+        if(FAILED(rgb->Initialize(bitmap.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,
+                  nullptr,0,WICBitmapPaletteTypeCustom)))return nullptr;
+        std::vector<BYTE> rgba(w*h*4);
+        if(FAILED(rgb->CopyPixels(nullptr,w*4,UINT(rgba.size()),rgba.data())))return nullptr;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=w;desc.Height=h;desc.ArraySize=desc.SampleDesc.Count=1;
+        desc.Format=srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+        desc.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        ComPtr<ID3D11Texture2D> tex;
+        check(device->CreateTexture2D(&desc,nullptr,&tex),"Create material texture");
+        check(device->CreateShaderResourceView(tex.Get(),nullptr,&t.view),"Create material view");
+        commands->UpdateSubresource(tex.Get(),0,nullptr,rgba.data(),w*4,0);
+        commands->GenerateMips(t.view.Get());
+        used+=bytesNeeded;t.bytesOnGpu=bytesNeeded;
+        return t.view.Get();
+    }
+    ID3D11ShaderResourceView* projectMap(const studio::Project& p,const std::string& key,bool srgb){
+        auto* a=key.empty()?nullptr:p.asset(key);
+        return a&&a->kind==studio::Kind::Image?get(key,a->data,srgb):nullptr;
+    }
+};
+struct Surface {
+    UINT flags{};
+    float normalScale{1},occlusion{1},alphaCutoff{};
+    float uvScale{1},pad[3]{};
+    bool operator==(const Surface&) const=default;
+};
+struct Section {
+    UINT first{},count{};
+    Surface surface;
+    std::array<ID3D11ShaderResourceView*,5> maps{};
+    void bind(UINT i,ID3D11ShaderResourceView* srv){
+        if(srv){surface.flags|=1u<<i;maps[i]=srv;}
+    }
+    void overrides(MapPool& cache,const studio::Project& p,const Object3D& o){
+        surface.uvScale=o.uvScale;
+        bind(0,cache.projectMap(p,o.albedoMap,true));
+        bind(1,cache.projectMap(p,o.normalMap,false));
+        bind(2,cache.projectMap(p,o.metalRoughMap,false));
+        bind(3,cache.projectMap(p,o.aoMap,false));
+        bind(4,cache.projectMap(p,o.emissiveMap,true));
+    }
+};
+bool painted(const Object3D& o){
+    return !o.albedoMap.empty()||!o.normalMap.empty()||!o.metalRoughMap.empty()||
+           !o.aoMap.empty()||!o.emissiveMap.empty();
+}
 struct Mesh {
     ComPtr<ID3D11Buffer> geometry;
-    unsigned vertices{},start{},firstVertex{};
+    unsigned vertices{},start{};
+    bool skin{};
     std::vector<Instance> batch;
+    std::vector<Section> sections;
     void upload(ID3D11Device* device,const Triangles& sourceData){
         std::vector<GltfVertex> packed;
         packed.reserve(sourceData.size());
-        for(auto& v:sourceData)packed.push_back({v.pos,v.normal});
+        for(auto& v:sourceData){
+            auto n=v.normal,p=v.pos;
+            // Primitive and OBJ meshes use a dominant-face projection.
+            float u=std::abs(n.x)>.707f?-p.z:p.x;
+            float w=std::abs(n.y)>.707f?p.z:-p.y;
+            GltfVertex vertex{p,n};vertex.u=u+.5f;vertex.v=w+.5f;
+            packed.push_back(vertex);
+        }
         upload(device,packed);
     }
-    void upload(ID3D11Device* device,const std::vector<GltfVertex>& sourceData){
+    template<typename Vertex>
+    void upload(ID3D11Device* device,const std::vector<Vertex>& sourceData){
         if(sourceData.empty())return;
         D3D11_BUFFER_DESC desc{};
         desc.Usage=D3D11_USAGE_IMMUTABLE;
-        desc.ByteWidth=UINT(sourceData.size()*sizeof(GltfVertex));
+        desc.ByteWidth=UINT(sourceData.size()*sizeof(Vertex));
         desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
         D3D11_SUBRESOURCE_DATA init{sourceData.data(),0,0};
         check(device->CreateBuffer(&desc,&init,&geometry),"Upload 3D mesh");
         vertices=unsigned(sourceData.size());
+        skin=sizeof(Vertex)==sizeof(studio::GltfSkinVertex);
     }
 };
-struct Model {std::string bytes;Mesh mesh;studio::GltfModel imported;bool used{};};
+struct Model {
+    std::string bytes;
+    Mesh mesh;
+    studio::GltfModel imported;
+    bool used{};
+    void ranges(MapPool& cache,const std::string& name){
+        mesh.sections.clear();
+        if(imported.images.empty())return;
+        for(auto& p:imported.parts){
+            Section s;
+            s.first=p.first;s.count=p.count;
+            s.surface.normalScale=p.normalScale;s.surface.occlusion=p.occlusion;
+            s.surface.alphaCutoff=p.alphaCutoff;
+            for(unsigned i=0;i<p.maps.size();++i){
+                auto id=p.maps[i];
+                if(id<0||id>=int(imported.images.size()))continue;
+                s.bind(i,cache.get(name+"/"+std::to_string(id),imported.images[id],i==0||i==4));
+            }
+            // Concatenate adjacent ranges that differ only in vertex factors.
+            if(!mesh.sections.empty()){
+                auto& last=mesh.sections.back();
+                if(last.surface==s.surface&&last.maps==s.maps&&last.first+last.count==s.first){
+                    last.count+=s.count;continue;
+                }
+            }
+            mesh.sections.push_back(s);
+        }
+    }
+};
 struct DrawList{
     std::array<Mesh,10> primitives;
     std::map<std::string,Model> models;
     std::vector<Mesh*> batches;
-    // Dynamic poses share one vertex stream per view. Each range has its own
-    // transform and enters both shadow and color passes at the same clip time.
-    std::vector<GltfVertex> stream,scratch;
-    std::map<int,Mesh> posed;
-    unsigned instances{};
-    void begin(ID3D11Device* device){
+    MapPool images;
+    Mesh ground;
+    studio::Terrain cached;
+    std::vector<studio::GltfBone> stream,palette;
+    // Repeated scenery with identical map bindings shares a single draw.
+    using MaterialKey=std::tuple<std::uintptr_t,float,std::array<std::string,5>>;
+    std::map<MaterialKey,Mesh> overrides;
+    unsigned instances{},paletteBase{},skinned{};
+    void begin(ID3D11Device* device,ID3D11DeviceContext* commands){
+        images.begin(device,commands);
         for(int i=0;i<int(primitives.size());i++){
             auto& m=primitives[i];
             if(!m.geometry&&i!=int(Mesh3D::Model))m.upload(device,shape(i));
@@ -401,8 +626,8 @@ struct DrawList{
         }
         std::erase_if(models,[](const auto& pair){return !pair.second.used;});
         for(auto& [_,m]:models){m.mesh.batch.clear();m.used=false;}
-        batches.clear();stream.clear();posed.clear();
-        instances=0;
+        batches.clear();stream.clear();overrides.clear();ground.batch.clear();
+        instances=skinned=paletteBase=0;
     }
     Mesh& lookup(ID3D11Device* device,const studio::Project& project,const Object3D& item,float time){
         if(item.shape==Mesh3D::Pilot)return primitives[unsigned(Mesh3D::Sphere)];
@@ -417,32 +642,84 @@ struct DrawList{
                 m.bytes=asset->data;
                 std::string error;
                 if(studio::gltfName(item.mesh)){
-                    if(studio::parseGltf(m.bytes,m.imported,error)&&m.imported.clips.empty()){
-                        studio::sampleGltf(m.imported,{},0,scratch);
-                        m.mesh.upload(device,scratch);
+                    if(studio::parseGltf(m.bytes,m.imported,error)){
+                        if(!m.imported.clips.empty()||m.imported.joints){
+                            std::vector<studio::GltfSkinVertex> bind;
+                            studio::gltfSkin(m.imported,bind);
+                            m.mesh.upload(device,bind);
+                        }else{
+                            std::vector<GltfVertex> vertices;
+                            studio::sampleGltf(m.imported,{},0,vertices);
+                            m.mesh.upload(device,vertices);
+                        }
                     }
                 }else{
                     Triangles vertices;
                     if(studio::parseObj(m.bytes,vertices,error))m.mesh.upload(device,vertices);
                 }
             }
+            if(!m.used)m.ranges(images,item.mesh);
             m.used=true;
-            if(m.mesh.geometry)return m.mesh;
-            if(!m.imported.clips.empty()&&stream.size()+size_t(m.imported.triangles)*3<=3000000){
-                const auto& clip=item.clip.empty()?m.imported.clips.front().name:item.clip;
-                float seconds=(item.animTime<0?time:item.animTime)*item.animationSpeed;
-                bool loop=item.animTime<0||(clip!="death"&&clip!="hit"&&clip!="attack");
-                studio::sampleGltf(m.imported,clip,seconds,scratch,loop);
-                if(!scratch.empty()){
-                    auto& dynamic=posed[item.id];
-                    dynamic.firstVertex=unsigned(stream.size());
-                    dynamic.vertices=unsigned(scratch.size());
-                    stream.insert(stream.end(),scratch.begin(),scratch.end());
-                    return dynamic;
-                }
+            if(m.mesh.geometry&&m.mesh.skin){
+                using M=decltype(item.motion);
+                studio::GltfBlend state;
+                state.clip=item.clip;
+                if(state.clip.empty()&&!m.imported.clips.empty())state.clip=m.imported.clips.front().name;
+                state.time=(item.animTime<0?time:item.animTime)*item.animationSpeed;
+                state.loop=item.animTime<0||(item.motion!=M::Death&&item.motion!=M::Hit&&item.motion!=M::Attack);
+                state.previous=item.previousClip;
+                state.previousTime=item.previousTime*item.animationSpeed;
+                state.previousLoop=state.previous!="death"&&state.previous!="hit"&&state.previous!="attack";
+                state.blend=item.blend;
+                if(!studio::gltfPalette(m.imported,state,palette)||palette.empty()||
+                   stream.size()+palette.size()>524288)return primitives[0];
+                paletteBase=UINT(stream.size());
+                stream.insert(stream.end(),palette.begin(),palette.end());
             }
+            if(m.mesh.geometry)return m.mesh;
         }
         return primitives[0];
+    }
+    Mesh& surface(Mesh& sourceMesh,const studio::Project& p,const Object3D& item){
+        if(!painted(item)&&(item.uvScale==1||sourceMesh.sections.empty()))return sourceMesh;
+        auto [it,added]=overrides.try_emplace(MaterialKey{
+            reinterpret_cast<std::uintptr_t>(sourceMesh.geometry.Get()),item.uvScale,
+            {item.albedoMap,item.normalMap,item.metalRoughMap,item.aoMap,item.emissiveMap}});
+        auto& result=it->second;
+        if(!added)return result;
+        result.geometry=sourceMesh.geometry;result.vertices=sourceMesh.vertices;
+        result.skin=sourceMesh.skin;result.sections=sourceMesh.sections;
+        if(result.sections.empty())result.sections.emplace_back().count=result.vertices;
+        for(auto& sec:result.sections)sec.overrides(images,p,item);
+        return result;
+    }
+    void terrain(ID3D11Device* d,const studio::Project& project,const studio::Terrain& t){
+        if(!t.valid())return;
+        if(!ground.geometry||cached!=t){
+            cached=t;ground={};
+            std::vector<GltfVertex> grid(t.heights.size());
+            for(int z=0;z<t.n;++z)for(int x=0;x<t.n;++x){
+                auto i=z*t.n+x;
+                auto& vert=grid[i];
+                auto dx=t.point(std::min(t.n-1,x+1),z)-t.point(std::max(0,x-1),z);
+                auto dz=t.point(x,std::min(t.n-1,z+1))-t.point(x,std::max(0,z-1));
+                vert.pos=t.point(x,z);vert.normal=normal(cross(dz,dx));
+                vert.emission=t.paint[i]*(1.f/255); // custom terrain varying, never glow
+            }
+            std::vector<GltfVertex> result;
+            result.reserve(6*(t.n-1)*(t.n-1));
+            for(int z=0;z<t.n-1;++z)for(int x=0;x<t.n-1;++x){
+                int i=z*t.n+x;
+                for(int k:{i,i+t.n,i+1,i+1,i+t.n,i+t.n+1})result.push_back(grid[k]);
+            }
+            ground.upload(d,result);
+        }
+        Section material;
+        material.count=ground.vertices;
+        material.bind(0,images.projectMap(project,t.grass,true));
+        material.bind(1,images.projectMap(project,t.rock,true));
+        ground.sections={material};
+        add(ground,XMMatrixIdentity(),0xffffff,18,0,.88f,0);
     }
     void add(Mesh& mesh,FXMMATRIX world,unsigned rgb,float kind,float glow,float rough,float sel,float seed=0,float metallic=0,float flash=0,bool authored=false){
         if(!mesh.vertices||instances>=49152)return;
@@ -452,7 +729,8 @@ struct DrawList{
         XMStoreFloat4(&a.x,t.r[0]);XMStoreFloat4(&a.y,t.r[1]);XMStoreFloat4(&a.z,t.r[2]);
         a.base={float((rgb>>16)&255)/255,float((rgb>>8)&255)/255,float(rgb&255)/255,kind};
         a.params={glow,rough,sel,seed};
-        a.surface={metallic,flash,authored?1.f:0.f,0};
+        a.surface={metallic,flash,authored?1.f:0.f,mesh.skin?float(paletteBase):0.f};
+        if(mesh.skin)++skinned;
         mesh.batch.push_back(a);
         ++instances;
     }
@@ -590,13 +868,38 @@ struct World {
     void object(ID3D11Device* device,const studio::Project& project,const Object3D& o,int focused){
         if(!o.visible)return;
         selected=(focused>0&&o.id==focused)?1.f:0.f;
+        // Preserve off-screen casters in the local shadow volume. The asset
+        // height alone is insufficient to bound arbitrary glTF, so do not
+        // apply this coarse test to imported geometry.
+        if(space.terrain.valid()&&!selected&&o.shape!=Mesh3D::Model){
+            V3 delta=o.pos-space.camera.target;
+            float r=1.12f*std::max({o.size.x,o.size.y,o.size.z})+2;
+            float shadowRadius=std::clamp(space.camera.distance*1.8f,26.f,99.f);
+            if(delta.x*delta.x+delta.y*delta.y+delta.z*delta.z>(shadowRadius+r)*(shadowRadius+r)){
+                auto proj=[&](const XMFLOAT4& axis){return delta.x*axis.x+delta.y*axis.y+delta.z*axis.z;};
+                float z=proj(data.forward)+space.camera.distance;
+                if(z< -r)return;
+                auto outside=[&](const XMFLOAT4& axis){
+                    float tan2=axis.x*axis.x+axis.y*axis.y+axis.z*axis.z;
+                    return std::abs(proj(axis))>z*tan2+r*std::sqrt(tan2*(1+tan2));
+                };
+                if(outside(data.upRay)||outside(data.rightRay))return;
+            }
+        }
         root=transform({1,1,1},o.rotation,o.pos);
-        if(space.adventure&&sanctuary(o))return;
-        if(o.shape==Mesh3D::Box&&(o.role==Role3D::Platform||o.role==Role3D::Mover||o.role==Role3D::Spring)){
+        if(o.role==Role3D::Light){
+            float k=pulse(o,time)*std::clamp(o.intensity*.17f,0.f,2.f);
+            part(gem,{},{.145f,.224f,.145f},o.color,k*2.14f,.12f,17);
+            auraAt({},{1.66f,1.66f,1},o.color,.33f*k);
+            auraAt({},{.66f,.66f,1},0xfff4d8,.54f*k);
+            return;
+        }
+        if(space.adventure&&!painted(o)&&sanctuary(o))return;
+        if(!painted(o)&&o.shape==Mesh3D::Box&&(o.role==Role3D::Platform||o.role==Role3D::Mover||o.role==Role3D::Spring)){
             deck(o);
             return;
         }
-        if(o.role==Role3D::Exit&&o.shape==Mesh3D::Ring){gate(o);return;}
+        if(o.role==Role3D::Exit&&o.shape==Mesh3D::Ring&&!painted(o)){gate(o);return;}
         bool bot=o.shape==Mesh3D::Pilot||(o.role==Role3D::Player&&o.shape==Mesh3D::Sphere);
         bool jewel=o.role==Role3D::Pickup;
         bool danger=o.role==Role3D::Hazard;
@@ -604,7 +907,7 @@ struct World {
         if(jewel&&o.shape==Mesh3D::Crystal)
             root=XMMatrixRotationY(.95f*time+float(o.id)) * root;
         bool gltf=o.shape==Mesh3D::Model&&studio::gltfName(o.mesh);
-        auto& mesh=list.lookup(device,project,o,time);
+        auto& mesh=list.surface(list.lookup(device,project,o,time),project,o);
         auto size=gltf?V3{o.size.y,o.size.y,o.size.y}:o.size;
         list.add(mesh,XMMatrixScaling(size.x,size.y,size.z)*root,o.color,gltf?13.f:float(kind),o.glow,
             o.roughness,selected,0,o.metallic,o.flash,gltf&&o.authoredMaterial);
@@ -632,9 +935,10 @@ struct World {
             auraAt({}, {width*1.78f,o.size.y*1.82f,1},o.color,.22f*o.glow);
         }
     }
-    void build(ID3D11Device* device,const studio::Project& project,int focused){
-        list.begin(device);
+    void build(ID3D11Device* device,ID3D11DeviceContext* dc,const studio::Project& project,int focused){
+        list.begin(device,dc);
         for(const auto& o:space.objects)object(device,project,o,focused);
+        list.terrain(device,project,space.terrain);
         selected=0;
         root=XMMatrixIdentity();
         for(const auto& s:space.sparks){
@@ -642,7 +946,7 @@ struct World {
             part(gem,s.pos,{r,r*1.51f,r},s.color,.74f,.35f,0,{time*75,time*55,time*129});
             auraAt(s.pos,{r*4,r*4,1},s.color,.45f);
         }
-        if(space.adventure)citadels();else ruins();
+        if(space.terrain.valid())valley();else if(space.adventure)citadels();else ruins();
     }
 };
 
@@ -683,34 +987,37 @@ class Renderer {
     DrawList list_;
     std::array<Target,2> targets_{};
     ComPtr<ID3D11DeviceContext> deferred_;
-    ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_;
-    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_;
-    ComPtr<ID3D11InputLayout> layout_;
-    ComPtr<ID3D11Buffer> constants_,instances_,deformed_;
+    ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_;
+    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_;
+    ComPtr<ID3D11InputLayout> layout_,skinLayout_;
+    ComPtr<ID3D11Buffer> constants_,instances_,bones_,surface_;
+    ComPtr<ID3D11ShaderResourceView> palette_;
+    ComPtr<ID3D11SamplerState> tile_;
     ComPtr<ID3D11RasterizerState> state_;
     ComPtr<ID3D11DepthStencilView> shadow_;
     ComPtr<ID3D11ShaderResourceView> shadowView_;
     ComPtr<ID3D11SamplerState> sampler_;
     ComPtr<ID3D11BlendState> addLight_;
     ComPtr<ID3D11DepthStencilState> noWrite_;
-    UINT samples_{1},capacity_{},vertexCapacity_{};
-    static constexpr UINT mapSize=1024;
-    static ComPtr<ID3DBlob> compile(const char* entry,const char* profile){
+    UINT samples_{1},capacity_{},boneCapacity_{};
+    static constexpr UINT mapSize=shadowSize;
+    static ComPtr<ID3DBlob> compile(const char* entry,const char* profile,bool skin=false){
         ComPtr<ID3DBlob> blob,log;
-        auto hr=D3DCompile(source,std::strlen(source),"FuyaSpatial",nullptr,nullptr,entry,profile,
+        D3D_SHADER_MACRO defs[]={{"SKIN","1"},{nullptr,nullptr}};
+        auto hr=D3DCompile(source,std::strlen(source),"FuyaSpatial",skin?defs:nullptr,nullptr,entry,profile,
                            D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&log);
         if(FAILED(hr))throw std::runtime_error(log?(const char*)log->GetBufferPointer():"3D shader compilation failed");
         return blob;
     }
     void init(ID3D11Device* d,bool software){
         if(deferred_)return;
-        if(!software)for(UINT n:{4u,2u}){
+        if(!software)for(UINT n:{2u}){
             UINT colors=0,depths=0;
             if(SUCCEEDED(d->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM,n,&colors))&&colors&&
                SUCCEEDED(d->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT,n,&depths))&&depths){samples_=n;break;}
         }
-        auto vs=[&](const char* entry,ComPtr<ID3D11VertexShader>& shader){
-            auto blob=compile(entry,"vs_4_0");
+        auto vs=[&](const char* entry,ComPtr<ID3D11VertexShader>& shader,bool skin=false){
+            auto blob=compile(entry,"vs_4_0",skin);
             check(d->CreateVertexShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&shader),entry);
             return blob;
         };
@@ -719,9 +1026,14 @@ class Renderer {
             check(d->CreatePixelShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&shader),entry);
         };
         auto world=vs("worldVS",worldVS_);
+        auto skin=vs("worldVS",skinVS_,true);
+        vs("shadowVS",skinDepthVS_,true);
+        ps("cutoutPS",cutoutPS_);
         vs("shadowVS",depthVS_);vs("skyVS",skyVS_);
         ps("worldPS",worldPS_);ps("skyPS",skyPS_);ps("auraPS",auraPS_);
-        static_assert(sizeof(GltfVertex)==40&&offsetof(GltfVertex,color)==24&&offsetof(GltfVertex,metallic)==28);
+        static_assert(sizeof(studio::GltfSkinVertex)==80&&sizeof(studio::GltfBone)==128);
+        static_assert(sizeof(Surface)==32);
+        static_assert(sizeof(GltfVertex)==48&&offsetof(GltfVertex,color)==24&&offsetof(GltfVertex,metallic)==28);
         static_assert(sizeof(Instance)==96);
         constexpr auto data=DXGI_FORMAT_R32G32B32A32_FLOAT;
         constexpr auto per=D3D11_INPUT_PER_INSTANCE_DATA;
@@ -730,15 +1042,22 @@ class Renderer {
             {"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,12,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"COLOR",0,DXGI_FORMAT_R8G8B8A8_UNORM,0,24,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"MATERIAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,28,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,40,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"INST",0,data,1,0,per,1},{"INST",1,data,1,16,per,1},{"INST",2,data,1,32,per,1},
-            {"INST",3,data,1,48,per,1},{"INST",4,data,1,64,per,1},{"INST",5,data,1,80,per,1}
+            {"INST",3,data,1,48,per,1},{"INST",4,data,1,64,per,1},{"INST",5,data,1,80,per,1},
+            {"BLENDINDICES",0,DXGI_FORMAT_R32G32B32A32_UINT,0,48,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"BLENDWEIGHT",0,data,0,64,D3D11_INPUT_PER_VERTEX_DATA,0}
         };
-        check(d->CreateInputLayout(layout,UINT(std::size(layout)),world->GetBufferPointer(),
+        check(d->CreateInputLayout(layout,UINT(std::size(layout))-2,world->GetBufferPointer(),
               world->GetBufferSize(),&layout_),"Create instanced 3D layout");
+        check(d->CreateInputLayout(layout,UINT(std::size(layout)),skin->GetBufferPointer(),
+              skin->GetBufferSize(),&skinLayout_),"Create skinned 3D layout");
         D3D11_BUFFER_DESC uniform{};
         uniform.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         uniform.ByteWidth=cameraBytes;
         check(d->CreateBuffer(&uniform,nullptr,&constants_),"Create camera buffer");
+        uniform.ByteWidth=sizeof(Surface);
+        check(d->CreateBuffer(&uniform,nullptr,&surface_),"Create material parameters");
 
         D3D11_TEXTURE2D_DESC depth{};
         depth.Width=depth.Height=mapSize;
@@ -762,6 +1081,11 @@ class Renderer {
         sampler.ComparisonFunc=D3D11_COMPARISON_LESS_EQUAL;
         sampler.MaxAnisotropy=1;sampler.MaxLOD=D3D11_FLOAT32_MAX;
         check(d->CreateSamplerState(&sampler,&sampler_),"Create comparison sampler");
+        sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
+        sampler.Filter=D3D11_FILTER_ANISOTROPIC;
+        sampler.ComparisonFunc=D3D11_COMPARISON_ALWAYS;
+        sampler.MaxAnisotropy=4;
+        check(d->CreateSamplerState(&sampler,&tile_),"Create material sampler");
 
         D3D11_RASTERIZER_DESC raster{};
         raster.FillMode=D3D11_FILL_SOLID;
@@ -789,19 +1113,26 @@ class Renderer {
         if(!list_.instances)return;
         if(!list_.stream.empty()){
             UINT count=UINT(list_.stream.size());
-            if(vertexCapacity_<count){
+            if(boneCapacity_<count){
+                palette_.Reset();bones_.Reset();
                 D3D11_BUFFER_DESC desc{};
-                vertexCapacity_=std::max(4096u,std::min(3000000u,count+count/2));
-                desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
+                boneCapacity_=std::max(256u,std::min(524288u,count+count/2));
+                desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
                 desc.Usage=D3D11_USAGE_DYNAMIC;
                 desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
-                desc.ByteWidth=UINT(sizeof(GltfVertex))*vertexCapacity_;
-                check(d->CreateBuffer(&desc,nullptr,&deformed_),"Create pose stream");
+                desc.ByteWidth=UINT(sizeof(studio::GltfBone))*boneCapacity_;
+                check(d->CreateBuffer(&desc,nullptr,&bones_),"Create palette stream");
+                D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+                view.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;
+                view.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+                view.Buffer.NumElements=8*boneCapacity_;
+                check(d->CreateShaderResourceView(bones_.Get(),&view,&palette_),"Create palette view");
             }
             D3D11_MAPPED_SUBRESOURCE pose{};
-            check(dc->Map(deformed_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&pose),"Stream skinned poses");
-            std::memcpy(pose.pData,list_.stream.data(),list_.stream.size()*sizeof(GltfVertex));
-            dc->Unmap(deformed_.Get(),0);
+            check(dc->Map(bones_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&pose),"Stream bone matrices");
+            std::memcpy(pose.pData,list_.stream.data(),list_.stream.size()*sizeof(studio::GltfBone));
+            dc->Unmap(bones_.Get(),0);
+            dc->VSSetShaderResources(6,1,palette_.GetAddressOf());
         }
         if(capacity_<list_.instances){
             D3D11_BUFFER_DESC desc{};
@@ -824,6 +1155,7 @@ class Renderer {
         dc->Unmap(instances_.Get(),0);
     }
 public:
+    unsigned skinCount{},textureCount{},lightCount{};
     ID2D1Bitmap1* render(ID3D11Device* device,ID3D11DeviceContext* gpu,ID2D1DeviceContext* painter,
                          GpuQueries& timer,const studio::Project& project,const studio::Space& space,
                          float time,int selected,bool software){
@@ -839,32 +1171,53 @@ public:
         auto roundUp=[](float x){return (UINT(x)+31u)&~31u;};
         image.create(device,painter,roundUp(w*scale),roundUp(h*scale),samples_);
         auto camera=cameraFor(space,time,w/h);
-        World{list_,camera,space,time}.build(device,project,selected);
+        World{list_,camera,space,time}.build(device,deferred_.Get(),project,selected);
+        skinCount=list_.skinned;textureCount=0;lightCount=unsigned(camera.scene.x);
         upload(device,camera);
         auto* dc=deferred_.Get();
         dc->RSSetState(state_.Get());
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         dc->VSSetConstantBuffers(0,1,constants_.GetAddressOf());
         dc->PSSetConstantBuffers(0,1,constants_.GetAddressOf());
+        dc->PSSetConstantBuffers(1,1,surface_.GetAddressOf());
+        dc->PSSetSamplers(1,1,tile_.GetAddressOf());
         UINT draws=0,triangles=0;
+        auto* glow=&list_.primitives[aura];
+        bool depthPass=true;
         auto draw=[&](Mesh* m){
             if(m->batch.empty())return;
-            ID3D11Buffer* streams[]={m->geometry?m->geometry.Get():deformed_.Get(),instances_.Get()};
-            constexpr UINT stride[]={sizeof(GltfVertex),sizeof(Instance)},offsets[]={0,0};
+            dc->IASetInputLayout(m->skin?skinLayout_.Get():layout_.Get());
+            auto vs=m->skin?(depthPass?skinDepthVS_.Get():skinVS_.Get()):
+                            (depthPass?depthVS_.Get():worldVS_.Get());
+            dc->VSSetShader(vs,nullptr,0);
+            ID3D11Buffer* streams[]={m->geometry.Get(),instances_.Get()};
+            const UINT stride[]={m->skin?UINT(sizeof(studio::GltfSkinVertex)):UINT(sizeof(GltfVertex)),sizeof(Instance)};
+            constexpr UINT offsets[]={0,0};
             dc->IASetVertexBuffers(0,2,streams,stride,offsets);
-            dc->DrawInstanced(m->vertices,UINT(m->batch.size()),m->firstVertex,m->start);
-            triangles+=(m->vertices/3)*UINT(m->batch.size());
-            ++draws;
+            auto section=[&](const Section& s){
+                bool mask=(s.surface.flags&1)&&s.surface.alphaCutoff>0;
+                if(depthPass)dc->PSSetShader(mask?cutoutPS_.Get():nullptr,nullptr,0);
+                if(!depthPass||mask){
+                    dc->UpdateSubresource(surface_.Get(),0,nullptr,&s.surface,0,0);
+                    dc->PSSetShaderResources(1,UINT(s.maps.size()),s.maps.data());
+                }
+                if(!depthPass&&s.surface.flags)++textureCount;
+                UINT count=s.count?s.count:m->vertices;
+                dc->DrawInstanced(count,UINT(m->batch.size()),s.first,m->start);
+                triangles+=(count/3)*UINT(m->batch.size());
+                ++draws;
+            };
+            if(m->sections.empty())section(Section{});
+            else for(auto& s:m->sections)section(s);
         };
-        auto* glow=&list_.primitives[aura];
         D3D11_VIEWPORT shadowPort{0,0,float(mapSize),float(mapSize),0,1};
         dc->RSSetViewports(1,&shadowPort);
         dc->ClearDepthStencilView(shadow_.Get(),D3D11_CLEAR_DEPTH,1,0);
         dc->OMSetRenderTargets(0,nullptr,shadow_.Get());
-        dc->IASetInputLayout(layout_.Get());
-        dc->VSSetShader(depthVS_.Get(),nullptr,0);
+        // Emit the same instance and palette streams in both passes.
         for(auto* m:list_.batches)if(m!=glow)draw(m);
 
+        depthPass=false;
         D3D11_VIEWPORT port{0,0,float(image.width),float(image.height),0,1};
         dc->RSSetViewports(1,&port);
         dc->ClearDepthStencilView(image.depth.Get(),D3D11_CLEAR_DEPTH,1,0);

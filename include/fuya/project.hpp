@@ -272,6 +272,11 @@ struct Actor {
     float yaw{},hit{},cooldown{},invulnerable{},swing{},stun{},lost{},death{},repath{},dash{},dashDelay{},alert{};
     bool struck{},awake{};
     V3 facing{0,0,1},home{},direction{};
+    V3 evidence{},patrolGoal{};
+    int branch{-1},waypoint{};
+    float think{},turnDelay{},stride{},recentHit{},fadeTime{},previousRate{1};
+    bool sees{};
+    Task3D task{Task3D::Guard};
     std::vector<V3> route;
 };
 struct Expedition {

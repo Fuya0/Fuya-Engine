@@ -578,6 +578,10 @@ void Canvas::resize(int width, int height) {
     impl_->height = static_cast<UINT>(std::max(height, 0));
 }
 
+unsigned Canvas::skinnedInstances() const {return impl_->surface?impl_->surface->spatial.skinCount:0;}
+unsigned Canvas::texturedDraws() const {return impl_->surface?impl_->surface->spatial.textureCount:0;}
+unsigned Canvas::activeLights() const {return impl_->surface?impl_->surface->spatial.lightCount:0;}
+
 bool Canvas::software() const {
     return impl_->surface && impl_->surface->software;
 }

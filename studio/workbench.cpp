@@ -46,7 +46,7 @@ bool App::hasLauncher() const {
 }
 
 void App::defaults() {
-    previewPose8=-1;navDebug=false;object3D=0;lastScene3D=-1;asset3D.clear();refreshTools();
+    sculpt=sculptStroke=false;previewPose8=-1;navDebug=false;object3D=0;lastScene3D=-1;asset3D.clear();refreshTools();
     auto& p=s.project;
     tab=Resources;library={};extras.clear();
     inspectorPage=p.industrial?1:0;cameraTab=false;

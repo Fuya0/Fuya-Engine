@@ -123,12 +123,7 @@ std::string_view resolveMotion(const GltfModel& m,std::string_view request){
     if(!alternate.empty())return alternate;
     return idle.empty()?std::string_view(m.clips.front().name):idle;
 }
-// glTF matrices are column-major. Reading the bytes as row-major DirectX
-// matrices transposes them, so a local-to-parent matrix multiplies on the left.
-template<class Vertex>
-void sample(const GltfModel& model,std::string_view clip,float time,std::vector<Vertex>& out,bool loop){
-    out.clear();
-    if(!model.pose)return;
+std::vector<Node> localPose(const GltfModel& model,std::string_view clip,float time,bool loop){
     const auto& data=*model.pose;
     auto pose=data.nodes;
     clip=resolveMotion(model,clip);
@@ -146,6 +141,34 @@ void sample(const GltfModel& model,std::string_view clip,float time,std::vector<
         }
         break;
     }
+    return pose;
+}
+
+std::vector<Node> mixedPose(const GltfModel& model,const GltfBlend& state){
+    const float mix=std::isfinite(state.blend)?std::clamp(state.blend,0.f,1.f):1.f;
+    if(mix==0)return localPose(model,state.previous,state.previousTime,state.previousLoop);
+    auto pose=localPose(model,state.clip,state.time,state.loop);
+    if(mix==1)return pose;
+    auto from=localPose(model,state.previous,state.previousTime,state.previousLoop);
+    // Interpolate in parent space, before propagating through the hierarchy.
+    // A missing track samples its bind transform rather than the other clip.
+    for(size_t i=0;i<pose.size();++i){
+        auto& n=pose[i];auto& a=from[i];
+        if(n.fixed)continue;
+        XMStoreFloat4(&n.t,XMVectorLerp(XMLoadFloat4(&a.t),XMLoadFloat4(&n.t),mix));
+        XMStoreFloat4(&n.s,XMVectorLerp(XMLoadFloat4(&a.s),XMLoadFloat4(&n.s),mix));
+        XMStoreFloat4(&n.q,XMQuaternionSlerp(unit(XMLoadFloat4(&a.q)),unit(XMLoadFloat4(&n.q)),mix));
+    }
+    return pose;
+}
+
+// glTF matrices are column-major. Reading the bytes as row-major DirectX
+// matrices transposes them, so a local-to-parent matrix multiplies on the left.
+struct PoseBone {XMMATRIX position,normal;};
+bool matrices(const GltfModel& model,const GltfBlend& state,std::vector<PoseBone>& palette){
+    if(!model.pose)return false;
+    auto& data=*model.pose;
+    auto pose=mixedPose(model,state);
     std::vector<XMMATRIX> world(pose.size());
     for(auto i:data.order){
         auto& n=pose[i];
@@ -153,19 +176,49 @@ void sample(const GltfModel& model,std::string_view clip,float time,std::vector<
             XMMatrixRotationQuaternion(unit(XMLoadFloat4(&n.q)))*XMMatrixTranslationFromVector(XMLoadFloat4(&n.t));
         world[i]=n.parent<0?m:m*world[n.parent];
     }
-    struct Palette {XMMATRIX position,normal;};
-    std::vector<Palette> palette;
+    auto flip=XMMatrixScaling(1,1,-1);
+    auto centre=data.centre;
+    auto normalize=flip*XMMatrixTranslation(-centre.x,-centre.y,-centre.z)*
+                   XMMatrixScaling(data.scale,data.scale,data.scale);
     palette.reserve(data.bones.size());
     for(auto& b:data.bones){
         auto m=XMLoadFloat4x4(&b.inverseBind)*world[b.node];
-        if(XMMatrixIsNaN(m)||XMMatrixIsInfinite(m)){out.clear();return;}
         auto inv=std::abs(XMVectorGetX(XMMatrixDeterminant(m)))>1e-10f?
             XMMatrixTranspose(XMMatrixInverse(nullptr,m)):m;
-        palette.push_back({m,inv});
+        auto p=m*normalize,n=inv*flip;
+        if(XMMatrixIsNaN(p)||XMMatrixIsInfinite(p)||XMMatrixIsNaN(n)||XMMatrixIsInfinite(n))return false;
+        palette.push_back({p,n});
     }
-    std::vector<GltfVertex> transformed;
-    transformed.reserve(data.points.size());
-    for(auto& p:data.points){
+    return !palette.empty();
+}
+
+// The source stream must not point into the transient cgltf document. Emit
+// independent corners to retain UV seams and flat shading on missing normals.
+template<class Visitor>
+bool corners(const GltfPoseData& data,Visitor emit){
+    for(size_t i=0;i<data.indices.size();i+=3){
+        Point a=data.points[data.indices[i]],b=data.points[data.indices[i+1]],c=data.points[data.indices[i+2]];
+        if(a.vertex.normal==V3{}||b.vertex.normal==V3{}||c.vertex.normal==V3{}){
+            // Index order is already reversed but these positions are still RH.
+            auto u=c.vertex.pos-a.vertex.pos,v=b.vertex.pos-a.vertex.pos;
+            V3 n{u.y*v.z-u.z*v.y,u.z*v.x-u.x*v.z,u.x*v.y-u.y*v.x};
+            float len=std::hypot(n.x,n.y,n.z);
+            n=len>1e-9f?n*(1/len):V3{0,1,0};
+            for(auto p:{&a,&b,&c})if(p->vertex.normal==V3{})p->vertex.normal=n;
+        }
+        if(!emit(a)||!emit(b)||!emit(c))return false;
+    }
+    return true;
+}
+
+template<class Vertex>
+void sample(const GltfModel& model,const GltfBlend& state,std::vector<Vertex>& out){
+    out.clear();
+    std::vector<PoseBone> palette;
+    if(!matrices(model,state,palette))return;
+    auto& data=*model.pose;
+    out.reserve(data.indices.size());
+    bool valid=corners(data,[&](const Point& p){
         auto vertex=p.vertex;
         auto src=vertex.pos,dir=vertex.normal;
         auto pos=XMVectorSet(src.x,src.y,src.z,1),normal=XMVectorSet(dir.x,dir.y,dir.z,0);
@@ -178,25 +231,14 @@ void sample(const GltfModel& model,std::string_view clip,float time,std::vector<
         }
         XMFLOAT3 x,y;
         XMStoreFloat3(&x,a);XMStoreFloat3(&y,XMVector3Normalize(b));
-        if(!finite(x.x)||!finite(x.y)||!finite(x.z)||!finite(y.x)||!finite(y.y)||!finite(y.z))return;
-        vertex.pos=(V3{x.x,x.y,-x.z}-data.centre)*data.scale;
-        vertex.normal={y.x,y.y,-y.z};
-        transformed.push_back(vertex);
-    }
-    out.reserve(data.indices.size());
-    for(size_t i=0;i<data.indices.size();i+=3){
-        auto a=transformed[data.indices[i]],b=transformed[data.indices[i+1]],c=transformed[data.indices[i+2]];
-        if(a.normal==V3{}){
-            auto u=b.pos-a.pos,v=c.pos-a.pos;
-            V3 n{u.y*v.z-u.z*v.y,u.z*v.x-u.x*v.z,u.x*v.y-u.y*v.x};
-            float len=std::hypot(n.x,n.y,n.z);
-            a.normal=b.normal=c.normal=len>1e-9f?n*(1/len):V3{0,1,0};
-        }
-        for(auto& v:{a,b,c}){
-            if constexpr(std::is_same_v<Vertex,Vertex3D>)out.push_back({v.pos,v.normal});
-            else out.push_back(v);
-        }
-    }
+        if(!finite(x.x)||!finite(x.y)||!finite(x.z)||!finite(y.x)||!finite(y.y)||!finite(y.z))return false;
+        vertex.pos={x.x,x.y,x.z};
+        vertex.normal={y.x,y.y,y.z};
+        if constexpr(std::is_same_v<Vertex,Vertex3D>)out.push_back({vertex.pos,vertex.normal});
+        else out.push_back(vertex);
+        return true;
+    });
+    if(!valid)out.clear();
 }
 
 // Embedded data only. No disk callbacks and no source path are passed to cgltf.
@@ -214,6 +256,7 @@ void loadChecked(cgltf_data& d,const cgltf_options& options){
           "glTF 结构超出场景限制");
     for(size_t i=0;i<d.extensions_required_count;++i)
         check(std::string_view(d.extensions_required[i])=="KHR_materials_emissive_strength"||
+              std::string_view(d.extensions_required[i])=="KHR_texture_transform"||
               std::string_view(d.extensions_required[i])=="KHR_mesh_quantization","包含暂不支持的必需 glTF 扩展");
     size_t sum=0;
     for(size_t i=0;i<d.buffers_count;++i){
@@ -240,6 +283,94 @@ void loadChecked(cgltf_data& d,const cgltf_options& options){
     }
     check(cgltf_load_buffers(&options,&d,nullptr)==cgltf_result_success&&
           cgltf_validate(&d)==cgltf_result_success,"glTF 结构、索引或数据无效");
+}
+// Decode base64 within cgltf's allocation budget. Only accept embedded images
+// here: the viewer and exported game never resolve a filename from the model.
+void extractImages(const cgltf_data& d,const cgltf_options& options,GltfModel& model){
+    check(d.images_count<=128,"glTF 图片过多");
+    size_t remaining=16*1024*1024;
+    model.images.reserve(d.images_count);
+    for(size_t i=0;i<d.images_count;++i){
+        const auto& src=d.images[i];
+        check(bool(src.buffer_view)!=bool(src.uri),"glTF 贴图需要一份内嵌数据");
+        auto& bytes=model.images.emplace_back();
+        if(src.buffer_view){
+            auto view=src.buffer_view;
+            auto start=cgltf_buffer_view_data(view);
+            check(view->size&&start&&view->size<=remaining,"glTF 贴图缓冲区无效或过大");
+            bytes.assign(reinterpret_cast<const char*>(start),view->size);
+        }else{
+            // loadChecked() already verified data: and the ;base64, prefix.
+            std::string_view encoded(src.uri);
+            encoded.remove_prefix(encoded.find(',')+1);
+            check(!encoded.empty()&&encoded.size()%4==0,"glTF 贴图编码长度无效");
+            size_t n=(encoded.size()/4)*3-int(encoded.ends_with('='))-int(encoded.ends_with("=="));
+            check(n<=remaining,"glTF 贴图超过 16 MiB");
+            void* decoded=nullptr;
+            check(cgltf_load_buffer_base64(&options,n,encoded.data(),&decoded)==cgltf_result_success,
+                  "glTF 贴图编码无效");
+            auto release=[&](void* p){options.memory.free_func(options.memory.user_data,p);};
+            std::unique_ptr<void,decltype(release)> guard(decoded,release);
+            bytes.assign(static_cast<const char*>(decoded),n);
+        }
+        remaining-=bytes.size();
+        // WIC decodes validated image containers only when the GPU needs them.
+        auto isPng=bytes.size()>=45&&bytes.starts_with("\x89PNG\r\n\x1a\n")&&bytes.compare(12,4,"IHDR")==0;
+        auto isJpeg=bytes.size()>=16&&bytes.starts_with("\xff\xd8\xff");
+        check(isPng||isJpeg,"glTF 贴图必须为内嵌 PNG 或 JPEG");
+        if(src.mime_type)check(std::string_view(src.mime_type)==(isPng?"image/png":"image/jpeg"),
+                               "glTF 贴图类型和数据不一致");
+        if(isPng){
+            auto read=[&](size_t at){
+                unsigned n=0;
+                for(size_t j=0;j<4;++j)n=n*256+static_cast<unsigned char>(bytes[at+j]);
+                return n;
+            };
+            auto w=read(16),h=read(20);
+            check(w&&h&&w<=4096&&h<=4096,"glTF 贴图尺寸须在 1 至 4096 之间");
+        }
+    }
+}
+
+struct UV {
+    int set{};
+    float x{},y{},sx{1},sy{1},angle{};
+    bool operator==(const UV&) const=default;
+};
+UV textureViews(const cgltf_data& d,const cgltf_material& mat,GltfPart& part){
+    UV shared;
+    const auto& p=mat.pbr_metallic_roughness;
+    const cgltf_texture_view* slots[]{&p.base_color_texture,&mat.normal_texture,&p.metallic_roughness_texture,
+                                      &mat.occlusion_texture,&mat.emissive_texture};
+    bool used=false;
+    for(size_t i=0;i<part.maps.size();++i){
+        const auto& v=*slots[i];
+        if(!v.texture)continue;
+        auto image=v.texture->image;
+        check(image,"glTF 贴图缺少 PNG/JPEG 图像");
+        part.maps[i]=int(image-d.images);
+        UV mapping;
+        mapping.set=v.texcoord;
+        if(v.has_transform){
+            const auto& t=v.transform;
+            numbers(t.offset,2);numbers(t.scale,2);numbers(&t.rotation,1);
+            mapping={t.has_texcoord?t.texcoord:v.texcoord,t.offset[0],t.offset[1],t.scale[0],t.scale[1],t.rotation};
+        }
+        check(mapping.set>=0&&(!used||shared==mapping),"每个 glTF 材质的贴图请使用同一套 UV 坐标和变换");
+        shared=mapping;used=true;
+    }
+    if(mat.normal_texture.texture){
+        numbers(&mat.normal_texture.scale,1);part.normalScale=mat.normal_texture.scale;
+    }
+    if(mat.occlusion_texture.texture){
+        numbers(&mat.occlusion_texture.scale,1);part.occlusion=std::clamp(mat.occlusion_texture.scale,0.f,1.f);
+    }
+    if(mat.alpha_mode==cgltf_alpha_mode_mask){
+        numbers(&mat.alpha_cutoff,1);
+        float alpha=mat.has_pbr_metallic_roughness?p.base_color_factor[3]:1;
+        part.alphaCutoff=std::clamp(mat.alpha_cutoff/std::max(1e-6f,alpha),0.f,1.001f);
+    }
+    return shared;
 }
 void parse(const cgltf_data& d,GltfModel& model){
     auto pose=std::make_shared<GltfPoseData>();
@@ -301,9 +432,9 @@ void parse(const cgltf_data& d,GltfModel& model){
             auto& mesh=node.mesh->primitives[i];
             check(mesh.type==cgltf_primitive_type_triangles&&!mesh.has_draco_mesh_compression&&
                   !mesh.targets_count&&!node.has_mesh_gpu_instancing,"支持非压缩三角网格与骨骼动画");
-            auto attr=[&](cgltf_attribute_type type){
+            auto attr=[&](cgltf_attribute_type type,int set=0){
                 for(size_t j=0;j<mesh.attributes_count;++j)
-                    if(mesh.attributes[j].type==type&&mesh.attributes[j].index==0)return mesh.attributes[j].data;
+                    if(mesh.attributes[j].type==type&&mesh.attributes[j].index==set)return mesh.attributes[j].data;
                 return static_cast<cgltf_accessor*>(nullptr);
             };
             auto pos=attr(cgltf_attribute_type_position),norm=attr(cgltf_attribute_type_normal);
@@ -312,7 +443,9 @@ void parse(const cgltf_data& d,GltfModel& model){
             check(pos&&pos->count+data.points.size()<=300000,"glTF 顶点不存在或超过 30 万个");
             V3 base{1,1,1};
             GltfPart m;
+            UV uv;
             if(auto* mat=mesh.material){
+                uv=textureViews(d,*mat,m);
                 if(mat->has_pbr_metallic_roughness){
                     auto& p=mat->pbr_metallic_roughness;
                     auto c=p.base_color_factor;numbers(c,4);numbers(&p.metallic_factor,1);numbers(&p.roughness_factor,1);
@@ -324,6 +457,10 @@ void parse(const cgltf_data& d,GltfModel& model){
                 auto power=mat->has_emissive_strength?mat->emissive_strength.emissive_strength:1.f;
                 numbers(&power,1);m.glow=std::clamp(std::max({f[0],f[1],f[2]})*power,0.f,4.f);
             }
+            auto coords=attr(cgltf_attribute_type_texcoord,uv.set);
+            bool textured=std::any_of(m.maps.begin(),m.maps.end(),[](int j){return j>=0;});
+            check(coords||!textured,"glTF 材质引用的 UV 坐标不存在");
+            float c0=std::cos(uv.angle),s0=std::sin(uv.angle);
             m.color=rgb(base);
             unsigned first=unsigned(data.points.size());
             for(size_t j=0;j<pos->count;++j){
@@ -332,6 +469,12 @@ void parse(const cgltf_data& d,GltfModel& model){
                 auto n=norm?readVector(norm,j,3):F4{};
                 auto c=color?readVector(color,j,color->type==cgltf_type_vec3?3:4):F4{1,1,1,1};
                 point.vertex={{p.x,p.y,p.z},{n.x,n.y,n.z},rgb(base,c),m.metallic,m.roughness,m.glow};
+                if(coords){
+                    auto t=readVector(coords,j,2);
+                    point.vertex.u=uv.x+uv.sx*t.x*c0-uv.sy*t.y*s0;
+                    point.vertex.v=uv.y+uv.sx*t.x*s0+uv.sy*t.y*c0;
+                    check(finite(point.vertex.u)&&finite(point.vertex.v),"glTF UV 坐标无效");
+                }
                 if(node.skin){
                     auto bones=readVector(joints,j,4),w=readVector(weights,j,4);
                     std::array<float,4> a{bones.x,bones.y,bones.z,bones.w};
@@ -393,7 +536,7 @@ void parse(const cgltf_data& d,GltfModel& model){
         }
     }
     std::vector<Vertex3D> vertices;
-    sample(model,"",0,vertices,false);
+    sample(model,GltfBlend{},vertices);
     check(!vertices.empty(),"模型姿势无效");
     V3 low=vertices.front().pos,high=low;
     for(auto& v:vertices){
@@ -435,15 +578,40 @@ bool parseGltf(std::string_view bytes,GltfModel& model,std::string& error){
         check(result==cgltf_result_success&&parsed,"无法解析 glTF 2.0 文件");
         loadChecked(*parsed,options);
         GltfModel imported;
+        extractImages(*parsed,options,imported);
         parse(*parsed,imported);
         model=std::move(imported);
         return true;
     }catch(const std::exception& ex){error=ex.what();return false;}
 }
 void sampleGltf(const GltfModel& m,std::string_view clip,float t,std::vector<Vertex3D>& out,bool loop){
-    sample(m,clip,t,out,loop);
+    sample(m,GltfBlend{clip,t,loop},out);
 }
 void sampleGltf(const GltfModel& m,std::string_view clip,float t,std::vector<GltfVertex>& out,bool loop){
-    sample(m,clip,t,out,loop);
+    sample(m,GltfBlend{clip,t,loop},out);
+}
+void gltfSkin(const GltfModel& model,std::vector<GltfSkinVertex>& out){
+    out.clear();
+    if(!model.pose)return;
+    out.reserve(model.pose->indices.size());
+    corners(*model.pose,[&](const Point& p){
+        out.push_back({p.vertex,p.joints,p.weights});return true;
+    });
+}
+bool gltfPalette(const GltfModel& model,const GltfBlend& state,std::vector<GltfBone>& out){
+    out.clear();
+    std::vector<PoseBone> palette;
+    if(!matrices(model,state,palette))return false;
+    out.resize(palette.size());
+    for(size_t i=0;i<palette.size();++i){
+        Mat p,n;
+        XMStoreFloat4x4(&p,palette[i].position);XMStoreFloat4x4(&n,palette[i].normal);
+        std::memcpy(out[i].position,&p,sizeof(p));
+        std::memcpy(out[i].normal,&n,sizeof(n));
+    }
+    return true;
+}
+void sampleGltf(const GltfModel& m,const GltfBlend& state,std::vector<GltfVertex>& out){
+    sample(m,state,out);
 }
 } // namespace fuya::studio

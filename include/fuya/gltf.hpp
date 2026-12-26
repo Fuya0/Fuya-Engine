@@ -1,11 +1,30 @@
 #pragma once
 #include "fuya/space.hpp"
+#include <array>
 #include <memory>
 namespace fuya::studio {
 struct GltfVertex {
     V3 pos,normal;
     unsigned color{0xffffff}; // sRGB
     float metallic{},roughness{1},emission{};
+    float u{},v{};
+};
+struct GltfSkinVertex {
+    GltfVertex vertex;
+    std::array<unsigned,4> joints{};
+    std::array<float,4> weights{};
+};
+// Row-major matrices. Apply to row vectors, including the asset-to-engine
+// coordinate conversion and the normalization of model height.
+struct GltfBone {float position[16]{},normal[16]{};};
+struct GltfBlend {
+    std::string_view clip;
+    float time{};
+    bool loop{true};
+    std::string_view previous;
+    float previousTime{};
+    bool previousLoop{true};
+    float blend{1}; // 0 = previous pose, 1 = current
 };
 struct GltfClip {
     std::string name;
@@ -14,6 +33,8 @@ struct GltfClip {
 struct GltfPart {
     unsigned first{},count{},color{0xffffff}; // non-indexed output vertex range
     float metallic{},roughness{1},glow{};
+    std::array<int,5> maps{-1,-1,-1,-1,-1}; // base, normal, metallic-roughness, AO, emissive
+    float normalScale{1},occlusion{1},alphaCutoff{};
 };
 struct GltfPoseData;
 struct GltfModel {
@@ -22,6 +43,7 @@ struct GltfModel {
     std::vector<GltfClip> clips;
     std::vector<GltfPart> parts;
     std::shared_ptr<const GltfPoseData> pose;
+    std::vector<std::string> images; // compressed, self-contained PNG or JPEG
 };
 bool gltfName(std::string_view filename);
 bool parseGltf(std::string_view bytes,GltfModel& model,std::string& error);
@@ -29,5 +51,10 @@ bool parseGltf(std::string_view bytes,GltfModel& model,std::string& error);
 // clip name samples the bind pose. Models share immutable skeleton data.
 void sampleGltf(const GltfModel&,std::string_view clip,float seconds,std::vector<GltfVertex>& output,bool loop=true);
 void sampleGltf(const GltfModel&,std::string_view clip,float seconds,std::vector<Vertex3D>& output,bool loop=true);
+// The same palette drives CPU deformation and both GPU passes. The vertex
+// stream is a non-indexed triangle list, in the same order as GltfPart.
+void gltfSkin(const GltfModel&,std::vector<GltfSkinVertex>&);
+bool gltfPalette(const GltfModel&,const GltfBlend&,std::vector<GltfBone>&);
+void sampleGltf(const GltfModel&,const GltfBlend&,std::vector<GltfVertex>&);
 std::string heroGlb(bool enemy);
 }

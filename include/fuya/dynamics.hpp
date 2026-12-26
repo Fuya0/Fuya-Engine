@@ -31,6 +31,9 @@ public:
     // centres. Returned waypoints exclude start, include goal, and sit on
     // the ground. An empty result means there is no navigable route.
     std::vector<V3> path(V3 start,V3 goal,float radius=.42f) const;
+    // World-space triangles of the terrain NavMesh, including radius erosion.
+    // Legacy platform-only scenes have no terrain mesh.
+    std::vector<V3> navTriangles(float radius=.42f) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

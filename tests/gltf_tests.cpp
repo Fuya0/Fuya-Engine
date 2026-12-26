@@ -11,12 +11,117 @@ void check(bool ok,const std::string& why){
 double distance(V3 a,V3 b){
     auto v=a-b;return std::hypot(v.x,v.y,v.z);
 }
+V3 mul(V3 v,const float* m,float w){
+    return {v.x*m[0]+v.y*m[4]+v.z*m[8]+w*m[12],
+            v.x*m[1]+v.y*m[5]+v.z*m[9]+w*m[13],
+            v.x*m[2]+v.y*m[6]+v.z*m[10]+w*m[14]};
+}
+
+// Exercise the published GPU layout independently of the DirectXMath CPU path.
+void verifyPalette(const GltfModel& m,const GltfBlend& state){
+    std::vector<GltfBone> bones;
+    std::vector<GltfSkinVertex> bind;
+    std::vector<GltfVertex> sample;
+    gltfSkin(m,bind);
+    sampleGltf(m,state,sample);
+    check(gltfPalette(m,state,bones)&&bind.size()==sample.size()&&bind.size()==m.triangles*3,"palette");
+    for(size_t i=0;i<bind.size();++i){
+        auto& v=bind[i];
+        V3 p{},n{};float total=0;
+        for(int j=0;j<4;++j){
+            float w=v.weights[j];
+            if(!w)continue;
+            auto& b=bones.at(v.joints[j]);total+=w;
+            p=p+mul(v.vertex.pos,b.position,1)*w;
+            n=n+mul(v.vertex.normal,b.normal,0)*w;
+        }
+        n=n*float(1/distance(n,{}));
+        check(std::abs(total-1)<.0001f&&distance(p,sample[i].pos)<.0001&&distance(n,sample[i].normal)<.0001,"skin results");
+        check(v.vertex.u==sample[i].u&&v.vertex.v==sample[i].v,"skin UV");
+    }
+}
+
+std::string sceneBlob(std::string json){
+    // Triangle, UVs, sample times, translation and quaternion keys, then a 1x1 RGBA PNG.
+    const float values[]={0,0,0, 1,0,0, 0,1,0, 0,0, 1,0, 0,1,
+                          0,1, 0,0,0, 3,0,0, 0,0,0,1, 0,0,.70710678f,.70710678f};
+    const unsigned char png[]={137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,0,0,0,16,73,68,65,84,120,1,1,5,0,250,255,0,11,152,75,150,3,37,1,133,7,218,6,92,0,0,0,0,73,69,78,68,174,66,96,130};
+    static_assert(sizeof(values)==124&&sizeof(png)==73);
+    std::string bin(reinterpret_cast<const char*>(values),sizeof(values));
+    bin.append(reinterpret_cast<const char*>(png),sizeof(png));
+    while(json.size()%4)json+=' ';
+    while(bin.size()%4)bin+='\0';
+    std::string out="glTF";
+    auto word=[&](unsigned v){out.append(reinterpret_cast<const char*>(&v),4);};
+    word(2);word(28+unsigned(json.size()+bin.size()));
+    word(unsigned(json.size()));out+="JSON";out+=json;
+    word(unsigned(bin.size()));out.append("BIN\0",4);out+=bin;
+    return out;
+}
+
+void texturesAndMix(){
+    std::string json=R"({
+        "asset":{"version":"2.0"},"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
+        "buffers":[{"byteLength":197}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},
+            {"buffer":0,"byteOffset":60,"byteLength":8},{"buffer":0,"byteOffset":68,"byteLength":24},
+            {"buffer":0,"byteOffset":92,"byteLength":32},{"buffer":0,"byteOffset":124,"byteLength":73}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},
+            {"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+            {"bufferView":3,"componentType":5126,"count":2,"type":"VEC3"},
+            {"bufferView":4,"componentType":5126,"count":2,"type":"VEC4"}],
+        "images":[{"bufferView":5,"mimeType":"image/png"},{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AAuYS5YDJQGFB9oGXAAAAABJRU5ErkJggg=="}],
+        "textures":[{"source":0},{"source":1}],
+        "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}},
+            "alphaMode":"MASK","alphaCutoff":0.4,"normalTexture":{"index":0,"scale":0.75},
+            "occlusionTexture":{"index":1,"strength":0.3},"emissiveTexture":{"index":0}}],
+        "animations":[{"name":"slide","samplers":[{"input":2,"output":3}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]},
+            {"name":"turn","samplers":[{"input":2,"output":4}],
+            "channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}]}]
+    })";
+    std::string error;
+    GltfModel m;
+    check(parseGltf(sceneBlob(json),m,error),error);
+    check(m.images.size()==2&&m.images[0]==m.images[1]&&m.images[0].size()==73,"image bufferView / URI");
+    auto& p=m.parts.at(0);
+    check(p.maps==std::array<int,5>{0,0,1,1,0}&&p.normalScale==.75f&&p.occlusion==.3f&&p.alphaCutoff==.4f,"texture roles");
+    GltfBlend blend{"turn",1,false,"slide",1,false,.5f};
+    verifyPalette(m,blend);
+    std::vector<GltfVertex> a;
+    sampleGltf(m,blend,a);
+    check(a.size()==3&&a[2].u==1&&a[1].v==1,"UVs follow reversed winding");
+    // Lerp(translation, 0) and Slerp(identity, 90 degrees) must preserve edge length.
+    check(distance(a[2].pos,{1.7071068f,.2071068f,0})<.0001,"local pose blend");
+    blend.blend=0;sampleGltf(m,blend,a);
+    check(distance(a[2].pos,{3.5f,-.5f,0})<.0001,"previous endpoint");
+    blend.blend=1;sampleGltf(m,blend,a);
+    check(distance(a[2].pos,{-.5f,.5f,0})<.0001,"current endpoint");
+    auto transformed=json;
+    for(size_t pos=0;(pos=transformed.find("\"index\":",pos))!=std::string::npos;){
+        pos=transformed.find('}',pos);
+        std::string ext=R"(,"extensions":{"KHR_texture_transform":{"offset":[1,2],"scale":[3,4]}})";
+        transformed.insert(pos,ext);pos+=ext.size();
+    }
+    check(parseGltf(sceneBlob(transformed),m,error),error);
+    sampleGltf(m,blend,a);
+    check(a[2].u==4&&a[1].v==6,"UV transform");
+    auto invalid=json;
+    invalid.replace(invalid.find("data:image/png;base64,"),22,"file:///");
+    check(!parseGltf(sceneBlob(invalid),m,error)&&!m.pose&&m.images.empty(),"external texture must not load");
+    invalid=json;invalid.replace(invalid.find("TEXCOORD_0"),10,"TEXCOORD_1");
+    check(!parseGltf(sceneBlob(invalid),m,error),"missing texture coordinates");
+    std::vector<GltfBone> bones(1);
+    check(!gltfPalette(m,blend,bones)&&bones.empty(),"empty model palette");
+}
 void skin(bool enemy){
     auto blob=heroGlb(enemy);
     std::string error;GltfModel m;
     check(blob.starts_with("glTF"),"GLB signature");
     check(parseGltf(blob,m,error),error);
-    check(m.clips.size()==5&&m.joints>=12&&m.parts.size()>=6&&m.triangles>=256,"incomplete character");
+    check(m.clips.size()==(enemy?5u:8u)&&m.joints>=12&&m.parts.size()>=6&&m.triangles>=256,"incomplete character");
     check(m.extent.y>=.999f&&m.extent.y<=1.001f,"incorrect height");
     std::vector<GltfVertex> rest,frame;
     std::vector<Vertex3D> other;
@@ -46,6 +151,8 @@ void skin(bool enemy){
         sampleGltf(m,clip.name,clip.duration*2.3f,other,false);
         for(size_t i=0;i<rest.size();++i)check(other[i].pos==frame[i].pos,"one-shot clamp");
     }
+    for(float mix:{0.f,.31f,.76f,1.f})
+        verifyPalette(m,{"attack",.24f,false,"run",.37f,true,mix});
     // Clip labels from different DCC exporters should drive the same poses.
     for(auto& c:m.clips){
         if(c.name=="idle")c.name="Idle";
@@ -77,6 +184,6 @@ void basic(){
 }
 }
 int main(){
-    try{basic();skin(false);skin(true);return 0;}
+    try{basic();texturesAndMix();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

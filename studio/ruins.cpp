@@ -156,9 +156,10 @@ struct Valley {
         }else ui(Shape::Button,"返回标题",389,254,44,0x2f495d,1);
     }
 };
+#include "highlands.inl"
 }
 
-bool Session::ruins(const fs::path& path,bool blank){
+bool Session::ruins(const fs::path& path,bool blank,bool highlands){
     if(fs::exists(path))return say(L"项目已存在，请选择其他名称",true);
     Project p;p.title=blank?utf8(path.stem().wstring()):"风塔遗迹";p.sceneName=blank?"冒险场景":"序章";
     p.assets.push_back({"ranger.glb",Kind::Mesh,heroGlb(false)});
@@ -166,7 +167,24 @@ bool Session::ruins(const fs::path& path,bool blank){
     int index=0;
     for(auto* sound:{"slash.wav","impact.wav","hurt.wav","dash.wav","shatter.wav","crystal.wav","portal.wav","jump.wav"})
         p.assets.push_back({sound,Kind::Audio,foley(index++)});
-    if(blank){Valley{p}.initialize();}
+    if(highlands){
+        p.title="长风谷";
+        p.assets.push_back({"spruce.obj",Kind::Mesh,mountainMesh(true)});
+        p.assets.push_back({"crag.obj",Kind::Mesh,mountainMesh(false)});
+        for(int k=0;k<7;++k)p.assets.push_back({mapNames[k],Kind::Image,tile(k)});
+        Highlands(p,1).card(1);
+        for(int id=2;id<=6;++id){
+            auto& zone=p.scenes.emplace_back();zone.sceneId=id;
+            if(id<=3){
+                zone.sceneName=id==2?"01   风铃原野":"02   落日哨站";zone.onWin=id+1;zone.onLose=id+3;
+                Highlands(zone,id-1).region();
+            }else{
+                zone.sceneName=id==4?"终章":id==5?"重试原野":"重试哨站";
+                Highlands(zone,2).card(id);
+            }
+        }
+        p.activate(2);
+    }else if(blank){Valley{p}.initialize();}
     else{
         Valley{p}.card(1);
         for(int id=2;id<=6;++id){

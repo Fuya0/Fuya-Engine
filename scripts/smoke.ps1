@@ -1,7 +1,7 @@
 param([string]$Executable,[string[]]$Scenes=@('studio','temple','editor','river','sun','demo','sweep'))
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-if(-not $Executable){$Executable=Join-Path $root '.codex\bin-0.8\FuyaEngine.exe'}
+if(-not $Executable){$Executable=Join-Path $root '.codex\bin-0.9\FuyaEngine.exe'}
 $exe=(Resolve-Path -LiteralPath $Executable).Path
 $dir=Join-Path $root '.codex\qa'
 [void][IO.Directory]::CreateDirectory($dir)
@@ -25,7 +25,7 @@ foreach ($scene in $Scenes) {
 }
 
 if('studio' -in $Scenes){
-    foreach($game in @('FromBlank','StarRun','Startide','Reactor','Blank3D','Skyway','Arena','Ruins')){
+    foreach($game in @('FromBlank','StarRun','Startide','Reactor','Blank3D','Skyway','Arena','Ruins','Vale')){
         $isolated=Join-Path $dir ("solo-"+[guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($isolated)
         $target=Join-Path $isolated "$game.exe"
@@ -33,10 +33,18 @@ if('studio' -in $Scenes){
         if(@(Get-ChildItem -LiteralPath $isolated -Force).Count -ne 1){throw 'Expected a single executable'}
         $qa=Join-Path $isolated '.codex\qa'
         [void][IO.Directory]::CreateDirectory($qa)
-        $flag=if($game -eq 'Ruins'){'--smoke-ruins'}elseif($game -eq 'Arena'){'--smoke-arena'}elseif($game -eq 'Blank3D'){'--smoke-blank3d'}elseif($game -eq 'Skyway'){'--smoke-sky'}elseif($game -eq 'Reactor'){'--smoke-reactor'}elseif($game -eq 'Startide'){'--smoke-flow'}else{'--smoke'}
+        $flag=if($game -eq 'Vale'){'--smoke-valley'}elseif($game -eq 'Ruins'){'--smoke-ruins'}elseif($game -eq 'Arena'){'--smoke-arena'}elseif($game -eq 'Blank3D'){'--smoke-blank3d'}elseif($game -eq 'Skyway'){'--smoke-sky'}elseif($game -eq 'Reactor'){'--smoke-reactor'}elseif($game -eq 'Startide'){'--smoke-flow'}else{'--smoke'}
         $p=Start-Process -FilePath $target -WorkingDirectory $isolated -WindowStyle Hidden -ArgumentList $flag -PassThru -RedirectStandardError (Join-Path $dir "$game.err")
-        if(-not $p.WaitForExit(100000)){throw "Timeout $game"}
+        if(-not $p.WaitForExit(190000)){throw "Timeout $game"}
         $shot=Join-Path $qa 'player.png'
+        if($game -eq 'Vale'){
+            foreach($screen in @('vale1','vale2','vale3','vale4','fight9')){
+                $capture=Get-Item -LiteralPath (Join-Path $qa "$screen.png")
+                if($capture.Length -lt 1024){throw "Missing valley frame $screen"}
+                Copy-Item -LiteralPath $capture.FullName -Destination (Join-Path $dir "$screen.png") -Force
+            }
+            $shot=Join-Path $qa 'vale2.png'
+        }
         if($game -eq 'Ruins'){
             foreach($screen in @('ruins1','ruins2','ruins3','ruins4','fight8')){
                 $capture=Get-Item -LiteralPath (Join-Path $qa "$screen.png")

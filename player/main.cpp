@@ -29,14 +29,15 @@ std::wstring wide(std::string_view source) {
 }
 
 struct Options {
-    bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{};
+    bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{},valley{};
     Options() {
         int count{};
         auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!args) return;
         for (int i=1;i<count;++i) {
             const std::wstring_view arg=args[i];
-            ruins |= arg==L"--smoke-ruins";
+            valley |= arg==L"--smoke-valley";
+            ruins |= valley||arg==L"--smoke-ruins";
             arena |= arg==L"--smoke-arena";
             blank3D |= arg==L"--smoke-blank3d";
             sky |= arg==L"--smoke-sky";
@@ -353,6 +354,11 @@ int run(HINSTANCE instance, const Options& options) {
         const auto now = Timer::now();
         const double seconds = smoke ? 1.0 / 60 : std::chrono::duration<double>(now - last).count();
         last = now;
+        const bool background=!smoke&&GetForegroundWindow()!=window.handle;
+        if(background){
+            clock.reset();MsgWaitForMultipleObjects(0,nullptr,FALSE,100,QS_ALLINPUT);
+            last=Timer::now();continue;
+        }
         if (!window.paused) {
             clock.advance(seconds, [&](float dt) {
                 if (game.world().phase != Phase::Playing) return;
@@ -373,7 +379,7 @@ int run(HINSTANCE instance, const Options& options) {
         }
         // Keep input and fixed steps at full frequency in the unattended route.
         // Render key frames and every eighth frame to bound software-GPU time.
-        if(options.ruins&&expedition.frame>35&&expedition.frame%8!=0&&
+        if(options.ruins&&expedition.frame>35&&expedition.frame%(options.valley?19:8)!=0&&
                 (expedition.fight||game.world().expedition.hitMarker<=0))continue;
         if (!canvas.begin({.013f, .019f, .04f})) {
             if (smoke) throw std::runtime_error("Player failed to begin frame");
@@ -389,15 +395,15 @@ int run(HINSTANCE instance, const Options& options) {
         if(options.ruins){
             if(expedition.frame==24&&expedition.scene==game.world().sceneId){
                 fs::create_directories(".codex/qa");
-                canvas.savePng(L".codex/qa/ruins"+std::to_wstring(expedition.scene)+L".png");
+                canvas.savePng((options.valley?L".codex/qa/vale":L".codex/qa/ruins")+std::to_wstring(expedition.scene)+L".png");
                 if(expedition.scene==4){
-                    if(game.world().totalScore!=6||expedition.defeated!=7||!expedition.fight)
+                    if(game.world().totalScore!=6||expedition.defeated!=(options.valley?9:7)||!expedition.fight)
                         throw std::runtime_error("Ruins final score or combat mismatch");
                     complete=true;
                 }
             }
             if(!expedition.fight&&game.world().expedition.hitMarker>0){
-                canvas.savePng(L".codex/qa/fight8.png");expedition.fight=true;
+                canvas.savePng(options.valley?L".codex/qa/fight9.png":L".codex/qa/fight8.png");expedition.fight=true;
             }
         }else if(options.arena){
             if(++frame>550)throw std::runtime_error("Adventure from scratch timed out");

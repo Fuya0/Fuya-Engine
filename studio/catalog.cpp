@@ -173,7 +173,10 @@ void indexReferences(std::vector<CatalogEntry>& rows,const Session& s){
         const auto label=scene->sceneName+"  /  ";
         for(const auto& e:scene->entities)entity(e,scene->sceneId,label+e.name);
         for(const auto& o:scene->space.objects)
-            link(o.mesh,Usage::Spatial,scene->sceneId,o.id,label+o.name);
+            for(auto* key:{&o.mesh,&o.albedoMap,&o.normalMap,&o.aoMap,&o.metalRoughMap,&o.emissiveMap})
+                link(*key,Usage::Spatial,scene->sceneId,o.id,label+o.name);
+        link(scene->space.terrain.grass,Usage::Spatial,scene->sceneId,0,label+"地表");
+        link(scene->space.terrain.rock,Usage::Spatial,scene->sceneId,0,label+"岩石");
         for(const auto& n:scene->graph.nodes)if(n.op==GraphOp::Sound)
             link(n.text,Usage::Graph,scene->sceneId,n.id,label+"音效节点 #"+std::to_string(n.id));
     }

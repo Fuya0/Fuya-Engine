@@ -57,6 +57,9 @@ public:
     void profileGpu(bool enable);
     GpuTiming gpuTiming() const;
     std::span<const GpuTiming> resolvedTimings() const;
+    unsigned skinnedInstances() const;
+    unsigned texturedDraws() const;
+    unsigned activeLights() const;
     void spatial(const studio::Project&, const studio::Space&, float time, int selected=0);
 
     // Optional D3D11 editor interop. All native handles are borrowed for one frame.

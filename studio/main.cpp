@@ -131,7 +131,7 @@ void App::paint(const fs::path& shot) {
 
 bool launch(App& a,const fs::path& file) {
     WNDCLASSW wc{};wc.lpfnWndProc=procedure;
-    wc.lpszClassName=L"FuyaStudio08";
+    wc.lpszClassName=L"FuyaStudio09";
     wc.style=CS_DBLCLKS;wc.hInstance=GetModuleHandleW(nullptr);
     wc.hIcon=LoadIconW(wc.hInstance,MAKEINTRESOURCEW(1));
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -141,7 +141,7 @@ bool launch(App& a,const fs::path& file) {
         a.automated?LONG(H):std::min<LONG>(1040,desktop.bottom-desktop.top-86)};
     AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
     const int width=r.right-r.left,height=r.bottom-r.top;
-    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.8    /    Studio",WS_OVERLAPPEDWINDOW,
+    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.9    /    Studio",WS_OVERLAPPEDWINDOW,
         (desktop.right+desktop.left-width)/2,(desktop.top+desktop.bottom-height)/2,width,height,
         nullptr,nullptr,wc.hInstance,&a);
     if(!a.window)throw std::runtime_error("Cannot create editor window");
@@ -159,8 +159,8 @@ bool launch(App& a,const fs::path& file) {
     }
     DragAcceptFiles(a.window,TRUE);
     fs::create_directories(a.projects);
-    auto doc=file.empty()?a.projects/L"风塔遗迹"/L"风塔遗迹.fuya":file;
-    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.ruins(doc):a.s.open(doc);
+    auto doc=file.empty()?a.projects/L"长风谷"/L"长风谷.fuya":file;
+    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.ruins(doc,false,true):a.s.open(doc);
     if(!loaded) {
         MessageBoxW(a.window,a.s.message.c_str(),L"项目打开失败",MB_ICONWARNING);
         auto scratch=a.projects/(L"空白项目-"+std::to_wstring(GetTickCount64()))/L"空白项目.fuya";
@@ -199,7 +199,7 @@ bool launch(App& a,const fs::path& file) {
         a.paint();
         // Bound the background redraw rate. Never throttle a running game.
         if(!live&&GetForegroundWindow()!=a.window&&!ImGui::IsMouseDown(0))
-            MsgWaitForMultipleObjects(0,nullptr,FALSE,32,QS_ALLINPUT);
+            MsgWaitForMultipleObjects(0,nullptr,FALSE,130,QS_ALLINPUT);
     }
     a.stage.stop();a.shutdownUI();DestroyWindow(a.window);return true;
 }

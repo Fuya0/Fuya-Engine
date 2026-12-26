@@ -80,12 +80,13 @@ void help(HWND owner) {
         L"项目    可导入 PNG、WAV、Lua、OBJ 和自包含 glTF/GLB。双击模型在 3D 场景实例化。资源库可查引用。\n"
         L"逻辑图    右键新建，拖动右侧端口连线，Alt+单击端口断开。双击编辑，试算可预览执行。\n"
         L"插件    启用或停用扩展命令，只加载来源可信的插件。\n\n"
+        L"长风谷    地形按钮开启笔刷，导航预览可走面，在角色检查器配置状态机与行为树。\n"
         L"云端回路    F5 运行，WASD 移动，空格跳跃。集齐水晶后进入传送门。\n"
         L"裂核行动    F5 运行，向左下拉动蓝球发射。第二关再向下拉一些。\n"
         L"F6 运行当前关    F8 碰撞调试    P 暂停    F10 单步    R 重试    Esc 停止\n"
         L"控制台    查看脚本输出、警告与错误。性能面板可查看 GPU 耗时，冻结采样并导出 CSV。\n\n"
         L"Ctrl+N 新建    Ctrl+O 打开    Ctrl+S 保存    Ctrl+Z / Y 撤销与重做    Ctrl+B 导出",
-        L"Fuya Engine   /   0.8   快速入门",MB_OK|MB_ICONINFORMATION);
+        L"Fuya Engine   /   0.9   快速入门",MB_OK|MB_ICONINFORMATION);
 }
 
 struct ScriptWindow {

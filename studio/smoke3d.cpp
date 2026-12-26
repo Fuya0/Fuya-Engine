@@ -128,5 +128,48 @@ void App::smokeQuest(const fs::path& dir){
     std::ofstream data(dir/"timings8.txt");
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         data<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
+    smokeHighlands(dir);
+}
+
+void App::smokeHighlands(const fs::path& dir){
+    auto check=[&](bool ok,const char* text){if(!ok)throw std::runtime_error(std::string(text)+" / "+utf8(s.message));};
+    auto draw=[&](int count){for(int i=0;i<count;++i){current.frame=16.67f;artClock+=.01667f;paint();}};
+    auto root=dir/("Highlands-"+std::to_string(GetTickCount64()));
+    auto path=root/"Vale"/"Vale.fuya";
+    check(s.ruins(path,false,true)&&s.open(path),"create valley");
+    defaults();setup=0;collect=true;messages.clear();samples.clear();logChoice=-1;
+    auto& m=s.project.space;
+    draw(4);revealPanel(Resources);select3D(1);draw(12);
+    paint(dir/"studio9.png");
+    check(c.skinnedInstances()&&c.texturedDraws()&&c.activeLights(),"GPU skin, texture, light");
+    std::ofstream logFile(dir/"gpu9.txt");
+    logFile<<c.skinnedInstances()<<" skins, "<<c.texturedDraws()<<" textured, "<<c.activeLights()<<" lights\n";
+    navDebug=true;select3D(2);orbit.distance=24;orbit.pitch=41;draw(5);paint(dir/"navigation9.png");
+    navDebug=false;select3D(0);sculpt=true;
+    int k=m.terrain.n*m.terrain.n/2;
+    float original=m.terrain.heights[k];
+    brush=0;brushSize=5;brushRate=5;
+    check(brushTerrain({0,0,0},.06f)&&brushTerrain({0,0,0},.06f),"raise terrain");
+    check(m.terrain.heights[k]>original+.5f,"brush strength");
+    sculptStroke=false;
+    s.undo();check(m.terrain.heights[k]==original,"terrain stroke undo");
+    s.undo(true);check(m.terrain.heights[k]>original+.5f,"terrain stroke redo");
+    brush=5;check(brushTerrain({0,0,0},.08f),"paint terrain");
+    sculptStroke=false;check(m.terrain.paint[k]<255,"surface layer");
+    orbit.target={0,0,0};orbit.pitch=49;orbit.yaw=-11;orbit.distance=61;
+    draw(5);paint(dir/"terrain9.png");
+    spaceAdd(14);check(m.objects.back().role==Role3D::Light,"add light");
+    m.objects.back().cone=28;
+    check(s.save()&&s.open(path)&&m.terrain.heights[k]>original+.5f&&m.objects.back().cone==28,"save sculpted terrain and light");
+    check(s.ruins(root/"Release"/"Vale.fuya",false,true),"create fresh release project");
+    defaults();setup=0;draw(4);go(Op::PlayHere);draw(4);pad={};
+    for(int i=0;i<67;++i)tick();
+    check(s.running&&s.game.world().expedition.paths>0,"active AI");
+    draw(4);paint(dir/"play9.png");debugPhysics=true;draw(3);paint(dir/"ai9.png");debugPhysics=false;
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export valley");
+    fs::copy_file(s.exported,dir/"Vale.exe",fs::copy_options::overwrite_existing);
+    for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
+        logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }
 }

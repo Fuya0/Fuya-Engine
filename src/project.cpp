@@ -20,7 +20,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 6;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 7;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -362,10 +362,21 @@ void validate(const Project& p) {
         require(vectorOK(c.target)&&finiteValue(c.yaw)&&std::abs(c.pitch)<=89&&c.distance>=.5f&&
             c.distance<=500&&c.fov>=15&&c.fov<=110,"透视相机参数无效");
         std::set<int> objectIds;
+        auto texture=[&](const std::string& name){
+            if(!name.empty()){
+                auto* asset=p.asset(name);
+                require(asset&&asset->kind==Kind::Image,"贴图丢失或格式不符 "+name);
+            }
+        };
+        const auto& t=m.terrain;
+        require((t.valid()&&m.enabled&&m.adventure)||(!t.n&&t.heights.empty()&&t.paint.empty()),"地形尺寸或图层错误");
+        require(t.span>=16&&t.span<=512,"地形边长无效");
+        for(float h:t.heights)require(h>=-120&&h<=120,"地形高度无效");
+        texture(t.grass);texture(t.rock);
         int players=0,enemies=0;
         for(auto& o:m.objects){
             require(validId(o.id)&&objectIds.insert(o.id).second&&checkText(o.name)>0,"3D 对象标识无效或重复");
-            require(o.shape>=Mesh3D::Box&&o.shape<=Mesh3D::Pilot&&o.role>=Role3D::Decor&&o.role<=Role3D::Beacon&&
+            require(o.shape>=Mesh3D::Box&&o.shape<=Mesh3D::Pilot&&o.role>=Role3D::Decor&&o.role<=Role3D::Light&&
                 o.color<=0xffffff&&o.glow>=0&&o.glow<=10&&o.roughness>=0&&o.roughness<=1,"3D 材质或类型无效");
             require(vectorOK(o.pos)&&vectorOK(o.rotation)&&vectorOK(o.travel)&&o.period>=.1f&&o.period<=120,"3D 变换或周期无效");
             for(float f:{o.size.x,o.size.y,o.size.z})require(f>=.01f&&f<=1000,"网格尺寸无效");
@@ -374,6 +385,16 @@ void validate(const Project& p) {
             require(o.health>=1&&o.health<=100000&&o.damage>=0&&o.damage<=10000&&o.pace>=0&&o.pace<=30&&
                     o.awareness>=0&&o.awareness<=150&&o.reach>=.1f&&o.reach<=20,"角色战斗参数无效");
             checkText(o.clip,1024);
+            for(auto* key:{&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})texture(*key);
+            require(o.uvScale>=.01f&&o.uvScale<=256&&o.intensity>=0&&o.intensity<=500&&o.radius>=.1f&&o.radius<=250&&
+                o.pulse>=0&&o.pulse<=20&&o.cone>=0&&o.cone<=89,"贴图或光源参数无效");
+            require(o.memory>=0&&o.memory<=120&&o.vision>=1&&o.vision<=360&&o.patrol>=0&&o.patrol<=256&&o.brain.size()<=16,
+                "行为参数无效");
+            for(auto& b:o.brain)require(unsigned(b.when)<8&&unsigned(b.task)<8,"行为树节点无效");
+            for(auto& st:o.states){
+                checkText(st.name,1024);
+                require(st.fade>=0&&st.fade<=3&&st.rate>=0&&st.rate<=8,"状态机参数无效");
+            }
             if(o.shape==Mesh3D::Model){
                 auto* asset=p.asset(o.mesh);
                 require(asset&&asset->kind==Kind::Mesh,"找不到三维模型 "+o.mesh);
@@ -499,7 +520,17 @@ void writeScene(Writer& out, const Scene& s) {
         out.real(o.metallic);out.word(o.authoredMaterial);out.blob(o.clip);out.real(o.animationSpeed);
         out.real(o.mass);out.real(o.friction);out.real(o.restitution);out.word(o.health);out.word(o.damage);
         out.real(o.pace);out.real(o.awareness);out.real(o.reach);
+        for(auto* key:{&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})out.blob(*key);
+        out.real(o.uvScale);out.real(o.intensity);out.real(o.radius);out.real(o.cone);out.real(o.pulse);
+        for(auto& st:o.states){out.blob(st.name);out.real(st.fade);out.real(st.rate);}
+        out.real(o.patrol);out.real(o.memory);out.real(o.vision);
+        out.word(unsigned(o.brain.size()));
+        for(auto& b:o.brain){out.word(unsigned(b.when));out.word(unsigned(b.task));}
     }
+    const auto& t=m.terrain;
+    out.word(t.n);out.real(t.span);out.blob(t.grass);out.blob(t.rock);
+    for(float h:t.heights)out.real(h);
+    if(t.n)out.blob(View(reinterpret_cast<const char*>(t.paint.data()),t.paint.size()));
 }
 
 std::string encode(const Project& p) {
@@ -578,13 +609,31 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
         m.light=in.real();m.gravity=in.real();m.speed=in.real();m.jump=in.real();m.fall=in.real();
         m.objects.resize(in.count(1024));
         for(auto& o:m.objects){
-            o.id=in.integer();o.name=in.text();o.shape=static_cast<Mesh3D>(in.count(7));o.role=static_cast<Role3D>(in.count(format>=6?12:7));
+            o.id=in.integer();o.name=in.text();o.shape=static_cast<Mesh3D>(in.count(7));o.role=static_cast<Role3D>(in.count(format>=7?13:format>=6?12:7));
             o.pos=vec();o.size=vec();o.rotation=vec();o.color=in.word();o.glow=in.real();o.roughness=in.real();
             o.visible=in.flag();o.mesh=in.text();o.travel=vec();o.period=in.real();
             if(format>=6){
                 o.metallic=in.real();o.authoredMaterial=in.flag();o.clip=in.text();o.animationSpeed=in.real();
                 o.mass=in.real();o.friction=in.real();o.restitution=in.real();o.health=in.integer();o.damage=in.integer();
                 o.pace=in.real();o.awareness=in.real();o.reach=in.real();
+            }
+            if(format>=7){
+                for(auto* key:{&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})*key=in.text();
+                o.uvScale=in.real();o.intensity=in.real();o.radius=in.real();o.cone=in.real();o.pulse=in.real();
+                for(auto& st:o.states){st.name=in.text();st.fade=in.real();st.rate=in.real();}
+                o.patrol=in.real();o.memory=in.real();o.vision=in.real();
+                o.brain.resize(in.count(16));
+                for(auto& b:o.brain){b.when=Condition3D(in.count(7));b.task=Task3D(in.count(7));}
+            }
+        }
+        if(format>=7){
+            auto& t=m.terrain;t.n=in.count(257);t.span=in.real();t.grass=in.text();t.rock=in.text();
+            t.heights.resize(t.n*t.n);
+            for(float& h:t.heights)h=in.real();
+            if(t.n){
+                auto bytes=in.blob(t.heights.size());
+                require(bytes.size()==t.heights.size(),"地形图层长度不匹配");
+                t.paint.assign(bytes.begin(),bytes.end());
             }
         }
     }

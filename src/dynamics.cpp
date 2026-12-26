@@ -202,6 +202,7 @@ struct NavGrid {
         return result;
     }
 };
+#include "navmesh.inl"
 struct Body {
     rp::RigidBody* rb{};
     Role role{};
@@ -218,10 +219,20 @@ struct Dynamics::Impl final : rp::EventListener {
     std::map<int,Body> bodies; // stable addresses used as RP3D user data
     std::vector<Box> boxes;
     std::map<int,NavGrid> grids;
+    std::map<int,NavSurface> surfaces;
+    Terrain terrain;
+    Body terrainBody;
+    float gravityY{};
+    NavSurface& surface(int key){
+        if(!surfaces.contains(key)&&surfaces.size()>=3)surfaces.erase(surfaces.begin());
+        auto [it,fresh]=surfaces.try_emplace(key);
+        if(fresh)it->second.bake(terrain,boxes,key*.05f);
+        return it->second;
+    }
     rp::PhysicsCommon common;
     rp::PhysicsWorld* world{};
     float clock{};
-    explicit Impl(float gravity){
+    explicit Impl(float gravity):gravityY(gravity){
         rp::PhysicsWorld::WorldSettings settings;
         settings.gravity={0,-gravity,0};
         settings.restitutionVelocityThreshold=1.4f;
@@ -237,6 +248,29 @@ struct Dynamics::Impl final : rp::EventListener {
     Body* find(int id){
         auto it=bodies.find(id);
         return it==bodies.end()?nullptr:&it->second;
+    }
+    bool landscape(const Terrain& t){
+        if(!t.n&&t.heights.empty()&&t.paint.empty())return true;
+        if(!t.valid())return false;
+        for(float y:t.heights)if(!std::isfinite(y)||std::abs(y)>120)return false;
+        terrain=t;
+        std::vector<rp::Message> messages;
+        auto* field=common.createHeightField(t.n,t.n,t.heights.data(),
+                       rp::HeightField::HeightDataType::HEIGHT_FLOAT_TYPE,messages);
+        if(!field)return false;
+        auto* shape=common.createHeightFieldShape(field,{t.step(),1,t.step()});
+        if(!shape)return false;
+        // RP3D centres its copy around the midpoint of the min/max heights.
+        auto [lo,hi]=std::minmax_element(t.heights.begin(),t.heights.end());
+        auto pose=rp::Transform({0,(*lo+*hi)*.5f,0},rp::Quaternion::identity());
+        auto* rb=terrainBody.rb=world->createRigidBody(pose);
+        terrainBody.role=Role::Platform;
+        rb->setType(rp::BodyType::STATIC);
+        rb->setUserData(&terrainBody);
+        auto& material=rb->addCollider(shape,rp::Transform::identity())->getMaterial();
+        material.setFrictionCoefficient(.72f);
+        material.setBounciness(0);
+        return true;
     }
     bool add(const Object3D& o,size_t index){
         const bool capsule=actor(o.role);
@@ -301,6 +335,12 @@ struct Dynamics::Impl final : rp::EventListener {
     }
     void settle(Body& b){
         auto p=position(b.rb->getTransform().getPosition());
+        if(terrain.valid()&&std::max(std::abs(p.x),std::abs(p.z))<=terrain.span*.5f){
+            auto n=terrainNormal(terrain,p);
+            if(n.y>=walkable&&std::abs(p.y-b.halfHeight-terrain.height(p.x,p.z))<.06f){
+                b.standing=true;b.grace=.09f;b.normal=n;
+            }
+        }
         for(auto& box:boxes){
             if(!ground(box.role)&&box.role!=Role::Mover)continue;
             if(std::abs(p.y-b.halfHeight-box.floorAt(p.x,p.z))<.06f){
@@ -336,6 +376,13 @@ struct Dynamics::Impl final : rp::EventListener {
         }else if(b.standing&&b.impact<=0){
             v.y=b.support.y-(b.normal.x*(v.x-b.support.x)+b.normal.z*(v.z-b.support.z))/b.normal.y;
             stair(b,p,v,dt);
+            // Counter the tangential part of gravity on terrain. The motor
+            // controls movement, while contacts still support the capsule.
+            if(terrain.valid()){
+                auto pull=gravityY*dt*b.normal.y;
+                v.x-=pull*b.normal.x;v.z-=pull*b.normal.z;
+                v.y+=gravityY*dt-pull*b.normal.y;
+            }
         }
         b.impact=std::max(0.f,b.impact-dt);
         b.rb->setLinearVelocity(vec(v));
@@ -368,6 +415,7 @@ bool Dynamics::build(const Space& m,std::string& error){
     error.clear();
     if(!(m.gravity>0&&m.gravity<=120)||m.objects.size()>1024){error="3D 物理世界参数无效";return false;}
     auto scene=std::make_unique<Impl>(m.gravity);
+    if(!scene->landscape(m.terrain)){error="地形尺寸或高度数据无效";return false;}
     for(size_t i=0;i<m.objects.size();++i){
         if(!scene->add(m.objects[i],i)){error="无效的 3D 碰撞体或重复编号 "+m.objects[i].name;return false;}
     }
@@ -397,7 +445,7 @@ void Dynamics::enable(int id,bool enabled){
     b->rb->setIsActive(enabled);
     if(b->obstacle>=0){
         impl_->boxes[b->obstacle].active=enabled;
-        if(ground(b->role)||b->role==Role::Wall)impl_->grids.clear();
+        if(ground(b->role)||b->role==Role::Wall){impl_->grids.clear();impl_->surfaces.clear();}
     }
 }
 void Dynamics::step(Space& m,float dt){
@@ -428,6 +476,7 @@ bool Dynamics::clear(V3 a,V3 b)const{
 }
 bool Dynamics::clear(V3 a,V3 b,int ignoreObject)const{
     if(!impl_)return true;
+    if(terrainHit(impl_->terrain,a,b)<1)return false;
     const Body* ignored=ignoreObject?impl_->find(ignoreObject):nullptr;
     for(size_t i=0;i<impl_->boxes.size();++i){
         if(ignored&&ignored->obstacle==int(i))continue;
@@ -437,16 +486,31 @@ bool Dynamics::clear(V3 a,V3 b,int ignoreObject)const{
 }
 V3 Dynamics::camera(V3 target,V3 desired,float radius)const{
     float t=1;
-    if(impl_)for(auto& box:impl_->boxes)t=std::min(t,box.hit(target,desired,std::max(0.f,radius)));
+    if(impl_){
+        radius=std::max(0.f,radius);
+        for(auto& box:impl_->boxes)t=std::min(t,box.hit(target,desired,radius));
+        if(impl_->terrain.valid()){
+            const auto& field=impl_->terrain;
+            float q=.707107f*radius;
+            for(V3 offset:{V3{0,-radius,0},V3{q,-q,0},V3{-q,-q,0},V3{0,-q,q},V3{0,-q,-q}})
+                t=std::min(t,terrainHit(field,target+offset,desired+offset));
+        }
+    }
     return target+(desired-target)*(t<1?std::max(0.f,t-.005f):1.f);
 }
 std::vector<V3> Dynamics::path(V3 start,V3 goal,float radius)const{
     if(!impl_||!std::isfinite(radius))return {};
     int key=int(std::ceil(std::clamp(radius,.05f,5.f)*20));
+    if(impl_->terrain.valid())return impl_->surface(key).path(impl_->terrain,start,goal);
     auto& grids=impl_->grids;
     if(!grids.contains(key)&&grids.size()>=4)grids.erase(grids.begin());
     auto [it,fresh]=grids.try_emplace(key);
     if(fresh)it->second.bake(impl_->boxes,key*.05f);
     return it->second.path(start,goal);
+}
+std::vector<V3> Dynamics::navTriangles(float radius)const{
+    if(!impl_||!impl_->terrain.valid()||!std::isfinite(radius))return {};
+    int key=int(std::ceil(std::clamp(radius,.05f,5.f)*20));
+    return impl_->surface(key).triangles();
 }
 } // namespace fuya::studio

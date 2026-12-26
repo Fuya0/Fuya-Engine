@@ -143,6 +143,8 @@
     }
     bool sanctuary(const Object3D& o){
         if(o.shape==Mesh3D::Model)return false;
+        if(o.shape==Mesh3D::Cylinder&&o.role==Role3D::Wall&&
+           (o.color==0x805136||o.name.starts_with("树干")))return false;
         if(o.role==Role3D::Platform&&o.shape==Mesh3D::Box){
             part(box,{},o.size,o.color,o.glow,o.roughness,10,{},0,o.metallic);
             part(box,{0,-.254f*o.size.y,0},{1.002f*o.size.x,.089f*o.size.y,1.002f*o.size.z},
@@ -154,6 +156,73 @@
         if(o.role==Role3D::Heal){remedy(o);return true;}
         if(o.role==Role3D::Beacon){campfire(o);return true;}
         return false;
+    }
+    // Seed clumps in world-space cells, not in camera space. The same hillside
+    // keeps its arrangement while the player explores or the author sculpts.
+    void valley(){
+        const auto& field=space.terrain;
+        V3 eye{data.eyeTime.x,data.eyeTime.y,data.eyeTime.z};
+        float half=field.span*.5f;
+        float tile=2.2f;
+        int cx=int(std::floor(eye.x/tile)),cz=int(std::floor(eye.z/tile));
+        root=XMMatrixIdentity();
+        selected=0;
+        for(int v=cz-12;v<=cz+12;++v)for(int u=cx-12;u<=cx+12;++u){
+            float dx=(u+.5f)*tile-eye.x,dz=(v+.5f)*tile-eye.z;
+            float dist=std::sqrt(dx*dx+dz*dz);
+            if(dist>25||dx*data.forward.x+dz*data.forward.z< -5)continue;
+            unsigned seed=unsigned(u)*148775477u^unsigned(v)*473998393u^31491419u;
+            random(seed);
+            // Large areas should remain meadow, with richer ribbons of plants.
+            int count=3+int(10.f*random(seed));
+            float trim=std::clamp((25-dist)*.21f,0.f,1.f);
+            if(dist>14)count=(count+1)/2;
+            for(int i=0;i<count;++i){
+                float x=(u+random(seed))*tile,z=(v+random(seed))*tile;
+                if(std::max(std::abs(x),std::abs(z))>=half-.26f)continue;
+                int ix=int((x+half)/field.step()+.5f),iz=int((z+half)/field.step()+.5f);
+                int cell=iz*field.n+ix;
+                float mask=field.paint[cell]/255.f;
+                if(mask>.46f)continue;
+                float height=field.height(x,z);
+                auto side=field.height(x+.22f,z),farY=field.height(x,z+.22f);
+                if(std::abs(side-height)+std::abs(farY-height)>.164f)continue;
+                V3 p{x,height-.025f,z};
+                float size=(.109f+.317f*random(seed))*trim*(1.f-mask*1.8f);
+                float phase=.73f*x+.414f*z;
+                float tilt=9*std::sin(phase+time*2.257f);
+                float yaw=random(seed)*360;
+                float h=.5f+.29f*std::cos(phase)+.42f*(random(seed)-.5f);
+                unsigned leaf=h<.32f?0x46834b:h<.64f?0x7ba943:0xb7cc5c;
+                part(blade,p,{size*1.62f,size,size*1.47f},leaf,0,.92f,15,{tilt,yaw,5});
+                if(i==2&&dist<18&&size>.19f){
+                    float k=.82f*size;
+                    auto c=p+V3{.06f*k,k,0};
+                    unsigned bloom=h<.35f?0x848efe:h<.68f?0xfff3db:0xffbe41;
+                    part(gem,c,{k*.49f,k*.33f,k*.51f},bloom,.17f,.58f,0,{tilt,yaw,19});
+                    if(dist<9){
+                        for(int j=0;j<4;++j){
+                            float a=XM_PIDIV2*j+phase;
+                            auto petal=c+V3{std::sin(a)*k*.26f,k*.067f,std::cos(a)*k*.26f};
+                            part(gem,petal,{k*.25f,k*.22f,k*.363f},bloom,.22f,.51f,0,{0,a*57,21});
+                        }
+                        part(gem,c+V3{0,.166f*k,0},{k*.195f,.217f*k,k*.196f},0xfc9932,.24f);
+                    }
+                }
+            }
+        }
+        unsigned seed=741853;
+        // Slow, sparse pollen, with a warmer colour against the evening sky.
+        for(int i=0;i<130;++i){
+            float x=std::floor(eye.x*.04f)*25+random(seed)*67-19;
+            float z=std::floor(eye.z*.04f)*25+random(seed)*67-19;
+            float h=field.height(x,z)+.83f+random(seed)*4.f;
+            V3 at{x+.62f*std::sin(i+time*.74f),h+.317f*std::sin(i*3.71f+time),z};
+            if(std::abs(x-eye.x)+std::abs(z-eye.z)<1.89f)continue;
+            float r=.019f+.014f*std::cos(time*1.77f+i*5.f);
+            part(gem,at,{r,r*1.41f,r},0xffe588,1.27f,.46f);
+            auraAt(at,{.347f,.347f,1},0xffec8c,r*6.64f);
+        }
     }
     void citadels(){
         unsigned seed=87284623;

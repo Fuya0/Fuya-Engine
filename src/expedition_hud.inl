@@ -70,7 +70,7 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
     if(!state)for(auto& o:m.objects)if(o.visible&&o.role==Role3D::Enemy)++enemies;
     c.rect(18,91,217,33,ink,9);
     diamond(34,107,6,gold);
-    c.text(L"符石  "+std::to_wstring(world?world->score:0)+L" / "+std::to_wstring(scene.goal),46,91,85,33,14,gold,Align::Left,true);
+    c.text((m.terrain.valid()?L"风印  ":L"符石  ")+std::to_wstring(world?world->score:0)+L" / "+std::to_wstring(scene.goal),46,91,85,33,14,gold,Align::Left,true);
     c.text(L"守卫  "+std::to_wstring(state?state->kills:0)+L" / "+std::to_wstring(enemies),133,91,96,33,14,fog,Align::Left,true);
     // Heading-relative radar with clamped edge markers for distant objectives.
     const float rx=w-82,ry=82;
@@ -92,6 +92,20 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
         }
     }
     face(c,fog,{{rx,ry-7},{rx+5,ry+5},{rx,ry+3},{rx-5,ry+5}});
+    if(m.terrain.valid()&&state){
+        float best=1e9f;
+        const Object3D* target=nullptr;
+        for(auto& o:m.objects)if(o.visible){
+            if(m.unlocked?o.role!=Role3D::Exit:(o.role!=Role3D::Pickup&&(!m.clearEnemies||o.role!=Role3D::Enemy)))continue;
+            float r=std::hypot(o.pos.x-hero->pos.x,o.pos.z-hero->pos.z);
+            if(r<best){best=r;target=&o;}
+        }
+        if(target){
+            const wchar_t* tag=target->role==Role3D::Exit?L"风门":target->role==Role3D::Enemy?L"守卫":L"风印";
+            c.rect(rx-58,ry+67,116,24,ink,8);
+            c.text(std::wstring(tag)+L"    "+std::to_wstring(int(std::round(best)))+L" m",rx-56,ry+67,112,24,13,gold,Align::Center,true);
+        }
+    }
     if(state&&state->comboWindow>0&&pilot->chain>1){
         c.text(std::to_wstring(pilot->chain)+L" 连击",27,132,135,36,23,ink,Align::Left,true);
         c.text(std::to_wstring(pilot->chain)+L" 连击",26,130,135,36,23,gold,Align::Left,true);

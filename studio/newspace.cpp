@@ -9,14 +9,15 @@
 
 namespace studio {
 namespace ui=ImGui;
+#include "terrain_brush.inl"
 namespace {
 using R=Role3D;
 using M=Mesh3D;
-constexpr const char* roles[]{"装饰","平台","玩家","晶体","星门","危险","移动平台","弹簧","敌人","石墙","刚体箱","回春草","篝火"};
+constexpr const char* roles[]{"装饰","平台","玩家","晶体","星门","危险","移动平台","弹簧","敌人","石墙","刚体箱","回春草","篝火","动态灯"};
 constexpr const char* meshes[]{"立方体","球体","圆柱","宝石","圆环","模型","棱锥","机器人"};
-constexpr unsigned colors[]{0x9faeff,0x54e8c3,0xf8ffff,0xffb429,0xffdf84,0xff4857,0x88ccff,0xd489ff,0xffffff,0xdaccab,0xab6839,0x58ffae,0xfb8642};
-constexpr V3 sizes[]{{1,1,1},{5,1,4},{1.1f,1.1f,1.1f},{.8f,1.18f,.8f},{3,3,1.1f},{3,.5f,1},{4,1,3},{2,.4f,2},{.96f,2.1f,.96f},{5,2.8f,1},{1.1f,1.1f,1.1f},{.85f,1,.85f},{1,1.55f,1}};
-constexpr M shapes[]{M::Box,M::Box,M::Sphere,M::Crystal,M::Ring,M::Box,M::Box,M::Box,M::Box,M::Box,M::Box,M::Crystal,M::Cylinder};
+constexpr unsigned colors[]{0x9faeff,0x54e8c3,0xf8ffff,0xffb429,0xffdf84,0xff4857,0x88ccff,0xd489ff,0xffffff,0xdaccab,0xab6839,0x58ffae,0xfb8642,0xffd17b};
+constexpr V3 sizes[]{{1,1,1},{5,1,4},{1.1f,1.1f,1.1f},{.8f,1.18f,.8f},{3,3,1.1f},{3,.5f,1},{4,1,3},{2,.4f,2},{.96f,2.1f,.96f},{5,2.8f,1},{1.1f,1.1f,1.1f},{.85f,1,.85f},{1,1.55f,1},{.3f,.3f,.3f}};
+constexpr M shapes[]{M::Box,M::Box,M::Sphere,M::Crystal,M::Ring,M::Box,M::Box,M::Box,M::Box,M::Box,M::Box,M::Crystal,M::Cylinder,M::Sphere};
 constexpr float rad=.01745329252f;
 bool hasPilot(const Space& m,int except=0){
     for(auto& o:m.objects)if(o.role==R::Player&&o.id!=except&&o.visible)return true;
@@ -33,15 +34,16 @@ void App::resetOrbit(){
         for(auto& o:m.objects)if(o.role==R::Player&&o.visible){orbit.target=orbit.target+o.pos;break;}
         orbit.pitch=33;orbit.yaw=-24;orbit.distance=15.2f;
         orbit.target.y=.45f;orbit.target.z+=1.3f;
-        if(m.adventure){orbit.target.z+=3.8f;orbit.yaw=-24;orbit.pitch=24;orbit.distance=12.8f;}
+        if(m.adventure){orbit.target.z+=3.8f;
+            if(m.terrain.valid())orbit.target.y+=m.terrain.height(orbit.target.x,orbit.target.z);orbit.yaw=-24;orbit.pitch=24;orbit.distance=12.8f;}
     }
     drag3D=0;
 }
 void App::select3D(int id){
-    previewPose8=-1;object3D=id;s.selection=0;extras.clear();stopPreview();drag3D=0;
+    sculpt=sculptStroke=false;previewPose8=-1;object3D=id;s.selection=0;extras.clear();stopPreview();drag3D=0;
 }
 void App::spaceAdd(int i){
-    if(s.running||i<0||i>13||!s.project.space.enabled)return;
+    if(s.running||i<0||i>14||!s.project.space.enabled)return;
     auto& m=s.project.space;
     if(m.objects.size()>=1024){s.say(L"单个场景最多放入 1024 个 3D 对象",true);return;}
     if(i==2&&hasPilot(m)){s.say(L"当前场景已有玩家",true);return;}
@@ -58,16 +60,22 @@ void App::spaceAdd(int i){
             o.size=enemy?V3{.96f,2.1f,.96f}:V3{.84f,1.9f,.84f};o.pos.y=.01f+o.size.y*.5f;
             o.mass=enemy?85.f:70.f;o.health=enemy?65:125;o.damage=enemy?14:34;
             o.reach=enemy?2.14f:2.95f;o.rotation.y=enemy?180.f:0.f;o.color=0xffffff;
+            if(enemy&&m.terrain.valid())o.brain=sentryTree();
+            if(!enemy){
+                o.states[5].name="sprint";o.states[6].name="jump";o.states[7]={"dash",.038f,1};
+            }
             auto model=enemy?"guardian.glb":"ranger.glb";
             if(s.project.asset(model)){o.mesh=model;o.clip="idle";o.shape=M::Model;}
         }
         if(t==3)++o.glow;
+        if(t==13){o.pos.y=2.6f;o.intensity=8;o.pulse=.4f;}
     }
     if(i==8){
         if(!s.project.asset(asset3D)||s.project.asset(asset3D)->kind!=Kind::Mesh)return;
         o.shape=M::Model;o.mesh=o.name=asset3D;
         if(gltfName(o.mesh)){o.color=0xffffff;o.size={1,2,1};o.pos.y=1;}
     }
+    if(m.terrain.valid())o.pos.y+=m.terrain.height(o.pos.x,o.pos.z);
     s.mark();m.objects.push_back(o);select3D(o.id);
     if(i==2){s.project.hud=true;if(m.camera.follow)m.camera.target=m.adventure?V3{0,.52f,0}:V3{0,.2f,3};}
     s.say(L"已创建  "+wide(o.name)+L"    ·    W 移动   E 旋转   R 缩放   F 聚焦");
@@ -95,7 +103,7 @@ void App::spaceTools(){
     ui::BeginDisabled(s.running);
     if(s.project.space.adventure){
         ui::TextDisabled("第三人称冒险");
-        for(int id:{2,8,9,10,11,12})if(ui::MenuItem(roles[id]))spaceAdd(id==2?2:id+1);
+        for(int id:{2,8,9,10,11,12,13})if(ui::MenuItem(roles[id]))spaceAdd(id==2?2:id+1);
         ui::Separator();
     }
     ui::TextDisabled("3D 组件");
@@ -129,6 +137,7 @@ void App::spaceTree(){
     if(ui::Selectable((p.sceneName+"###world").c_str(),!object3D&&!s.selection))select3D(0);
     ui::SetItemTooltip("编辑关卡、环境与相机");
     if(ui::Button("环境 / 相机"))select3D(0);
+    if(p.space.adventure){ui::SameLine();if(ui::Button("地形")){select3D(0);sculpt=true;tool=0;}}
     ui::SameLine();if(ui::Button("逻辑图"))revealPanel(GraphView);
     ui::Separator();
     auto row=[&](Object3D& o){
@@ -183,11 +192,14 @@ void App::spaceInspector(){
             auto& f=w.expedition;
             ui::Text("生命    %d      守卫    %d / %d",w.lives,f.kills,f.enemies);
             ui::Text("活动箱体   %d    A* 规划   %d 次",f.rigids,f.paths);
+            ui::TextColored({.61f,.86f,1,1},"GPU 蒙皮 %u    贴图 %u    灯 %u",c.skinnedInstances(),c.texturedDraws(),c.activeLights());
             ui::Checkbox("绘制 AI 路径    F8",&debugPhysics);
             for(auto& a:f.actors){
                 auto* obj=w.space.find(a.id);
                 if(!obj)continue;
-                ui::TextDisabled("#%d   %s   %d HP   %s",a.id,obj->name.c_str(),a.hp,obj->clip.c_str());
+                ui::TextDisabled("#%d   %s   %d HP   %s",a.id,obj->name.c_str(),a.hp,motions9[int(obj->motion)]);
+                if(obj->blend<1)ui::ProgressBar(obj->blend,{-1,4*scale},"");
+                if(a.branch>=0&&a.hp>0)ui::TextColored({.48f,.79f,.7f,1},"      %02d  %s     %s",a.branch+1,tasks9[int(a.task)],a.sees?"已发现":a.lost?"搜索中":"");
             }
         }
         if(ui::Button("追踪逻辑图"))revealPanel(GraphView);
@@ -236,13 +248,53 @@ void App::spaceInspector(){
         if(ui::InputText("##name",&temp)&&!temp.empty()){mark();ref=temp;}
     };
     auto section=[](const char* label){ui::Spacing();return ui::CollapsingHeader(label,ImGuiTreeNodeFlags_DefaultOpen);};
+    auto texture=[&](const char* title,std::string& key){
+        ui::PushID(title);line(title);
+        if(ui::BeginCombo("##texture",key.empty()?"默认":key.c_str())){
+            if(ui::Selectable("默认",key.empty())){s.mark();key.clear();}
+            for(auto& a:p.assets)if(a.kind==Kind::Image&&ui::Selectable(a.name.c_str(),a.name==key)){
+                s.mark();key=a.name;
+            }
+            ui::EndCombo();
+        }
+        ui::PopID();
+    };
     if(auto* o=m.find(object3D)){
         ui::TextColored({.41f,.75f,1,1},"3D    /    %s    #%d",roles[int(o->role)],o->id);
         name(o->name);
         if(section("变换    Transform")){
             vec("位置",o->pos);vec("旋转",o->rotation,1);vec("尺寸",o->size,.02f,.01f,1000);
             if(ui::Button("聚焦    F"))spaceOp(Op::Center);
+            if(m.terrain.valid()){
+                ui::SameLine();if(ui::Button("贴地")){s.mark();o->pos.y=m.terrain.height(o->pos.x,o->pos.z)+.5f*o->size.y+.01f;}
+            }
             ui::SameLine();if(ui::Button("重置旋转")){s.mark();o->rotation={};}
+        }
+        if(m.adventure&&o->role==R::Enemy&&section("行为树    Behavior Tree")){
+            ui::TextColored({.54f,.8f,.96f,1},"优先选择器     /     首个成功的分支");
+            auto& tree=o->brain;
+            if(ui::Button("巡逻哨兵")){s.mark();tree=sentryTree();}
+            ui::SameLine();if(ui::Button("侧翼斥候")){s.mark();tree=sentryTree();tree[1].task=Task3D::Flank;}
+            ui::SameLine();if(ui::Button("旧版")){s.mark();tree.clear();}
+            if(!tree.empty()){
+                number("视野角度",o->vision,1,1,360);number("记忆 s",o->memory,.1f,0,120);number("巡逻半径",o->patrol,.1f,0,256);
+                int remove=-1,swap=-1;
+                for(int i=0;i<int(tree.size());++i){
+                    ui::PushID(i);auto& b=tree[i];int test=int(b.when),action=int(b.task);
+                    float sw=std::max(50.f,(ui::GetContentRegionAvail().x-98*scale)*.5f);
+                    ui::TextColored({.48f,.8f,.76f,1},"%02d",i+1);ui::SameLine();ui::SetNextItemWidth(sw);
+                    if(ui::Combo("##if",&test,conditions9,8)){s.mark();b.when=Condition3D(test);}
+                    ui::SameLine(0,4*scale);ui::SetNextItemWidth(sw);
+                    if(ui::Combo("##do",&action,tasks9,8)){s.mark();b.task=Task3D(action);}
+                    ui::SameLine(0,4*scale);if(ui::SmallButton("^")&&i)swap=i;
+                    ui::SetItemTooltip("提高优先级");ui::SameLine(0,3*scale);
+                    if(ui::SmallButton("x"))remove=i;
+                    ui::SetItemTooltip("移除分支");ui::PopID();
+                }
+                if(remove>=0){s.mark();tree.erase(tree.begin()+remove);}
+                else if(swap>0){s.mark();std::swap(tree[swap],tree[swap-1]);}
+            }else ui::TextDisabled("使用 0.8 距离追击逻辑");
+            if(tree.size()<16&&ui::Button("+ 添加条件与任务",{-1,0})){s.mark();tree.push_back({});}
         }
         if(section("网格与材质    Mesh")){
             line("形状");
@@ -265,6 +317,16 @@ void App::spaceInspector(){
             ui::BeginDisabled(gltfName(o->mesh)&&o->authoredMaterial);
             number("金属度",o->metallic,.01f,0,1);number("粗糙度",o->roughness,.01f,0,1);
             ui::EndDisabled();number("自发光",o->glow,.01f,0,4);
+        }
+        if(o->role==R::Light&&section("动态光源    Light")){
+            ui::TextDisabled(o->cone>0?"聚光灯  /  旋转 X 俯仰，Y 偏航":"点光源  /  调大半角切换聚光灯");
+            number("强度",o->intensity,.1f,0,500);number("半径 m",o->radius,.1f,.1f,250);
+            number("半角",o->cone,.2f,0,89);number("脉动 Hz",o->pulse,.05f,0,20);
+        }
+        if(m.adventure&&o->role!=R::Light&&ui::CollapsingHeader("材质贴图    PBR Maps")){
+            texture("基色",o->albedoMap);texture("法线",o->normalMap);texture("金属粗糙",o->metalRoughMap);
+            texture("环境遮蔽",o->aoMap);texture("自发光",o->emissiveMap);number("平铺",o->uvScale,.05f,.01f,256);
+            ui::TextDisabled("金属度用 B 通道，粗糙度用 G 通道");
         }
         if(gltfName(o->mesh)&&section("骨骼与动作    Animation")){
             static unsigned revision=~0u;static std::string loadedKey;
@@ -291,14 +353,44 @@ void App::spaceInspector(){
                 if(!freeze)time=std::fmod(artClock*o->animationSpeed,std::max(.001f,duration));
                 if(ui::SliderFloat("##pose",&time,0,std::max(.001f,duration),"%.2f s"))freeze=true;
                 previewPose8=freeze?time:-1;
-                if(m.adventure&&(o->role==R::Enemy||o->role==R::Player))ui::TextDisabled("试玩时由角色状态自动切换动作");
+                if(m.adventure&&(o->role==R::Player||o->role==R::Enemy)){
+                    ui::TextDisabled("状态优先级由受击、攻击与运动驱动");
+                    if(ui::TreeNodeEx("动画状态机    Animator",ImGuiTreeNodeFlags_DefaultOpen)){
+                        static int selected=1;
+                        float sw=(ui::GetContentRegionAvail().x-ui::GetStyle().ItemSpacing.x*3)*.25f;
+                        for(int k=0;k<8;++k){
+                            if(k%4)ui::SameLine();
+                            bool lit=k==selected;
+                            if(lit)ui::PushStyleColor(ImGuiCol_Button,IM_COL32(31,121,159,255));
+                            if(ui::Button(motions9[k],{sw,0}))selected=k;
+                            if(lit)ui::PopStyleColor();
+                        }
+                        auto& st=o->states[selected];
+                        ui::PushID(selected);
+                        line("动作");
+                        if(ui::BeginCombo("##binding",st.name.empty()?defaultClips[selected]:st.name.c_str())){
+                            if(ui::Selectable("自动匹配",st.name.empty())){s.mark();st.name.clear();}
+                            for(auto& act:model.clips)if(ui::Selectable(act.name.c_str(),st.name==act.name)){
+                                s.mark();st.name=act.name;
+                            }
+                            ui::EndCombo();
+                        }
+                        number("过渡 s",st.fade,.005f,0,3);number("状态倍速",st.rate,.02f,0,8);
+                        if(ui::Button("预览该动作")){
+                            s.mark();o->clip=st.name.empty()?defaultClips[selected]:st.name;freeze=false;time=0;previewPose8=-1;
+                        }
+                        ui::PopID();ui::TreePop();
+                    }
+                }
             }
         }
         if(section("行为    Gameplay")){
             line("组件");int role=int(o->role);
-            if(ui::Combo("##role",&role,roles,m.adventure?13:8)){
+            if(ui::Combo("##role",&role,roles,m.adventure?14:8)){
                 if(R(role)==R::Player&&hasPilot(m,o->id))s.say(L"请先禁用当前玩家",true);
-                else{s.mark();o->role=R(role);}
+                else{s.mark();o->role=R(role);
+                    if(m.adventure&&o->role==R::Enemy&&o->brain.empty())o->brain=sentryTree();
+                }
             }
             if(o->role==R::Mover){vec("位移",o->travel);number("周期 s",o->period,.05f,.1f,120);}
             if(m.adventure&&(o->role==R::Player||o->role==R::Enemy)){
@@ -312,7 +404,7 @@ void App::spaceInspector(){
                 ui::TextDisabled("动态刚体    ReactPhysics3D");
                 number("质量 kg",o->mass,.1f,.05f,5000);number("摩擦",o->friction,.01f,0,2);
                 number("弹性",o->restitution,.01f,0,1);
-            }else ui::TextDisabled("%s",o->role==R::Player?"球形控制器  /  X 尺寸为直径":o->role==R::Decor?"仅渲染":
+            }else ui::TextDisabled("%s",o->role==R::Light?"实时灯光":o->role==R::Player?"球形控制器  /  X 尺寸为直径":o->role==R::Decor?"仅渲染":
                 o->role==R::Pickup||o->role==R::Exit?"球形触发区":"定向盒碰撞体");
             if(ui::Button("编辑事件图"))revealPanel(GraphView);
         }
@@ -322,6 +414,38 @@ void App::spaceInspector(){
     }else{
         ui::TextColored({.41f,.75f,1,1},"3D    /    %zu 个对象",m.objects.size());
         name(p.sceneName);
+        if(m.adventure&&ui::CollapsingHeader("地形    Landscape",ImGuiTreeNodeFlags_DefaultOpen)){
+            auto& t=m.terrain;
+            if(!t.valid()){
+                ui::TextDisabled("Y 向上   /   原点居中");
+                number("边长 m",newSpan,1,16,512);
+                if(ui::RadioButton("65",newResolution==65))newResolution=65;
+                for(int size:{129,257}){ui::SameLine();if(ui::RadioButton(std::to_string(size).c_str(),newResolution==size))newResolution=size;}
+                if(ui::Button("新建平地  +",{-1,0})){
+                    s.mark();t.n=newResolution;t.span=newSpan;t.heights.assign(t.n*t.n,0);t.paint.assign(t.n*t.n,0);
+                    m.fall=-124;sculpt=true;tool=0;
+                }
+            }else{
+                ui::TextDisabled("%.0f x %.0f m     %d x %d     %.2f m",t.span,t.span,t.n,t.n,t.step());
+                ui::Checkbox("启用笔刷",&sculpt);ui::SameLine();ui::Checkbox("对象随地面",&snapSurface);
+                constexpr const char* stamps[]{"升高","降低","整平","平滑","铺路","草地"};
+                const float size=(ui::GetContentRegionAvail().x-ui::GetStyle().ItemSpacing.x*2)/3;
+                for(int i=0;i<6;++i){
+                    if(i%3)ui::SameLine();
+                    if(brush==i)ui::PushStyleColor(ImGuiCol_Button,IM_COL32(30,112,161,255));
+                    const bool picked=ui::Button(stamps[i],{size,0});
+                    if(brush==i)ui::PopStyleColor();
+                    if(picked){brush=i;sculpt=true;tool=0;}
+                }
+                number("半径 m",brushSize,.12f,std::max(.25f,t.step()),80);number("强度",brushRate,.05f,.2f,25);
+                if(brush==2)number("目标高程",plane,.1f,-120,120);
+                if(ui::Button("全景")){orbit.target={0,0,0};orbit.pitch=61;orbit.distance=t.span*.97f;orbit.yaw=0;}
+                ui::SameLine();if(ui::Button("出生点"))resetOrbit();
+                ui::TextDisabled("左键绘制    Shift 反向    Ctrl+Z 撤销");
+                texture("草地贴图",t.grass);texture("路面贴图",t.rock);
+                if(ui::Button("移除地形")){s.mark();t={};sculpt=sculptStroke=false;}
+            }
+        }
         if(section("关卡流程    Scene")){
             auto target=[&](const char* label,int& ref){
                 ui::PushID(label);line(label);
@@ -426,7 +550,7 @@ void App::spaceView(){
     for(int t=0;t<4;++t){
         const char* actions[]{"移动","旋转","缩放","平移"};
         const char* keys[]{"W","E","R","Q"};
-        if(button(compact?keys[t]:actions[t],tool==t))tool=t;
+        if(button(compact?keys[t]:actions[t],tool==t&&!sculpt)){tool=t;sculpt=false;}
         ui::SetItemTooltip("%s   %s",actions[t],keys[t]);ui::SameLine(0,t==3?11*scale:3*scale);
     }
     if(button("吸附",grid))grid=!grid;
@@ -439,6 +563,11 @@ void App::spaceView(){
         }
         ui::SameLine();if(ui::Button("添加 +"))ui::OpenPopup("add");
         if(ui::BeginPopup("add")){spaceTools();ui::EndPopup();}
+    }
+    if(m.adventure&&width>505*scale){
+        ui::SameLine();if(button("地形",sculpt)){
+            bool activate=!sculpt;select3D(0);sculpt=activate;tool=0;
+        }
     }
     if(m.adventure&&width>575*scale){ui::SameLine();if(button("导航",navDebug))navDebug=!navDebug;}
     if(!compact){
@@ -459,21 +588,35 @@ void App::spaceView(){
         orbit.yaw=std::remainder(orbit.yaw-io.MouseDelta.x*.27f,360.f);
         orbit.pitch=std::clamp(orbit.pitch+io.MouseDelta.y*.27f,-89.f,89.f);
     }
-    if(active&&(ui::IsMouseDown(2)||(ui::IsMouseDown(0)&&tool==3))){
+    if(active&&(ui::IsMouseDown(2)||(ui::IsMouseDown(0)&&tool==3&&!sculpt))){
         Lens panLens(orbit,b);
         orbit.target=orbit.target+(panLens.right*(-io.MouseDelta.x)+panLens.up*io.MouseDelta.y)*(orbit.distance/panLens.focus);
     }
     Lens lens(orbit,b);
+    if(m.terrain.valid())brushSize=std::max(brushSize,m.terrain.step());
+    V3 brushHit{};
+    bool drawing=sculpt&&m.terrain.valid()&&!s.running;
+    bool inside=drawing&&hover&&b.hit({mousePos.x,mousePos.y})&&hitTerrain(m.terrain,lens.eye,lens.ray(mousePos),brushHit);
+    if(!active||!ui::IsMouseDown(0))sculptStroke=false;
+    if(inside&&active&&ui::IsMouseDown(0)){
+        if(io.KeyAlt)plane=brushHit.y;
+        else brushTerrain(brushHit,io.DeltaTime,io.KeyShift);
+    }
     if(!s.running&&ui::BeginDragDropTarget()){
         if(auto data=ui::AcceptDragDropPayload("FUYA_ASSET")){
             int index=*static_cast<const int*>(data->Data);
             if(index>=0&&index<int(p.assets.size())&&p.assets[index].kind==Kind::Mesh){
                 auto ray=lens.ray(mousePos);
                 size_t count=m.objects.size();go(Op::Bind,index);
-                if(m.objects.size()>count&&ray.y<-.001f&&lens.eye.y>0){
+                if(m.objects.size()>count){
                     auto& placed=m.objects.back();
-                    placed.pos=lens.eye+ray*(-lens.eye.y/ray.y);
-                    placed.pos.y=.5f*placed.size.y;
+                    V3 hit{};
+                    if(hitTerrain(m.terrain,lens.eye,ray,hit))
+                        placed.pos=hit+V3{0,.5f*placed.size.y,0};
+                    else if(ray.y<-.001f&&lens.eye.y>0){
+                        placed.pos=lens.eye+ray*(-lens.eye.y/ray.y);
+                        placed.pos.y=m.terrain.height(placed.pos.x,placed.pos.z)+.5f*placed.size.y;
+                    }
                 }
             }else s.say(L"将 OBJ、GLB 或 glTF 模型拖入 3D 视图",true);
         }
@@ -492,7 +635,7 @@ void App::spaceView(){
             if(dist<nearest){nearest=dist;hot=i;}
         }
     }
-    if(!s.running&&clicked&&tool!=3){
+    if(!s.running&&!drawing&&clicked&&tool!=3){
         if(hot>=0&&obj){
             drag3D=obj->id;axis3D=hot;moved=false;
             start={mousePos.x,mousePos.y};origin3D=tool==0?obj->pos:tool==1?obj->rotation:obj->size;
@@ -509,6 +652,8 @@ void App::spaceView(){
         if(tool==2)v=std::clamp(v,.01f,1000.f);
         auto& editing=tool==0?obj->pos:tool==1?obj->rotation:obj->size;
         editing=origin3D+axisVector(axis3D,v-f);
+        if(m.terrain.valid()&&snapSurface&&!tool&&axis3D!=1)
+            editing.y+=m.terrain.height(editing.x,editing.z)-m.terrain.height(origin3D.x,origin3D.z);
     }
     auto started=Clock::now();
     unsigned w=unsigned(std::clamp(size.x,1.f,4096.f)),h=unsigned(std::clamp(size.y,1.f,4096.f));
@@ -534,20 +679,52 @@ void App::spaceView(){
                 d->AddLine(v,w2,IM_COL32(19,36,66,63),1);
         }
     }
-    if(navDebug&&m.adventure){
+    if(inside){
+        auto& t=m.terrain;
+        for(int i=0;i<64;++i){
+            auto ring=[&](int k){
+                float a=k*6.2831853f/64;
+                float x=brushHit.x+brushSize*std::sin(a),z=brushHit.z+brushSize*std::cos(a);
+                return V3{x,t.height(x,z)+.07f,z};
+            };
+            ImVec2 a,b2;if(lens.screen(ring(i),a)&&lens.screen(ring(i+1),b2)){
+                d->AddLine(a,b2,IM_COL32(12,20,29,134),4*scale);
+                d->AddLine(a,b2,IM_COL32(255,224,138,255),2*scale);
+            }
+        }
+    }
+    if(navDebug&&m.adventure&&!sculptStroke&&!drag3D){
         // Recompute only when the authored collision layout changes.
         static Space design;
         static std::vector<std::vector<V3>> paths;
+        static std::vector<V3> navSurface;
         if(design!=m){
             design=m;paths.clear();
             Dynamics nav;std::string error;
-            if(nav.build(m,error))for(auto& hero:m.objects)if(hero.visible&&hero.role==R::Player){
+            bool baked=nav.build(m,error);navSurface.clear();
+            if(baked&&m.terrain.valid())navSurface=nav.navTriangles(.5f);
+            if(baked)for(auto& hero:m.objects)if(hero.visible&&hero.role==R::Player){
                 for(auto& enemy:m.objects)if(enemy.visible&&enemy.role==R::Enemy){
                     auto path=nav.path(enemy.pos,hero.pos,enemy.size.x*.51f);
                     if(!path.empty())path.insert(path.begin(),enemy.pos);
                     paths.push_back(std::move(path));
                 }
             }
+        }
+        for(size_t j=0;j+2<navSurface.size();j+=3){
+            auto point=navSurface[j]-orbit.target;
+            float range=std::clamp(orbit.distance*1.2f,14.f,28.f);
+            if(point.x*point.x+point.z*point.z>range*range)continue;
+            ImVec2 tri[3];bool ok=true;
+            for(int pt=0;pt<3;++pt)ok=ok&&lens.screen(navSurface[j+pt]+V3{0,.04f,0},tri[pt]);
+            if(!ok)continue;
+            d->AddTriangleFilled(tri[0],tri[1],tri[2],IM_COL32(22,167,202,54));
+            d->AddTriangle(tri[0],tri[1],tri[2],IM_COL32(19,68,94,90),1);
+        }
+        if(!navSurface.empty()){
+            const auto info=std::format("NavMesh    /    {} 三角面    ·    半径 0.50 m",navSurface.size()/3);
+            d->AddRectFilled({b.x+10,b.y+12},{b.x+10+ui::CalcTextSize(info.c_str()).x+25,b.y+45},IM_COL32(10,26,39,219),6);
+            d->AddText({b.x+22,b.y+19},IM_COL32(133,245,235,255),info.c_str());
         }
         for(auto& path:paths)for(size_t i=1;i<path.size();++i){
             ImVec2 a,b2;
@@ -577,7 +754,7 @@ void App::spaceView(){
         axes(compass,i,{compass.x+dot(v,lens.right),compass.y-dot(v,lens.up)},true);
     }
     if(!compact){
-        auto hint="右键 环绕     中键 平移     滚轮 缩放     F 聚焦";
+        auto hint=drawing?"左键 绘制    Shift 反向    Alt 采样高度    中键 平移":"右键 环绕     中键 平移     滚轮 缩放     F 聚焦";
         auto ext=ui::CalcTextSize(hint);
         d->AddRectFilled({b.x+12,b.y+b.h-42*scale},{b.x+34+ext.x,b.y+b.h-10*scale},IM_COL32(11,26,42,185),6);
         d->AddText({b.x+23,b.y+b.h-26*scale-ext.y/2},IM_COL32(237,244,255,255),hint);
