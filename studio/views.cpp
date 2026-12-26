@@ -288,7 +288,7 @@ void App::views(bool game){
     if(game){
         gameArea=b={pos.x+(avail.x-p.width*k)/2,pos.y+(avail.y-p.height*k)/2,p.width*k,p.height*k};
         if(s.running){
-            if(clicked)gameInput=true;
+            if(clicked||(over&&ui::IsMouseClicked(1)))gameInput=true;
             if((ui::IsMouseClicked(0)&&!over)||io.WantTextInput||focusLost)gameInput=false;
             focusLost=false;
             if(!gameInput&&!gameHeld)clearPointer();
@@ -297,6 +297,9 @@ void App::views(bool game){
                 pad.left=held(ImGuiKey_LeftArrow,ImGuiKey_A);pad.right=held(ImGuiKey_RightArrow,ImGuiKey_D);
                 pad.up=held(ImGuiKey_UpArrow,ImGuiKey_W);pad.down=held(ImGuiKey_DownArrow,ImGuiKey_S);
                 pad.action=held(ImGuiKey_Space,ImGuiKey_Enter);
+                pad.attack=ui::IsKeyDown(ImGuiKey_J);pad.dodge=ui::IsKeyDown(ImGuiKey_K);pad.sprint=io.KeyShift;
+                pad.leftCam=ui::IsKeyDown(ImGuiKey_Q);pad.rightCam=ui::IsKeyDown(ImGuiKey_E);pad.interact=ui::IsKeyDown(ImGuiKey_F);
+                if(over&&ui::IsMouseDown(1)){pad.lookX+=io.MouseDelta.x*.24f;pad.lookY+=io.MouseDelta.y*.24f;}
                 actionPending|=ui::IsKeyPressed(ImGuiKey_Space,false)||ui::IsKeyPressed(ImGuiKey_Enter,false);
             }
             if(clicked&&b.hit(mouse)&&!s.paused){

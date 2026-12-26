@@ -1,5 +1,6 @@
 #include "fuya/stage.hpp"
 #include "../tests/sky_route.hpp"
+#include "../tests/ruins_route.hpp"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -28,13 +29,15 @@ std::wstring wide(std::string_view source) {
 }
 
 struct Options {
-    bool smoke{},flow{},reactor{},sky{},blank3D{};
+    bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{};
     Options() {
         int count{};
         auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!args) return;
         for (int i=1;i<count;++i) {
             const std::wstring_view arg=args[i];
+            ruins |= arg==L"--smoke-ruins";
+            arena |= arg==L"--smoke-arena";
             blank3D |= arg==L"--smoke-blank3d";
             sky |= arg==L"--smoke-sky";
             flow |= arg==L"--smoke-flow";
@@ -42,7 +45,7 @@ struct Options {
             smoke |= arg==L"--smoke";
         }
         LocalFree(args);
-        smoke |= blank3D||sky||flow||reactor;
+        smoke |= ruins||arena||blank3D||sky||flow||reactor;
     }
 };
 
@@ -52,7 +55,8 @@ struct Window {
     bool quit{}, paused{}, restart{}, fullscreen{}, minimized{};
     Viewport view;
     Vec2 mouse{-1,-1}, pressPoint{};
-    bool tracking{},cancelDrag{};
+    bool tracking{},cancelDrag{},orbiting{};
+    Vec2 previousMouse{},look{};
     std::array<bool, 256> held{}, pressed{};
 
     ~Window() {
@@ -60,7 +64,7 @@ struct Window {
     }
 
     void clearInput() {
-        held.fill(false);
+        held.fill(false);orbiting=false;look={};
         pressed.fill(false);
     }
 
@@ -72,6 +76,9 @@ struct Window {
         Pad state{down('A') || down(VK_LEFT), down('D') || down(VK_RIGHT),
                   down('W') || down(VK_UP), down('S') || down(VK_DOWN),
                   down(VK_SPACE) || down(VK_RETURN), down(VK_LBUTTON), world.x, world.y};
+        state.attack=down('J');state.sprint=down(VK_SHIFT);state.dodge=down('K');
+        state.leftCam=down('Q');state.rightCam=down('E');state.interact=down('F');
+        state.lookX=look.x;state.lookY=look.y;look={};
         pressed.fill(false);
         return state;
     }
@@ -130,7 +137,16 @@ struct Window {
             self.tracking=false;
             if(!self.held[VK_LBUTTON])self.mouse={-1,-1};
             return 0;
+        case WM_RBUTTONDOWN:
+            self.orbiting=true;self.previousMouse={float(GET_X_LPARAM(data)),float(GET_Y_LPARAM(data))};SetCapture(hwnd);return 0;
+        case WM_RBUTTONUP:
+            self.orbiting=false;if(!self.held[VK_LBUTTON]&&GetCapture()==hwnd)ReleaseCapture();return 0;
         case WM_MOUSEMOVE:
+            if(self.orbiting){
+                Vec2 pos{float(GET_X_LPARAM(data)),float(GET_Y_LPARAM(data))};
+                self.look+=(pos-self.previousMouse)*.22f;self.previousMouse=pos;
+            }
+            [[fallthrough]];
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
             self.mouse = {float(GET_X_LPARAM(data)), float(GET_Y_LPARAM(data))};
@@ -144,10 +160,11 @@ struct Window {
                 SetCapture(hwnd);
             } else if (msg == WM_LBUTTONUP) {
                 self.held[VK_LBUTTON] = false;
-                if (GetCapture() == hwnd) ReleaseCapture();
+                if (!self.orbiting && GetCapture() == hwnd) ReleaseCapture();
             }
             return 0;
         case WM_CAPTURECHANGED:
+            self.orbiting=false;
             if(self.held[VK_LBUTTON])self.cancelDrag=true;
             self.held[VK_LBUTTON] = false; return 0;
         }
@@ -269,6 +286,7 @@ int run(HINSTANCE instance, const Options& options) {
     const bool smoke=options.smoke;
     FlowCheck flow;
     sky_qa::Route route;
+    ruins_qa::Route expedition;
     BlastCheck blast;
     Project project;
     std::string error;
@@ -319,12 +337,15 @@ int run(HINSTANCE instance, const Options& options) {
             clock.reset();
             last = Timer::now();
         }
-        if(options.sky){
-            Pad p=route.next(game.world());
+        if(options.sky||options.ruins||options.arena){
+            Pad p;
+            if(options.sky)p=route.next(game.world());
+            else if(options.ruins)p=expedition.next(game.world());
+            else{p.up=frame>=16;p.attack=frame>=30;}
             auto key=[&](int vk,bool down){
                 if(window.held[vk]!=down)SendMessageW(window.handle,down?WM_KEYDOWN:WM_KEYUP,vk,0);
             };
-            key(VK_LEFT,p.left);key(VK_RIGHT,p.right);key(VK_UP,p.up);key(VK_SPACE,p.action);
+            key(VK_LEFT,p.left);key(VK_RIGHT,p.right);key(VK_UP,p.up);key(VK_DOWN,p.down);key(VK_SPACE,p.action);key('J',p.attack);
         }
         if(options.blank3D&&frame==20)SendMessageW(window.handle,WM_KEYDOWN,VK_UP,0);
         if (options.flow) flow.before(window,game.world());
@@ -350,6 +371,10 @@ int run(HINSTANCE instance, const Options& options) {
                 if (!smoke) for (const auto& sound : game.world().sounds) stage.play(sound);
             });
         }
+        // Keep input and fixed steps at full frequency in the unattended route.
+        // Render key frames and every eighth frame to bound software-GPU time.
+        if(options.ruins&&expedition.frame>35&&expedition.frame%8!=0&&
+                (expedition.fight||game.world().expedition.hitMarker<=0))continue;
         if (!canvas.begin({.013f, .019f, .04f})) {
             if (smoke) throw std::runtime_error("Player failed to begin frame");
             continue;
@@ -361,7 +386,27 @@ int run(HINSTANCE instance, const Options& options) {
         if (window.paused && game.world().phase == Phase::Playing) pausedCard(canvas, w, h);
         canvas.unclip();
         bool complete=false;
-        if(options.blank3D){
+        if(options.ruins){
+            if(expedition.frame==24&&expedition.scene==game.world().sceneId){
+                fs::create_directories(".codex/qa");
+                canvas.savePng(L".codex/qa/ruins"+std::to_wstring(expedition.scene)+L".png");
+                if(expedition.scene==4){
+                    if(game.world().totalScore!=6||expedition.defeated!=7||!expedition.fight)
+                        throw std::runtime_error("Ruins final score or combat mismatch");
+                    complete=true;
+                }
+            }
+            if(!expedition.fight&&game.world().expedition.hitMarker>0){
+                canvas.savePng(L".codex/qa/fight8.png");expedition.fight=true;
+            }
+        }else if(options.arena){
+            if(++frame>550)throw std::runtime_error("Adventure from scratch timed out");
+            if(game.world().phase!=Phase::Playing){
+                if(game.world().phase!=Phase::Won||game.world().score!=1||game.world().expedition.kills!=1)
+                    throw std::runtime_error("Unexpected arena result");
+                fs::create_directories(".codex/qa");canvas.savePng(L".codex/qa/player.png");complete=true;
+            }
+        }else if(options.blank3D){
             if(++frame>380)throw std::runtime_error("Blank 3D project did not finish");
             if(game.world().phase!=Phase::Playing){
                 if(game.world().phase!=Phase::Won||game.world().score!=3)throw std::runtime_error("Blank 3D score");

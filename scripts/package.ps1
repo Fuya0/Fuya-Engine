@@ -1,18 +1,18 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-$bin=Join-Path $root '.codex\bin-0.7'
-$out=Join-Path $root '.codex\artifacts\0.7.0'
+$bin=Join-Path $root '.codex\bin-0.8'
+$out=Join-Path $root '.codex\artifacts\0.8.0'
 [void][IO.Directory]::CreateDirectory($out)
 & (Join-Path $PSScriptRoot 'build.ps1')
 & (Join-Path $PSScriptRoot 'smoke.ps1')
-$files=@('FuyaEngine.exe','FuyaPlayer.exe','FuyaLab.exe','FuyaTemple.exe','LUA-LICENSE.txt','IMGUI-LICENSE.txt','SDL3.dll','SDL3-LICENSE.txt','assets') | ForEach-Object { Join-Path $bin $_ }
+$files=@('FuyaEngine.exe','FuyaPlayer.exe','FuyaLab.exe','FuyaTemple.exe','LUA-LICENSE.txt','CGLTF-LICENSE.txt','RP3D-LICENSE.txt','IMGUI-LICENSE.txt','SDL3.dll','SDL3-LICENSE.txt','assets') | ForEach-Object { Join-Path $bin $_ }
 $files+=Join-Path $root 'README.md'
 $version=(Get-Item -LiteralPath $files[0]).VersionInfo.ProductVersion -replace '\.0$',''
 $name="Fuya-Engine-$version-win64.zip"
 $zip=Join-Path $out $name
 Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
-$sample=Join-Path $out 'Skyway.exe'
-Copy-Item -LiteralPath (Join-Path $root '.codex\qa\Skyway.exe') -Destination $sample -Force
+$sample=Join-Path $out 'Ruins.exe'
+Copy-Item -LiteralPath (Join-Path $root '.codex\qa\Ruins.exe') -Destination $sample -Force
 $checks=foreach($artifact in @($zip,$sample)){
     $sha=(Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
     "$sha  $(Split-Path -Leaf $artifact)"

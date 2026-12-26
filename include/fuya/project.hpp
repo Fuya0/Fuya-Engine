@@ -259,11 +259,27 @@ inline Vec2 toWorld(Vec2 point,Vec2 center,float zoom,int width,int height) {
 struct Pad {
     bool left{},right{},up{},down{},action{},click{};
     float mx{}, my{};
+    bool attack{}, dodge{}, sprint{}, leftCam{}, rightCam{}, interact{};
+    float lookX{},lookY{};
 };
 enum class Phase { Playing, Won, Lost };
 struct ScriptMessage {
     bool warning{};
     std::string text;
+};
+struct Actor {
+    int id{},hp{},maxHp{},chain{},target{},nextCorner{};
+    float yaw{},hit{},cooldown{},invulnerable{},swing{},stun{},lost{},death{},repath{},dash{},dashDelay{},alert{};
+    bool struck{},awake{};
+    V3 facing{0,0,1},home{},direction{};
+    std::vector<V3> route;
+};
+struct Expedition {
+    std::vector<Actor> actors;
+    int player{},kills{},enemies{},checkpoint{},rigids{},paths{},shards{};
+    bool attackHeld{},dodgeHeld{},interactHeld{};
+    float attackQueue{},comboWindow{},heading{},pitch{},shake{},freeze{},cameraArm{},zoneTime{},hitMarker{};
+    std::string objective;
 };
 struct World {
     std::vector<Entity> entities;
@@ -281,6 +297,7 @@ struct World {
     std::vector<std::string> sounds; // current tick only
     Space space;
     GraphState graph;
+    Expedition expedition;
     V3 velocity{};
     int ground{}, gems{}, lastGate{};
     float coyote{}, jumpQueue{}, finishClock{}, messageClock{}, roll{};

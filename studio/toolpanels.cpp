@@ -13,7 +13,7 @@ constexpr ImVec4 mint{.33f,.85f,.73f,1},azure{.40f,.67f,1,1},amber{1,.75f,.40f,1
 constexpr ImVec4 dim{.57f,.64f,.72f,1},violet{.73f,.61f,1,1};
 constexpr ImVec4 tones[]{mint,amber,rose,azure,rose};
 constexpr const char* states[]{"正常","有修改","缺失","未导入","不可读"};
-constexpr const char* formats[]{"PNG","WAV","LUA","OBJ"};
+constexpr const char* formats[]{"PNG","WAV","LUA","3D"};
 constexpr ImVec4 colors[]{azure,violet,mint,amber};
 void hint(const char* msg){if(ui::IsItemHovered(ImGuiHoveredFlags_DelayShort))ui::SetTooltip("%s",msg);}
 void warn(const std::string& msg){
@@ -299,7 +299,7 @@ void App::catalogPanel(){
     ui::SetNextItemWidth(std::clamp(width*.30f,110*scale,320*scale));
     ui::InputTextWithHint("##search","名称、引用、ID",&t.query);
     ui::SameLine();ui::SetNextItemWidth(103*scale);
-    ui::Combo("##filter",&t.filter,"全部资源\0待处理\0未引用\0未导入\0PNG\0WAV\0Lua\0OBJ\0");
+    ui::Combo("##filter",&t.filter,"全部资源\0待处理\0未引用\0未导入\0PNG\0WAV\0Lua\0模型\0");
     if(width>375*scale)ui::SameLine();
     if(ui::Button("扫描"))scanCatalog(cat,s,true);
     hint("重新读取磁盘内容，检查指纹、大小与引用");
@@ -317,7 +317,7 @@ void App::catalogPanel(){
     warn(cat.error);
     if(cat.entries.empty()){
         ui::Spacing();
-        ui::TextWrapped("此项目暂无本地资源。可直接导入文件，也可以将 PNG、WAV、Lua 或 OBJ 放入项目的 assets 目录。");
+        ui::TextWrapped("此项目暂无本地资源。可直接导入文件，也可以将 PNG、WAV、Lua、OBJ、glTF 或 GLB 放入项目的 assets 目录。");
         ui::BeginDisabled(s.running);
         if(ui::Button("导入文件")){go(Op::Import);scanCatalog(cat,s);}
         ui::EndDisabled();return;

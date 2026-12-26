@@ -131,7 +131,7 @@ void App::paint(const fs::path& shot) {
 
 bool launch(App& a,const fs::path& file) {
     WNDCLASSW wc{};wc.lpfnWndProc=procedure;
-    wc.lpszClassName=L"FuyaStudio07";
+    wc.lpszClassName=L"FuyaStudio08";
     wc.style=CS_DBLCLKS;wc.hInstance=GetModuleHandleW(nullptr);
     wc.hIcon=LoadIconW(wc.hInstance,MAKEINTRESOURCEW(1));
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -141,7 +141,7 @@ bool launch(App& a,const fs::path& file) {
         a.automated?LONG(H):std::min<LONG>(1040,desktop.bottom-desktop.top-86)};
     AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
     const int width=r.right-r.left,height=r.bottom-r.top;
-    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.7    /    Studio",WS_OVERLAPPEDWINDOW,
+    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.8    /    Studio",WS_OVERLAPPEDWINDOW,
         (desktop.right+desktop.left-width)/2,(desktop.top+desktop.bottom-height)/2,width,height,
         nullptr,nullptr,wc.hInstance,&a);
     if(!a.window)throw std::runtime_error("Cannot create editor window");
@@ -159,15 +159,15 @@ bool launch(App& a,const fs::path& file) {
     }
     DragAcceptFiles(a.window,TRUE);
     fs::create_directories(a.projects);
-    auto doc=file.empty()?a.projects/L"云端回路"/L"云端回路.fuya":file;
-    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.skyway(doc):a.s.open(doc);
+    auto doc=file.empty()?a.projects/L"风塔遗迹"/L"风塔遗迹.fuya":file;
+    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.ruins(doc):a.s.open(doc);
     if(!loaded) {
         MessageBoxW(a.window,a.s.message.c_str(),L"项目打开失败",MB_ICONWARNING);
         auto scratch=a.projects/(L"空白项目-"+std::to_wstring(GetTickCount64()))/L"空白项目.fuya";
         if(!a.s.fresh(scratch))return false;
     }
     if(file.empty()&&loaded&&!a.s.project.space.enabled)a.s.selectScene(a.s.project.entry);
-    a.defaults();a.refreshTools();
+    a.defaults();
     a.s.say(L"拖动标签可停靠面板    ·    F5 运行    ·    Ctrl+K 搜索命令");
     ShowWindow(a.window,SW_SHOWMAXIMIZED);UpdateWindow(a.window);
     auto before=Clock::now();

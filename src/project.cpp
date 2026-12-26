@@ -1,3 +1,4 @@
+#include "fuya/gltf.hpp"
 #include "fuya/project.hpp"
 
 #ifndef NOMINMAX
@@ -19,7 +20,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 5;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 6;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -90,8 +91,8 @@ Kind fileKind(const fs::path& name) {
     if (!_wcsicmp(ext.c_str(), L".png")) return Kind::Image;
     if (!_wcsicmp(ext.c_str(), L".wav")) return Kind::Audio;
     if (!_wcsicmp(ext.c_str(), L".lua")) return Kind::Lua;
-    if (!_wcsicmp(ext.c_str(), L".obj")) return Kind::Mesh;
-    throw std::runtime_error("资源支持 PNG、PCM WAV、OBJ 和 UTF-8 Lua");
+    if (!_wcsicmp(ext.c_str(), L".obj") || !_wcsicmp(ext.c_str(), L".glb") || !_wcsicmp(ext.c_str(), L".gltf")) return Kind::Mesh;
+    throw std::runtime_error("资源支持 PNG、PCM WAV、OBJ、glTF/GLB 和 UTF-8 Lua");
 }
 
 fs::path location(const fs::path& path, const wchar_t* extension) {
@@ -238,7 +239,7 @@ void checkWav(View data) {
     require(audio > 0, "WAV 没有音频数据");
 }
 
-std::size_t limitFor(Kind kind) { return kind == Kind::Lua ? MiB : kind == Kind::Mesh ? 8*MiB : maxClip; }
+std::size_t limitFor(Kind kind) { return kind == Kind::Lua ? MiB : maxClip; }
 
 void checkAsset(const Asset& a) {
     try {
@@ -247,7 +248,10 @@ void checkAsset(const Asset& a) {
         else if (a.kind == Kind::Audio) checkWav(a.data);
         else if(a.kind==Kind::Mesh){
             std::vector<Vertex3D> vertices;std::string error;
-            if(!parseObj(a.data,vertices,error))throw std::runtime_error(error);
+            if(gltfName(a.name)){
+                GltfModel model;
+                if(!parseGltf(a.data,model,error))throw std::runtime_error(error);
+            }else if(!parseObj(a.data,vertices,error))throw std::runtime_error(error);
         }else checkText(a.data, MiB);
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(a.name + " — " + error.what());
@@ -358,20 +362,27 @@ void validate(const Project& p) {
         require(vectorOK(c.target)&&finiteValue(c.yaw)&&std::abs(c.pitch)<=89&&c.distance>=.5f&&
             c.distance<=500&&c.fov>=15&&c.fov<=110,"透视相机参数无效");
         std::set<int> objectIds;
-        int players=0;
+        int players=0,enemies=0;
         for(auto& o:m.objects){
             require(validId(o.id)&&objectIds.insert(o.id).second&&checkText(o.name)>0,"3D 对象标识无效或重复");
-            require(o.shape>=Mesh3D::Box&&o.shape<=Mesh3D::Pilot&&o.role>=Role3D::Decor&&o.role<=Role3D::Spring&&
+            require(o.shape>=Mesh3D::Box&&o.shape<=Mesh3D::Pilot&&o.role>=Role3D::Decor&&o.role<=Role3D::Beacon&&
                 o.color<=0xffffff&&o.glow>=0&&o.glow<=10&&o.roughness>=0&&o.roughness<=1,"3D 材质或类型无效");
             require(vectorOK(o.pos)&&vectorOK(o.rotation)&&vectorOK(o.travel)&&o.period>=.1f&&o.period<=120,"3D 变换或周期无效");
             for(float f:{o.size.x,o.size.y,o.size.z})require(f>=.01f&&f<=1000,"网格尺寸无效");
+            require(o.metallic>=0&&o.metallic<=1&&o.mass>=.05f&&o.mass<=5000&&o.friction>=0&&o.friction<=2&&
+                    o.restitution>=0&&o.restitution<=1&&o.animationSpeed>=0&&o.animationSpeed<=8,"3D 材质、质量或播放速率无效");
+            require(o.health>=1&&o.health<=100000&&o.damage>=0&&o.damage<=10000&&o.pace>=0&&o.pace<=30&&
+                    o.awareness>=0&&o.awareness<=150&&o.reach>=.1f&&o.reach<=20,"角色战斗参数无效");
+            checkText(o.clip,1024);
             if(o.shape==Mesh3D::Model){
                 auto* asset=p.asset(o.mesh);
-                require(asset&&asset->kind==Kind::Mesh,"找不到 OBJ 模型 "+o.mesh);
-            }else require(o.mesh.empty(),"基础网格不能引用 OBJ");
+                require(asset&&asset->kind==Kind::Mesh,"找不到三维模型 "+o.mesh);
+            }else require(o.mesh.empty(),"基础网格不能引用外部模型");
             if(o.role==Role3D::Player&&o.visible)++players;
+            if(o.role==Role3D::Enemy&&o.visible)++enemies;
         }
         require(players<=1,"每个 3D 场景只能启用一个玩家");
+        require(!m.adventure||enemies<=64,"每个冒险场景最多启用 64 个敌人");
         checkLink(s.onWin);
         checkLink(s.onLose);
         require(s.entities.size() <= maxEntities && s.entities.size() <= left, "场景或项目的实体过多");
@@ -477,7 +488,7 @@ void writeScene(Writer& out, const Scene& s) {
     out.blob(encodeGraph(s.graph));
     const auto& m=s.space;const auto& c=m.camera;
     auto vec=[&](V3 v){out.real(v.x);out.real(v.y);out.real(v.z);};
-    out.word(m.enabled);out.word(m.theme);vec(c.target);out.real(c.yaw);out.real(c.pitch);
+    out.word(m.enabled);out.word(m.adventure);out.word(m.clearEnemies);out.word(m.theme);vec(c.target);out.real(c.yaw);out.real(c.pitch);
     out.real(c.distance);out.real(c.fov);out.word(c.follow);vec(m.sun);
     out.real(m.light);out.real(m.gravity);out.real(m.speed);out.real(m.jump);out.real(m.fall);
     out.word(unsigned(m.objects.size()));
@@ -485,6 +496,9 @@ void writeScene(Writer& out, const Scene& s) {
         out.word(o.id);out.blob(o.name);out.word(unsigned(o.shape));out.word(unsigned(o.role));
         vec(o.pos);vec(o.size);vec(o.rotation);out.word(o.color);out.real(o.glow);out.real(o.roughness);
         out.word(o.visible);out.blob(o.mesh);vec(o.travel);out.real(o.period);
+        out.real(o.metallic);out.word(o.authoredMaterial);out.blob(o.clip);out.real(o.animationSpeed);
+        out.real(o.mass);out.real(o.friction);out.real(o.restitution);out.word(o.health);out.word(o.damage);
+        out.real(o.pace);out.real(o.awareness);out.real(o.reach);
     }
 }
 
@@ -557,14 +571,21 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
         if(!decodeGraph(in.blob(65536),s.graph,reason))throw std::runtime_error(reason);
         auto& m=s.space;auto& c=m.camera;
         auto vec=[&](){return V3{in.real(),in.real(),in.real()};};
-        m.enabled=in.flag();m.theme=in.integer();c.target=vec();c.yaw=in.real();c.pitch=in.real();
+        m.enabled=in.flag();
+        if(format>=6){m.adventure=in.flag();m.clearEnemies=in.flag();}
+        m.theme=in.integer();c.target=vec();c.yaw=in.real();c.pitch=in.real();
         c.distance=in.real();c.fov=in.real();c.follow=in.flag();m.sun=vec();
         m.light=in.real();m.gravity=in.real();m.speed=in.real();m.jump=in.real();m.fall=in.real();
         m.objects.resize(in.count(1024));
         for(auto& o:m.objects){
-            o.id=in.integer();o.name=in.text();o.shape=static_cast<Mesh3D>(in.count(7));o.role=static_cast<Role3D>(in.count(7));
+            o.id=in.integer();o.name=in.text();o.shape=static_cast<Mesh3D>(in.count(7));o.role=static_cast<Role3D>(in.count(format>=6?12:7));
             o.pos=vec();o.size=vec();o.rotation=vec();o.color=in.word();o.glow=in.real();o.roughness=in.real();
             o.visible=in.flag();o.mesh=in.text();o.travel=vec();o.period=in.real();
+            if(format>=6){
+                o.metallic=in.real();o.authoredMaterial=in.flag();o.clip=in.text();o.animationSpeed=in.real();
+                o.mass=in.real();o.friction=in.real();o.restitution=in.real();o.health=in.integer();o.damage=in.integer();
+                o.pace=in.real();o.awareness=in.real();o.reach=in.real();
+            }
         }
     }
     left -= static_cast<unsigned>(s.entities.size());

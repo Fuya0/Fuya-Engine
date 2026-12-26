@@ -19,6 +19,22 @@ try {
     if ($CoreOnly) { $desktop='OFF' } else {
         $deps=Join-Path $work 'deps'
         [void][IO.Directory]::CreateDirectory($deps)
+        $libraries=@(
+            @('reactphysics3d','DanielChappuis/reactphysics3d','0.10.2','04B582249C57121618D9A821DE9371324E796C095307FB3C7B274B2C6319B21D','CMakeLists.txt'),
+            @('cgltf','jkuhlmann/cgltf','1.15','A2F5F6DB978FD269A107E9284F4A7BAC5D1132CD7CC5E6464E60C8AFF81001D1','cgltf.h')
+        )
+        foreach($lib in $libraries){
+            $name,$repo,$ver,$hash,$required=$lib
+            $archive=Join-Path $deps "$name-v$ver.zip"
+            if(-not (Test-Path -LiteralPath $archive)){
+                Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/$repo/zip/refs/tags/v$ver" -OutFile $archive
+            }
+            if((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hash){throw "$name checksum mismatch"}
+            if(-not (Test-Path -LiteralPath (Join-Path $deps "$name-$ver/$required"))){
+                tar.exe -xf $archive -C $deps
+                if($LASTEXITCODE){throw "$name extraction failed"}
+            }
+        }
         $ui=Join-Path $deps 'imgui-1.92.5-docking.zip'
         if(-not (Test-Path -LiteralPath $ui)) {
             Invoke-WebRequest -UseBasicParsing -Uri 'https://codeload.github.com/ocornut/imgui/zip/refs/tags/v1.92.5-docking' -OutFile $ui
@@ -56,7 +72,7 @@ try {
         if ($LASTEXITCODE) { throw 'Regression tests failed' }
     }
     if(-not $CoreOnly){
-        & $cmake --install $build --config Release --prefix (Join-Path $work 'bin-0.7')
+        & $cmake --install $build --config Release --prefix (Join-Path $work 'bin-0.8')
         if ($LASTEXITCODE){ throw 'Packaging failed' }
     }
 } finally {

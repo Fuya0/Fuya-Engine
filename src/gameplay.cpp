@@ -1,3 +1,4 @@
+#include "expedition.hpp"
 #include "space_game.hpp"
 #include "fuya/project.hpp"
 #include "fuya/rigid.hpp"
@@ -517,6 +518,7 @@ struct Game::Impl {
     std::size_t scriptCount{};
     std::string diagnostic;
     std::unique_ptr<Impl> previous;
+    std::unique_ptr<Dynamics> dynamics;
     bool active{}, scripted{}, timed{}, physical{}, challenge{};
 
     // Suppression survives a transfer. Keeping a button down cannot select a
@@ -636,6 +638,10 @@ struct Game::Impl {
         }
         rigid::initialize(ctx.physics, ctx.world);
         if (old) inherit(*old);
+        if(scene.space.enabled&&scene.space.adventure){
+            dynamics=std::make_unique<Dynamics>();
+            if(!prepareExpedition(ctx.world,scene,*dynamics,old?&old->ctx.world:nullptr,error))return false;
+        }
         error=hierarchyOrder(scene.entities,hierarchy);
         if(!error.empty())return false;
         if(!hierarchy.empty()){
@@ -731,7 +737,8 @@ struct Game::Impl {
         followParents();
         if(world.space.enabled){
             auto begin=std::chrono::steady_clock::now();
-            advanceSpace(world,*ctx.scene,pad,seconds);
+            if(dynamics)advanceExpedition(world,*ctx.scene,*dynamics,pad,seconds);
+            else advanceSpace(world,*ctx.scene,pad,seconds);
             tickCost.physicsMs+=std::chrono::duration<float,std::milli>(std::chrono::steady_clock::now()-begin).count();
             return true;
         }
@@ -826,7 +833,8 @@ struct Game::Impl {
         if (!pad.click) input.blockClick = false;
         if (!pad.action) input.blockAction = false;
         if (click && hovered) return hovered;
-        return action ? first : nullptr;
+        // Adventure HUD buttons remain clickable, but Space belongs to the controller.
+        return action && !world.expedition.player ? first : nullptr;
     }
 
     int destination() const {
@@ -890,6 +898,13 @@ struct Game::Impl {
             if(!error.empty()){
                 error=scene->sceneName+": "+error;
                 return {};
+            }
+            if(scene->space.adventure){
+                int pilots=0,enemies=0;
+                for(auto& o:scene->space.objects)if(o.visible){
+                    pilots+=int(o.role==Role3D::Player);enemies+=int(o.role==Role3D::Enemy);
+                }
+                if(pilots>1||enemies>64||(enemies&&!pilots)){error=scene->sceneName+" • 需一个玩家，最多 64 个敌人";return {};}
             }
             std::size_t bodies = 0, launchers = 0;
             for (const auto& e : scene->entities) if (!screenSpace(e)) {
@@ -1014,6 +1029,7 @@ void Game::tick(float seconds, const Pad& pad) {
         const float dt = static_cast<float>(std::min(remaining, double(stepTime)));
         remaining -= dt;
         if (!Impl::advance(impl_, dt, input)) return;
+        input.lookX=input.lookY=0;
         if (const int target = impl_->destination()) {
             Impl::transfer(impl_, target, impl_->ctx.resetRun);
             return;

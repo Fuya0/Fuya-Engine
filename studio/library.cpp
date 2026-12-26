@@ -1,5 +1,6 @@
 #include "library.hpp"
 #include "editor.hpp"
+#include "fuya/gltf.hpp"
 
 #include <imgui.h>
 #include <misc/cpp/imgui_stdlib.h>
@@ -100,7 +101,14 @@ struct MeshPreview {
         ready=true;
         std::vector<Vertex3D> vertices;
         std::string error;
-        if(!parseObj(file.data,vertices,error))return;
+        if(gltfName(file.name)){
+            GltfModel model;
+            if(!parseGltf(file.data,model,error))return;
+            sampleGltf(model,"idle",.05f,vertices);
+            const float extent=std::max({model.extent.x,model.extent.y,model.extent.z,.01f});
+            float k=model.extent.y/extent;
+            for(auto& v:vertices)v.pos=v.pos*k;
+        }else if(!parseObj(file.data,vertices,error))return;
         faces=int(vertices.size()/3);
         std::array<ImU32,side*side> colors{};
         std::array<float,side*side> depth;
@@ -228,7 +236,7 @@ std::string describe(App& app,const Entry& item) {
         return std::format("WAV   {:.1f} kHz   ·   {:.2f} s   ·   {}",float(w.hz)/1000,w.seconds,length);
     }
     if(item.type==Meshes)
-        return std::format("OBJ   {} 三角面   ·   {}",thumbnail(app,item.id).faces,length);
+        return std::format("{}   {} 三角面   ·   {}",gltfName(file.name)?"glTF":"OBJ",thumbnail(app,item.id).faces,length);
     return "Lua   ·   "+length;
 }
 
@@ -538,7 +546,7 @@ void toolbar(App& app,Command& command,bool sidebar,int groupCount) {
     const float width=ui::GetContentRegionAvail().x;
     ui::BeginDisabled(app.s.running);
     if(ui::Button("+ 导入"))command={Op::Import};
-    ui::SetItemTooltip("导入 PNG、PCM WAV、Lua 或 OBJ 文件");
+    ui::SetItemTooltip("导入 PNG、PCM WAV、Lua、OBJ 或自包含 glTF/GLB");
     if(width>515){
         ui::SameLine();
         ui::BeginDisabled(!app.s.selected());

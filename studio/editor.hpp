@@ -27,7 +27,7 @@ enum class Op {
     RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next,
     Tab,SceneSelect,AddScene,SceneRename,SceneCopy,Entry,SceneRemove,Destination,PlayHere,Camera,
     MakePrefab,PlacePrefab,SyncPrefab,RevertPrefab,Detach,RemovePrefab,MotionType,Preview,Rewind,Seek,Classic,KeyValue,Reactor,
-    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay,NewSpace,Island
+    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay,NewSpace,Island,Ruins,EmptyQuest
 };
 enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Amount, Period, Title, Goal, Lives, Back, Zoom, CenterX, CenterY};
 enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Overlay, ResetScore, Stars, Hud, Follow, Cinematic};
@@ -78,6 +78,9 @@ struct App {
     void select3D(int id);
     void resetOrbit();
     void spaceTools();
+    bool navDebug{};
+    float previewPose8{-1};
+    void smokeQuest(const fs::path& dir);
     void smoke3D(const fs::path& dir);
     fs::path workspace;
     void* graphics{};

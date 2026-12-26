@@ -71,5 +71,62 @@ void App::smoke3D(const fs::path& dir){
     go(Op::Stop);go(Op::Export);
     test(!s.exported.empty()&&fs::exists(s.exported),"export Skyway");
     fs::copy_file(s.exported,dir/"Skyway.exe",fs::copy_options::overwrite_existing);
+    smokeQuest(dir);
+}
+
+void App::smokeQuest(const fs::path& dir){
+    auto test=[&](bool ok,const char* caption){if(!ok)throw std::runtime_error(std::string(caption)+" / "+utf8(s.message));};
+    auto frames8=[&](int n){for(int i=0;i<n;++i){current.frame=16.67f;artClock+=.01667f;paint();}};
+    auto root=dir/("Ruins-"+std::to_string(GetTickCount64()));
+    test(s.ruins(root/"Arena"/"Arena.fuya",true),"create adventure");
+    defaults();setup=0;frames8(4);
+    auto& m=s.project.space;
+    spaceAdd(1);m.objects.back().pos={0,-.5f,5};m.objects.back().size={10,1,20};
+    spaceAdd(2);m.objects.back().pos={0,.96f,0};
+    spaceAdd(9);m.objects.back().pos={0,1.06f,6};
+    spaceAdd(3);m.objects.back().pos={0,1,8};s.project.goal=1;
+    spaceAdd(4);m.objects.back().pos={0,1.5f,12};
+    spaceAdd(11);m.objects.back().pos={3,1,2};m.objects.back().metallic=.48f;
+    spaceAdd(10);m.objects.back().pos={-3,1.4f,5};m.objects.back().size={1,2.8f,3};
+    test(m.objects.size()==7&&m.objects[2].role==Role3D::Enemy&&m.objects[2].mesh=="guardian.glb","add animated enemy");
+    fs::copy_file(root/"Arena"/"assets"/"ranger.glb",root/"visitor.glb");
+    test(s.addResource(root/"visitor.glb"),"import standalone GLB");
+    go(Op::Bind,int(s.project.assets.size())-1);
+    test(m.objects.size()==8&&m.objects.back().mesh=="visitor.glb","instance imported model");
+    m.objects.back().pos={3,1,9};m.objects.back().clip="idle";
+    go(Op::Save);test(s.open(s.document),"reopen arena");
+    test(s.project.space.objects.back().mesh=="visitor.glb"&&s.project.asset("visitor.glb"),"round trip imported GLB");
+    defaults();go(Op::Export);test(fs::exists(s.exported),"export arena");
+    fs::copy_file(s.exported,dir/"Arena.exe",fs::copy_options::overwrite_existing);
+    auto doc=root/"Ruins"/"Ruins.fuya";
+    test(s.ruins(doc)&&s.open(doc),"make adventure sample");
+    defaults();setup=0;collect=true;messages.clear();logChoice=-1;samples.clear();
+    frames8(5);revealPanel(Resources);frames8(6);
+    test(tools.catalog.find("ranger.glb")&&tools.catalog.find("guardian.glb"),"catalog glb assets");
+    select3D(1);frames8(16);paint(dir/"studio8.png");
+    navDebug=true;select3D(3);frames8(4);paint(dir/"navigation8.png");
+    navDebug=false;select3D(1);
+    go(Op::Play);frames8(5);for(int i=0;i<42;++i)tick();
+    test(s.running&&s.game.world().sceneId==1,"adventure title");
+    paint(dir/"title8.png");go(Op::Stop);go(Op::PlayHere);frames8(4);
+    for(int i=0;i<56;++i)tick();
+    auto& w=s.game.world();
+    test(w.expedition.paths>0&&w.expedition.player==1&&w.expedition.rigids>=3,"live navigation");
+    frames8(5);paint(dir/"play8.png");
+    debugPhysics=true;frames8(2);paint(dir/"route8.png");debugPhysics=false;
+    bool attackFrame=false;
+    for(int i=0;i<360&&s.game.world().expedition.kills<1;++i){
+        pad.up=i<49;pad.attack=i>=45;tick();
+        if(!attackFrame&&s.game.world().expedition.hitMarker>0){
+            frames8(2);paint(dir/"combat8.png");attackFrame=true;
+        }
+    }
+    test(attackFrame&&s.game.world().expedition.kills>0,"first battle");
+    go(Op::Pause);go(Op::OneFrame);go(Op::Pause);go(Op::Stop);
+    go(Op::Export);test(!s.exported.empty()&&fs::exists(s.exported),"export Ruins");
+    fs::copy_file(s.exported,dir/"Ruins.exe",fs::copy_options::overwrite_existing);
+    std::ofstream data(dir/"timings8.txt");
+    for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
+        data<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }
 }

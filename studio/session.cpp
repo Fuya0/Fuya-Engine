@@ -485,6 +485,10 @@ bool Session::addScene(std::string name,bool copy) {
     mark();
     Scene fresh;
     fresh.space.enabled=project.space.enabled;
+    if(project.space.adventure){
+        fresh.space.adventure=true;fresh.space.camera={{0,.52f,0},0,15,5.15f,56,true};
+        fresh.space.speed=5.5f;fresh.space.jump=8.25f;fresh.hud=true;
+    }
     if(copy) fresh=static_cast<const Scene&>(project);
     fresh.sceneId=id;fresh.sceneName=std::move(name);
     project.scenes.push_back(std::move(fresh));

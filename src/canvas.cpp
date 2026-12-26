@@ -1,5 +1,6 @@
 #include "fuya/canvas.hpp"
 #include "fuya/project.hpp"
+#include "fuya/gltf.hpp"
 #include <DirectXMath.h>
 #include <cstring>
 

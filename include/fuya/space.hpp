@@ -14,7 +14,7 @@ struct V3 {
     V3 operator*(float s) const{return {x*s,y*s,z*s};}
 };
 enum class Mesh3D { Box, Sphere, Cylinder, Crystal, Ring, Model, Pyramid, Pilot };
-enum class Role3D { Decor, Platform, Player, Pickup, Exit, Hazard, Mover, Spring };
+enum class Role3D { Decor, Platform, Player, Pickup, Exit, Hazard, Mover, Spring, Enemy, Wall, Crate, Heal, Beacon };
 struct Object3D {
     int id{};
     std::string name;
@@ -27,6 +27,14 @@ struct Object3D {
     std::string mesh; // project asset name for Model
     V3 travel{2,0,0}; // sine amplitude for moving platforms
     float period{4};
+    float metallic{},mass{5},friction{.62f},restitution{.1f};
+    int health{100},damage{28};
+    float pace{2.7f},awareness{12},reach{2.55f};
+    std::string clip;
+    float animationSpeed{1};
+    bool authoredMaterial{true}; // use imported glTF factors in addition to tint
+    // Per-instance playback and feedback. Excluded from serialized scenes.
+    float animTime{-1},flash{},swing{};
     bool operator==(const Object3D&) const=default;
 };
 struct Camera3D {
@@ -43,6 +51,8 @@ struct Spark3D {
 };
 struct Space {
     bool enabled{};
+    bool adventure{};
+    bool clearEnemies{true};
     int theme{}; // 0 daylight, 1 sunset, 2 starlight
     Camera3D camera;
     V3 sun{-.55f,.85f,-.38f}; // direction TO light

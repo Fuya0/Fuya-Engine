@@ -131,7 +131,7 @@ std::optional<Kind> fileKind(const fs::path& file){
     if(!_wcsicmp(ext.c_str(),L".png"))return Kind::Image;
     if(!_wcsicmp(ext.c_str(),L".wav"))return Kind::Audio;
     if(!_wcsicmp(ext.c_str(),L".lua"))return Kind::Lua;
-    if(!_wcsicmp(ext.c_str(),L".obj"))return Kind::Mesh;
+    if(!_wcsicmp(ext.c_str(),L".obj")||!_wcsicmp(ext.c_str(),L".glb")||!_wcsicmp(ext.c_str(),L".gltf"))return Kind::Mesh;
     return {};
 }
 

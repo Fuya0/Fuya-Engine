@@ -1496,6 +1496,8 @@ void Stage::load(const Project& project) {
     }
 }
 
+#include "expedition_hud.inl"
+
 void Stage::draw(Canvas& canvas, const Project& p, const World* world, float time, bool debug) {
     if (p.width<=0 || p.height<=0) return;
     const auto* active=world?p.scene(world->sceneId):&p;
@@ -1544,7 +1546,8 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
         if(debug)debugShapes(canvas,entities,world);
     }
     if(cinematic) fx.alert(canvas,float(p.width),float(p.height));
-    if(scene.hud&&scene.space.enabled){
+    if(scene.hud&&scene.space.enabled&&scene.space.adventure)expeditionHud(canvas,p,scene,world,debug);
+    else if(scene.hud&&scene.space.enabled){
         auto& c=canvas;
         float k=std::min(p.width/960.f,p.height/540.f);
         Local frame(c,0,0,0,k,k);
