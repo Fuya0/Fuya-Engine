@@ -36,17 +36,28 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
             SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
             return 0;
         }
-        case WM_KILLFOCUS:a->pad={};a->clickPending=a->actionPending=a->scrub=a->drag=false;return 0;
+        case WM_KILLFOCUS:a->clearPointer();a->adjust=-1;a->panning=false;a->clickPending=a->actionPending=a->scrub=a->drag=false;return 0;
         case WM_MOUSEMOVE:a->move(point());return 0;
         case WM_MOUSEWHEEL:a->wheel(GET_WHEEL_DELTA_WPARAM(w)/WHEEL_DELTA);return 0;
+        case WM_RBUTTONDOWN:
+            if(!a->s.running&&Box{240,122,960,555}.hit(point()))a->go(Op::Menu,2);
+            return 0;
+        case WM_MBUTTONDOWN:
+            if(!a->s.running&&Box{240,122,960,555}.hit(point())){
+                a->panning=true;a->panBase=a->pan;a->start=point();SetCapture(h);
+            }return 0;
+        case WM_MBUTTONUP:
+            if(a->panning){a->panning=false;if(GetCapture()==h)ReleaseCapture();}return 0;
         case WM_LBUTTONDOWN:case WM_LBUTTONDBLCLK:
             a->click(point(),msg==WM_LBUTTONDBLCLK);
-            if(a->drag||a->scrub||a->pad.click)SetCapture(h);
+            if(a->drag||a->scrub||a->pad.click||a->panning||a->adjust>=0)SetCapture(h);
             a->stale=true;return 0;
         case WM_LBUTTONUP:
+            if(a->adjust>=0)a->finishAdjust();
+            if(a->s.running&&a->pad.click)a->move(point());
             if(GetCapture()==h)ReleaseCapture();
             [[fallthrough]];
-        case WM_CAPTURECHANGED:a->scrub=a->drag=false;a->pad.click=false;return 0;
+        case WM_CAPTURECHANGED:a->adjust=-1;a->panning=false;a->scrub=a->drag=false;a->pad.click=false;return 0;
         case WM_KEYDOWN:case WM_KEYUP:a->key(unsigned(w),msg==WM_KEYDOWN,(l&(1LL<<30))!=0);return 0;
         }
     } catch(const std::exception& e){a->s.say(wide(e.what()),true);a->stale=true;}
@@ -55,7 +66,7 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
 
 bool launch(App& a,const fs::path& file) {
     WNDCLASSW wc{};
-    wc.lpfnWndProc=procedure;wc.lpszClassName=L"FuyaStudio04";
+    wc.lpfnWndProc=procedure;wc.lpszClassName=L"FuyaStudio05";
     wc.style=CS_DBLCLKS;wc.hInstance=GetModuleHandleW(nullptr);
     wc.hIcon=LoadIconW(wc.hInstance,MAKEINTRESOURCEW(1));
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -65,7 +76,7 @@ bool launch(App& a,const fs::path& file) {
     RECT r{0,0,LONG(W*scale),LONG(H*scale)};
     AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
     const int width=r.right-r.left,height=r.bottom-r.top;
-    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.4   /   场景编辑器",WS_OVERLAPPEDWINDOW,
+    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.5   /   2D Studio",WS_OVERLAPPEDWINDOW,
         (desktop.right+desktop.left-width)/2,(desktop.top+desktop.bottom-height)/2,width,height,
         nullptr,nullptr,wc.hInstance,&a);
     if(!a.window)throw std::runtime_error("Cannot create editor window");
@@ -76,18 +87,18 @@ bool launch(App& a,const fs::path& file) {
     }
 
     fs::create_directories(a.projects);
-    auto doc=file.empty()?a.projects/L"星潮信使"/L"星潮信使.fuya":file;
-    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.adventure(doc):a.s.open(doc);
+    auto doc=file.empty()?a.projects/L"裂核行动"/L"裂核行动.fuya":file;
+    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.demolition(doc):a.s.open(doc);
     if(!loaded) {
         MessageBoxW(a.window,a.s.message.c_str(),L"项目打开失败",MB_ICONWARNING);
         auto scratch=a.projects/(L"空白项目-"+std::to_wstring(GetTickCount64()))/L"空白项目.fuya";
         if(!a.s.fresh(scratch))return false;
     }
-    if(file.empty()&&loaded) {
-        a.s.selection=0;
+    if(file.empty()&&loaded){
         a.s.selectScene(a.s.project.entry);
-        a.s.say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   在下方选择场景、预制体、资源和动画");
+        a.s.say(L"F5 运行    ·    蓝球向左下拉，松手发射    ·    滚轮缩放，中键平移    ·    F8 调试");
     }
+    a.defaults();
     a.refresh();a.paint();
     ShowWindow(a.window,SW_SHOWNORMAL);UpdateWindow(a.window);
     auto before=std::chrono::steady_clock::now();
@@ -116,7 +127,10 @@ bool launch(App& a,const fs::path& file) {
             a.previewAt=std::fmod(a.previewAt+float(elapsed),a.s.selected()->period);
             a.stale=true;
         }
-        if(live) clock.advance(elapsed,[&](float){a.tick();});
+        if(!a.s.running&&a.tab==Materials&&!IsIconic(a.window)) {
+            a.artClock+=float(elapsed);a.stale=true;
+        }
+        if(live) clock.advance(a.slow?elapsed*.25:elapsed,[&](float){a.tick();});
         if(a.frameTime>.5) {
             a.fps=int(a.frames/a.frameTime+.5);a.frameTime=0;a.frames=0;
         }
@@ -146,7 +160,7 @@ void App::smoke(const fs::path& dir) {
             const Vec2 p{h.box.x+h.box.w/2,h.box.y+h.box.h/2};
             send(WM_LBUTTONDOWN,p);send(WM_LBUTTONUP,p);return;
         }
-        throw std::runtime_error("Control not accessible");
+        throw std::runtime_error("Control not accessible "+std::to_string(int(op))+" / "+std::to_string(arg));
     };
     auto travel=[&](Vec2 from,Vec2 to) {
         auto surfaceBox=surface();
@@ -159,10 +173,10 @@ void App::smoke(const fs::path& dir) {
     const auto blank=s.document;
     require(!blank.empty() && s.project.entities.empty() && fs::exists(blank),"new");
     paint();
-    press(Op::Create,int(Shape::Ship));
+    go(Op::Create,int(Shape::Ship));
     travel({480,270},{150,268});
     require(s.selected() && s.selected()->x<155,"drag ship");
-    press(Op::Create,int(Shape::Gem));
+    go(Op::Create,int(Shape::Gem));
     travel({480,270},{420,268});
     press(Op::Toggle,Hud);
     press(Op::Toggle,Stars);
@@ -199,9 +213,9 @@ void App::smoke(const fs::path& dir) {
     press(Op::MotionType,int(Motion::Bob));
     press(Op::Rewind);press(Op::Tab,Prefabs);press(Op::SyncPrefab);
     require(s.project.scene(1)->entities[1].motion==Motion::Bob,"cross-scene update");
-    press(Op::Create,int(Shape::Button));
+    go(Op::Create,int(Shape::Button));
     press(Op::Tab,Scenes);press(Op::AddScene);
-    press(Op::Create,int(Shape::Label));
+    go(Op::Create,int(Shape::Label));
     press(Op::SceneSelect,2);press(Op::Select,2);
     press(Op::Destination,2);press(Op::Toggle,ResetScore);
     press(Op::Camera,1);press(Op::Toggle,Follow);
@@ -267,7 +281,49 @@ void App::smoke(const fs::path& dir) {
     require(!s.exported.empty()&&fs::exists(s.exported),"export full campaign");
     fs::copy_file(s.exported,dir/L"Startide.exe",fs::copy_options::overwrite_existing);
     mouse={-1,-1};assetIndex=-1;s.exported.clear();s.say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   在下方选择场景、预制体、资源和动画");
+    paint(dir/L"startide-studio.png");
+    const auto physics=sandbox/L"裂核行动"/L"裂核行动.fuya";
+    require(s.demolition(physics)&&s.open(physics),"physics project");
+    defaults();refresh();mouse={-1,-1};
+    require(s.selected()&&s.selected()->explosive,"select reactor");
+    s.say(L"F5 运行    ·    蓝球向左下拉，松手发射    ·    滚轮缩放，中键平移    ·    F8 调试");
     paint(dir/L"studio.png");
+    press(Op::Inspector,2);press(Op::Paint,4);
+    require(s.selected()->surface==Surface::Glass,"choose glass shader");
+    press(Op::Paint,3);press(Op::Program,2);
+    const auto good=s.selected()->shader;
+    require(!good.empty()&&!applyShader("color + (")&&s.selected()->shader==good,"shader rollback");
+    press(Op::Program,1);press(Op::Inspector,1);paint();
+    auto& charge=*s.selected();const auto m=charge.mass;
+    send(WM_LBUTTONDOWN,{1301,304});send(WM_MOUSEMOVE,{1332,304});send(WM_LBUTTONUP,{1332,304});
+    require(charge.mass>m,"scrub mass");
+    press(Op::Undo);require(s.selected()&&s.selected()->mass==m,"restore mass");
+    press(Op::Save);require(s.open(physics),"reload material");
+    defaults();refresh();
+    press(Op::Play);press(Op::Pause);
+    auto time0=s.game.world().time;
+    press(Op::OneFrame);require(s.paused&&s.game.world().time>time0,"step physics");
+    press(Op::Pause);press(Op::Tab,Monitor);press(Op::OverlayPhysics);
+    for(int i=0;i<30;++i)tick();
+    require(!s.game.world().contacts.empty(),"rigid contacts");
+    paint(dir/L"rigid.png");
+    press(Op::OverlayPhysics);
+    auto at=[&](Vec2 pt){auto b=surface();return Vec2{b.x,b.y}+pt*(b.w/s.project.width);};
+    send(WM_LBUTTONDOWN,at({165,372}));tick();
+    send(WM_MOUSEMOVE,at({73,403}));tick();
+    require(s.game.world().aiming,"preview shot");
+    paint(dir/L"trajectory.png");
+    send(WM_LBUTTONUP,at({73,403}));tick();
+    require(s.game.world().inFlight,"release");
+    int since=0;
+    for(int i=0;i<390&&s.game.world().sceneId==1;++i){
+        tick();
+        if(s.game.world().detonations&&++since==18)paint(dir/L"impact.png");
+    }
+    require(since>18&&s.game.world().sceneId==2&&s.game.world().totalScore==2,"chain detonation");
+    press(Op::Stop);press(Op::Export);
+    require(!s.exported.empty()&&fs::exists(s.exported),"export reactor");
+    fs::copy_file(s.exported,dir/L"Reactor.exe",fs::copy_options::overwrite_existing);
 }
 } // namespace studio
 

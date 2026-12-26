@@ -19,7 +19,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 2;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 3;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -297,6 +297,19 @@ void validate(const Project& p) {
                     std::abs(key.angle) <= 3600 && key.scale >= 0.05f && key.scale <= 10, "关键帧变换无效");
             last = key.t;
         }
+        require(e.rigid>=Rigid::Off && e.rigid<=Rigid::Dynamic && e.mass>=.05f && e.mass<=1000 &&
+                e.friction>=0 && e.friction<=2 && e.restitution>=0 && e.restitution<=1 &&
+                std::abs(e.spin)<=3600, "刚体或物理材料参数无效");
+        require(e.launchPower>=1 && e.launchPower<=30 && e.radius>=1 && e.radius<=4096 &&
+                e.blast>=0 && e.blast<=5000 && e.threshold>=1 && e.threshold<=5000 &&
+                (!e.launcher || (e.rigid==Rigid::Dynamic&&!e.explosive)), "弹射或爆破参数无效");
+        require(e.surface>=Surface::Flat && e.surface<=Surface::Glass &&
+                e.emission>=0 && e.emission<=4 && e.roughness>=0 && e.roughness<=1,
+                "表面材质参数无效");
+        checkText(e.shader,192);
+        require(e.emitter>=Emitter::Off && e.emitter<=Emitter::Mist && e.burst>=0 && e.burst<=512 &&
+                e.rate>=0 && e.rate<=1000 && e.lifetime>=.05f && e.lifetime<=10 &&
+                e.spread>=0 && e.spread<=5000 && e.particleColor<=0xffffff, "粒子参数无效");
         checkLink(e.target);
         checkText(e.name);
         checkText(e.text);
@@ -319,6 +332,13 @@ void validate(const Project& p) {
         require(checkText(s.sceneName) > 0, "场景名称不能为空");
         require(s.background <= 0xffffff && s.goal >= 0 && s.lives >= 0, "颜色、目标或生命值无效");
         require(s.zoom >= 1 && s.zoom <= 4 && finiteValue(s.camX) && finiteValue(s.camY), "摄像机参数无效");
+        require(std::abs(s.acceleration)<=5000 && s.ammo>=0 && s.ammo<=999,"场景重力或弹数无效");
+        int count=0,launchers=0;
+        for(const auto& e:s.entities) {
+            if(e.rigid!=Rigid::Off)++count;
+            if(e.launcher)++launchers;
+        }
+        require(count<=256 && launchers<=1,"每个场景最多 256 个刚体、一个弹射器");
         checkLink(s.onWin);
         checkLink(s.onLose);
         require(s.entities.size() <= maxEntities && s.entities.size() <= left, "场景或项目的实体过多");
@@ -334,7 +354,7 @@ void validate(const Project& p) {
     for (auto& s : p.scenes) checkScene(s);
 }
 
-// Both versions use little-endian words and length-prefixed UTF-8. In v2
+// All versions use little-endian words and length-prefixed UTF-8. In v2
 // canvas and assets are shared. The first scene is the editor selection,
 // independent from the entry ID used to start a game.
 struct Writer {
@@ -399,6 +419,13 @@ void writeEntities(Writer& out, const std::vector<Entity>& entities) {
                 out.real(key.t); out.real(key.dx); out.real(key.dy); out.real(key.angle); out.real(key.scale);
             }
         }
+        out.word(static_cast<unsigned>(e.rigid));
+        out.real(e.mass);out.real(e.friction);out.real(e.restitution);out.real(e.spin);
+        out.word(e.launcher);out.word(e.explosive);out.real(e.launchPower);
+        out.real(e.radius);out.real(e.blast);out.real(e.threshold);
+        out.word(static_cast<unsigned>(e.surface));out.real(e.roughness);out.real(e.emission);out.blob(e.shader);
+        out.word(static_cast<unsigned>(e.emitter));out.word(e.burst);out.real(e.rate);
+        out.real(e.lifetime);out.real(e.spread);out.word(e.particleColor);
         require(out.data.size() <= maxDocument, "项目文档超过 8 MiB");
     }
 }
@@ -408,6 +435,7 @@ void writeScene(Writer& out, const Scene& s) {
     out.word(s.background); out.word(s.goal); out.word(s.lives);
     out.word(s.stars); out.word(s.hud); out.word(s.onWin); out.word(s.onLose);
     out.real(s.zoom); out.real(s.camX); out.real(s.camY); out.word(s.follow); out.word(s.cinematic);
+    out.word(s.industrial);out.real(s.acceleration);out.word(s.ammo);
     writeEntities(out, s.entities);
 }
 
@@ -432,7 +460,8 @@ std::string encode(const Project& p) {
     return std::move(out.data);
 }
 
-void readEntities(Reader& in, std::vector<Entity>& entities, unsigned limit, bool legacy = false) {
+void readEntities(Reader& in, std::vector<Entity>& entities, unsigned limit, unsigned format) {
+    const bool legacy=format==1;
     entities.resize(in.count(limit));
     for (auto& e : entities) {
         e.id = in.integer(); e.name = in.text();
@@ -454,15 +483,25 @@ void readEntities(Reader& in, std::vector<Entity>& entities, unsigned limit, boo
                 key.angle = in.real(); key.scale = in.real();
             }
         }
+        if(format>=3) {
+            e.rigid=static_cast<Rigid>(in.count(2));
+            e.mass=in.real();e.friction=in.real();e.restitution=in.real();e.spin=in.real();
+            e.launcher=in.flag();e.explosive=in.flag();e.launchPower=in.real();
+            e.radius=in.real();e.blast=in.real();e.threshold=in.real();
+            e.surface=static_cast<Surface>(in.count(4));e.roughness=in.real();e.emission=in.real();e.shader=in.blob(192);
+            e.emitter=static_cast<Emitter>(in.count(3));e.burst=in.integer();e.rate=in.real();
+            e.lifetime=in.real();e.spread=in.real();e.particleColor=in.word();
+        }
     }
 }
 
-void readScene(Reader& in, Scene& s, unsigned& left) {
+void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
     s.sceneId = in.integer(); s.sceneName = in.text();
     s.background = in.word(); s.goal = in.integer(); s.lives = in.integer();
     s.stars = in.flag(); s.hud = in.flag(); s.onWin = in.integer(); s.onLose = in.integer();
     s.zoom = in.real(); s.camX = in.real(); s.camY = in.real(); s.follow = in.flag(); s.cinematic = in.flag();
-    readEntities(in, s.entities, std::min(left, maxEntities));
+    if(format>=3){s.industrial=in.flag();s.acceleration=in.real();s.ammo=in.integer();}
+    readEntities(in, s.entities, std::min(left, maxEntities),format);
     left -= static_cast<unsigned>(s.entities.size());
 }
 
@@ -478,16 +517,16 @@ Project decode(View bytes, unsigned packVersion = 0) {
         p.width = in.integer(); p.height = in.integer(); p.goal = in.integer(); p.lives = in.integer();
         p.stars = in.flag(); p.hud = in.flag();
         p.camX = p.width * 0.5f; p.camY = p.height * 0.5f;
-        readEntities(in, p.entities, maxEntities, true);
+        readEntities(in, p.entities, maxEntities, format);
     } else {
         p.width = in.integer(); p.height = in.integer(); p.entry = in.integer();
-        readEntities(in, p.prefabs, maxPrefabs);
+        readEntities(in, p.prefabs, maxPrefabs, format);
         const auto count = in.count(maxScenes);
         require(count > 0, "项目必须包含至少一个场景");
         auto left = maxTotal;
-        readScene(in, p, left);
+        readScene(in, p, left,format);
         p.scenes.resize(count - 1);
-        for (auto& scene : p.scenes) readScene(in, scene, left);
+        for (auto& scene : p.scenes) readScene(in, scene, left,format);
     }
     p.assets.resize(in.count(maxFiles));
     for (auto& a : p.assets) {

@@ -20,11 +20,14 @@ enum class Op {
     Select,Visible,Up,Down,Duplicate,Delete,Create,Grid,Import,PickAsset,Bind,NewScript,EditScript,
     RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next,
     Tab,SceneSelect,AddScene,SceneRename,SceneCopy,Entry,SceneRemove,Destination,PlayHere,Camera,
-    MakePrefab,PlacePrefab,SyncPrefab,RevertPrefab,Detach,RemovePrefab,MotionType,Preview,Rewind,Seek,Classic,KeyValue
+    MakePrefab,PlacePrefab,SyncPrefab,RevertPrefab,Detach,RemovePrefab,MotionType,Preview,Rewind,Seek,Classic,KeyValue,Reactor,
+    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay
 };
 enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Amount, Period, Title, Goal, Lives, Back, Zoom, CenterX, CenterY};
 enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Overlay, ResetScore, Stars, Hud, Follow, Cinematic};
-enum Dock { Scenes, Prefabs, Resources, Timeline };
+enum Dock { Scenes, Prefabs, Resources, Timeline, Materials, Monitor };
+enum Setting { Mass, DragFriction, Elasticity, Angular, Power, Radius, Impulse, Threshold, Roughness, Emission,
+               Frequency, Life, Spread, WorldGravity, Ammo, Burst, ParticleTint };
 struct Hit {Box box;Op op;int arg;};
 struct ScriptWindow;
 struct App {
@@ -44,6 +47,33 @@ struct App {
     bool keyDrag{},cameraTab{},preview{},scrub{},clickPending{},actionPending{},playHere{};
     float previewAt{};
     Pad pad;
+    int inspectorPage{},tool{},axis{},adjust{-1};
+    bool debugPhysics{},slow{},panning{};
+    Vec2 pan{},panBase{},scrubOrigin{};
+    float viewZoom{1},initialValue{},initialAngle{},artClock{};
+    std::array<float,160> particleLog{},contactLog{};
+    unsigned sampleIndex{};
+    std::wstring feedback;
+    bool shaderError{};
+    void panelTabs();
+    void mixer();
+    void palette();
+    void metrics();
+    void gizmo(const Entity& e,Box box,float scale);
+    void setView(float z,Vec2 at);
+    void sceneTools();
+    void chooseAction(int list);
+    void instrument(Op,int);
+    void beginAdjust(int field);
+    void param(int field,float value);
+    void finishAdjust();
+    void clearPointer();
+    void plot();
+    bool applyShader(std::string code);
+    bool validatePrograms();
+    void defaults();
+    bool hasLauncher() const;
+
     std::unique_ptr<ScriptWindow> script;
     App();
     ~App();

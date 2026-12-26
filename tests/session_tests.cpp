@@ -23,10 +23,11 @@ struct Workspace {
 
     fs::path multi=root/"multi"/"multi.fuya";
     fs::path campaign=root/"campaign"/"start.fuya";
+    fs::path range=root/"range"/"range.fuya";
     Workspace() { check(fs::create_directory(root), "workspace collision"); }
     ~Workspace() {
         std::error_code ec;
-        for (const auto& file : {blank, sample, multi, campaign}) {
+        for (const auto& file : {blank, sample, multi, campaign, range}) {
             const auto assets = file.parent_path() / "assets";
             for (const auto* name : {"motion.lua", "pickup.wav", "orbit.lua", "fly.lua"}) fs::remove(assets / name, ec);
             fs::remove(assets, ec);
@@ -256,6 +257,25 @@ void testCampaign(const fs::path& file) {
     input({.action=true},3,2);
     check(s.game.world().lives==2&&s.game.world().totalScore==0,"retry after loss");
 }
+void testBuildRange(const fs::path& file) {
+    Session s;
+    check(s.fresh(file) && s.device(0) && s.device(2),"blank scene with floor and launcher");
+    check(!s.device(2),"prevent second launcher");
+    s.duplicate();
+    check(s.project.entities.size()==2,"prevent launcher duplication");
+    check(s.device(3),"add a reactor");
+    s.project.goal=1;
+    check(s.save() && s.open(file) && s.play(),"reload range");
+    for(int i=0;i<300;i++)s.step({});
+    check(s.game.world().score==0&&s.game.world().detonations==0,"stable tower before launch");
+    auto a=s.game.world().anchor;
+    Pad pad;pad.mx=a.x;pad.my=a.y;pad.click=true;
+    s.step(pad);pad.mx-=85;pad.my+=8;s.step(pad);
+    check(s.game.world().aiming,"drag preview");
+    pad.click=false;s.step(pad);
+    for(int i=0;i<340&&s.game.world().phase==Phase::Playing;++i)s.step({});
+    check(s.game.world().phase==Phase::Won&&s.game.world().score==1,"one shot goal");
+}
 } // namespace
 
 int main() {
@@ -266,6 +286,7 @@ int main() {
         testSample(files.sample);
         testAuthoring(files.multi);
         testCampaign(files.campaign);
+        testBuildRange(files.range);
         std::cout << "Session tests passed: editing, persistence, live Lua and sample victory\n";
     } catch (const std::exception& error) {
         std::cerr << "Session test failed: " << error.what() << '\n';

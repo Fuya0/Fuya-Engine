@@ -27,7 +27,7 @@ std::wstring wide(std::string_view source) {
 }
 
 struct Options {
-    bool smoke{},flow{};
+    bool smoke{},flow{},reactor{};
     Options() {
         int count{};
         auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -35,10 +35,11 @@ struct Options {
         for (int i=1;i<count;++i) {
             const std::wstring_view arg=args[i];
             flow |= arg==L"--smoke-flow";
+            reactor |= arg==L"--smoke-reactor";
             smoke |= arg==L"--smoke";
         }
         LocalFree(args);
-        smoke |= flow;
+        smoke |= flow||reactor;
     }
 };
 
@@ -48,7 +49,7 @@ struct Window {
     bool quit{}, paused{}, restart{}, fullscreen{}, minimized{};
     Viewport view;
     Vec2 mouse{-1,-1}, pressPoint{};
-    bool tracking{};
+    bool tracking{},cancelDrag{};
     std::array<bool, 256> held{}, pressed{};
 
     ~Window() {
@@ -67,7 +68,7 @@ struct Window {
         const Vec2 world = view.toWorld(pressed[VK_LBUTTON] ? pressPoint : mouse);
         Pad state{down('A') || down(VK_LEFT), down('D') || down(VK_RIGHT),
                   down('W') || down(VK_UP), down('S') || down(VK_DOWN),
-                  down(VK_SPACE) || down(VK_RETURN), down(VK_LBUTTON) && view.contains(world), world.x, world.y};
+                  down(VK_SPACE) || down(VK_RETURN), down(VK_LBUTTON), world.x, world.y};
         pressed.fill(false);
         return state;
     }
@@ -110,12 +111,12 @@ struct Window {
                          SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
-        case WM_KILLFOCUS: self.clearInput(); return 0;
+        case WM_KILLFOCUS: self.clearInput();self.cancelDrag=true; return 0;
         case WM_KEYDOWN:
             if (data & (1LL << 30)) return 0;
             if (key == VK_ESCAPE) self.quit = true;
             else if (key == VK_F11) self.toggleFullscreen();
-            else if (key == 'P') { self.paused = !self.paused; self.clearInput(); }
+            else if (key == 'P') { self.paused = !self.paused; self.clearInput(); self.cancelDrag=true; }
             else if (key == 'R') self.restart = true;
             else if (key < self.held.size()) self.held[key] = self.pressed[key] = true;
             return 0;
@@ -124,7 +125,7 @@ struct Window {
             return 0;
         case WM_MOUSELEAVE:
             self.tracking=false;
-            self.mouse={-1,-1};
+            if(!self.held[VK_LBUTTON])self.mouse={-1,-1};
             return 0;
         case WM_MOUSEMOVE:
         case WM_LBUTTONDOWN:
@@ -143,7 +144,9 @@ struct Window {
                 if (GetCapture() == hwnd) ReleaseCapture();
             }
             return 0;
-        case WM_CAPTURECHANGED: self.held[VK_LBUTTON] = false; return 0;
+        case WM_CAPTURECHANGED:
+            if(self.held[VK_LBUTTON])self.cancelDrag=true;
+            self.held[VK_LBUTTON] = false; return 0;
         }
         return DefWindowProcW(hwnd, msg, key, data);
     }
@@ -218,9 +221,51 @@ struct FlowCheck {
     }
 };
 
+// Send mouse messages to the shipped player, without changing entity data.
+struct BlastCheck {
+    int scene{}, frame{}, since{};
+    bool impact{},aim{};
+    void before(Window& win,const World& world) {
+        if(world.sceneId!=scene) {
+            if(scene+1!=world.sceneId || world.sceneId>3)throw std::runtime_error("Wrong demolition scene");
+            scene=world.sceneId;frame=since=0;win.clearInput();
+        }
+        auto at=[&](float x,float y,UINT msg) {
+            auto p=win.view.toPixel({x,y});
+            SendMessageW(win.handle,msg,0,MAKELPARAM(int(p.x+.5f),int(p.y+.5f)));
+        };
+        if(scene<=2) {
+            const float y=scene==1?403.f:425.f;
+            if(frame==23)at(165,372,WM_LBUTTONDOWN);
+            if(frame==26)at(73,y,WM_MOUSEMOVE);
+            if(frame==47)at(73,y,WM_LBUTTONUP);
+        }
+        if(++frame>265)throw std::runtime_error("Physics verification timed out");
+    }
+    bool capture(Canvas& c,const World& world) {
+        if(scene!=world.sceneId)return false;
+        fs::create_directories(".codex/qa");
+        if(scene==1&&frame==42){
+            if(!world.aiming||world.launchVelocity.x<800)throw std::runtime_error("No release vector");
+            c.savePng(L".codex/qa/aim.png");aim=true;
+        }
+        if(scene==1 && world.detonations && ++since==11) {
+            if(world.detonations<2||world.particles.size()<20)throw std::runtime_error("Missing blast");
+            c.savePng(L".codex/qa/blast.png");impact=true;
+        }
+        if(scene==2&&frame==36)c.savePng(L".codex/qa/second.png");
+        if(scene==3&&frame==24) {
+            if(world.totalScore!=5||!aim||!impact)throw std::runtime_error("Incomplete demonstration");
+            c.savePng(L".codex/qa/complete.png");return true;
+        }
+        return false;
+    }
+};
+
 int run(HINSTANCE instance, const Options& options) {
     const bool smoke=options.smoke;
     FlowCheck flow;
+    BlastCheck blast;
     Project project;
     std::string error;
     if (!embeddedProject(project, error) || project.width <= 0 || project.height <= 0) {
@@ -271,13 +316,24 @@ int run(HINSTANCE instance, const Options& options) {
             last = Timer::now();
         }
         if (options.flow) flow.before(window,game.world());
+        if (options.reactor) blast.before(window,game.world());
         const auto now = Timer::now();
         const double seconds = smoke ? 1.0 / 60 : std::chrono::duration<double>(now - last).count();
         last = now;
         if (!window.paused) {
             clock.advance(seconds, [&](float dt) {
                 if (game.world().phase != Phase::Playing) return;
-                game.tick(dt, window.sample());
+                auto input=window.sample();
+                if(window.cancelDrag && game.world().aiming) {
+                    const auto& state=game.world();
+                    if(auto sc=project.scene(state.sceneId)) {
+                        auto pt=toScreen(state.anchor,cameraCenter(*sc,project.width,project.height,state.entities),
+                            sc->zoom,project.width,project.height);
+                        input.click=false;input.mx=pt.x;input.my=pt.y;
+                    }
+                }
+                window.cancelDrag=false;
+                game.tick(dt,input);
                 if (!game.error().empty()) throw std::runtime_error(game.error());
                 if (!smoke) for (const auto& sound : game.world().sounds) stage.play(sound);
             });
@@ -294,6 +350,7 @@ int run(HINSTANCE instance, const Options& options) {
         canvas.unclip();
         bool complete=false;
         if (options.flow) complete=flow.capture(canvas,game.world());
+        else if(options.reactor)complete=blast.capture(canvas,game.world());
         else if (smoke && ++frame == 60) {
             complete=true;
             fs::create_directories(".codex/qa");

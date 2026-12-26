@@ -451,6 +451,156 @@ void testScreenSpaceAndAnimation() {
     check(game.world().score == 1 && !game.world().entities.back().visible &&
           game.world().entities.back().x == 140, "animated bounds or base pose changed");
 }
+
+Entity block(int id,float x,float y,float w=40,float h=40,bool moving=true){
+    Entity e;
+    e.id=id;e.x=x;e.y=y;e.w=w;e.h=h;
+    e.rigid=moving?Rigid::Dynamic:Rigid::Static;
+    return e;
+}
+Project range(){
+    Project p;
+    auto ball=block(1,165,372,38,38);
+    ball.shape=Shape::Ball;ball.launcher=true;
+    auto charge=block(2,656,368,45,45,false);
+    charge.explosive=true;
+    auto adjacent=charge;adjacent.id=3;adjacent.x=740;
+    auto support=block(4,660,455,32,62);
+    p.entities={ball,charge,adjacent,support,block(5,480,498,960,24,false)};
+    p.goal=2;p.ammo=2;
+    return p;
+}
+void sling(Game& g,float x,float y){
+    g.tick(dt,{.click=true,.mx=165,.my=372});
+    g.tick(dt,{.click=true,.mx=x,.my=y});
+    g.tick(dt,{.mx=x,.my=y});
+}
+
+void testMomentum() {
+    Project p;
+    p.acceleration=0;
+    Entity a=block(1,100,100,20,20), b=block(2,180,100,20,20);
+    a.shape=b.shape=Shape::Ball;
+    a.mass=2;a.vx=240;a.restitution=b.restitution=1;
+    p.entities={a,b};
+    Game game;std::string error;
+    check(game.start(p,error),"elastic sphere setup");
+    game.tick(.3f,{});
+    auto& pair=game.world().entities;
+    check(std::abs(pair[0].vx-80)<.05f && std::abs(pair[1].vx-320)<.05f,
+          "elastic two-body momentum and kinetic energy");
+    a.x=90;a.y=88;a.vx=780;a.mass=1;a.restitution=.24f;
+    p.entities={a,block(2,200,100)};
+    check(game.start(p,error),"angular impact setup");game.tick(.2f,{});
+    check(game.world().entities[1].spin>30&&game.world().entities[1].vx>100,
+          "off-center impact lacked angular impulse");
+    p.entities[1]=block(2,200,100,20,240,false);
+    p.entities[1].angle=35;
+    check(game.start(p,error),"oriented ramp setup");game.tick(.2f,{});
+    check(game.world().entities[0].vy< -100 &&game.world().entities[1].angle==35,
+          "bank shot did not follow ramp normal");
+    a.vx=3000;a.w=a.h=8;a.y=100;
+    p.entities={a,block(2,102,100,2,70,false)};
+    check(game.start(p,error),"thin obstacle");game.tick(dt,{});
+    check(game.world().entities[0].vx<0 && !game.world().contacts.empty() &&
+          game.world().contacts.front().impulse>0,"fast sphere tunneled through thin wall");
+}
+
+void testTower(){
+    Project p;
+    p.entities.push_back(block(1,480,498,960,24,false));
+    for(int i=0;i<5;++i)p.entities.push_back(block(i+2,620,466-40.f*i));
+    Game game;std::string error;
+    check(game.start(p,error),"stack setup");
+    for(int i=0;i<1200;++i)game.tick(dt,{});
+    auto& stack=game.world().entities;
+    check(std::abs(stack.back().y-306)<2 && std::abs(stack.back().x-620)<2 &&
+          std::abs(stack.back().angle)<1 && std::abs(stack.back().vy)<2,"static stack stability");
+    auto slide=block(2,200,466);
+    slide.vx=180;
+    p.entities.resize(1);p.entities.push_back(slide);
+    check(game.start(p,error),"friction setup");game.tick(.8f,{});
+    check(std::abs(game.world().entities[1].vx)<1,"friction failed to arrest sliding");
+    p.entities[1].friction=0;
+    check(game.start(p,error),"low friction setup");game.tick(.8f,{});
+    check(std::abs(game.world().entities[1].vx-180)<.1f,"frictionless slide decelerated");
+}
+
+void testLauncher(){
+    Project p=range();
+    Game game;std::string error;
+    check(game.start(p,error),"launcher setup");
+    game.tick(.3f,{});
+    check(game.world().entities[0].y==372&&!game.world().shots,"launcher drifted");
+    game.tick(dt,{.click=true,.mx=165,.my=372});game.tick(dt,{.click=true,.mx=165,.my=210});
+    check(game.world().aiming&&std::abs(game.world().launchVelocity.y-960)<.01f,"launch clamp");
+    game.tick(dt,{.mx=165,.my=372});
+    check(!game.world().shots&&!game.world().aiming,"tiny click consumed ammo");
+    sling(game,73,403);
+    check(game.world().shots==1&&game.world().inFlight,"release failed to launch");
+    bool first=false, chain=false, recoil=false;
+    for(int i=0;i<155;++i) {
+        game.tick(dt,{});
+        if(game.world().score==1)first=true;
+        if(game.world().score==2&&first)chain=true;
+        if(game.world().score>0&&std::abs(game.world().entities[3].vx)>15)recoil=true;
+    }
+    check(first&&chain&&recoil&&game.world().detonations==2&&
+          game.world().phase==Phase::Playing&& !game.world().particles.empty() &&
+          game.world().finishDelay>0,"chain, blast recoil and transition delay");
+    game.tick(1,{});
+    check(game.world().phase==Phase::Won&&game.world().totalScore==2,"delayed result");
+    p.ammo=1;
+    check(game.start(p,error),"ammo setup");
+    sling(game,236,400);
+    game.tick(dt,{.action=true});
+    check(!game.world().inFlight&&game.world().entities[0].x==165,"manual recall");
+    game.tick(.5f,{});
+    check(game.world().phase==Phase::Lost,"missed last shot did not finish");
+}
+
+void testPhysicsLua(){
+    auto p=scripted(
+        "function update(self, dt)\n"
+        " if not self.did then self.did = true; apply_impulse(80,-12); emit(7) end\n"
+        " if key('action') then explode() end\n"
+        "end\n");
+    p.acceleration=0;
+    auto& pilot=p.entities[0];
+    pilot.rigid=Rigid::Dynamic;pilot.control=false;pilot.explosive=true;
+    pilot.mass=2;
+    Game game;std::string error;
+    check(game.start(p,error),"physics Lua start");
+    game.tick(dt,{});
+    check(game.world().particles.size()==7&&game.world().entities[0].vx==40&&
+          game.world().entities[0].vy==-6,"Lua emission or impulse failed");
+    game.tick(dt,{.action=true});
+    check(game.world().score==1&&game.world().shake>0&&!game.world().entities[0].visible,
+          "Lua explosion");
+    p.assets[0].data="function update(self,dt) emit(512) end";
+    check(game.start(p,error),"particle load start");
+    game.tick(.15f,{});
+    check(game.world().particles.size()<=2048,"particle pool overflow");
+
+    p.assets[0].data="function update(self,dt) end";
+    check(game.start(p,error),"effect rollback start");
+    p.assets[0].data="function update(self,dt) if key('left') then explode(); emit(90); error('abort') end end";
+    check(game.reload(p,error),"effect rollback stage");
+    game.tick(dt,{.left=true});
+    game.tick(dt,{});
+    check(game.world().particles.empty() && game.world().detonations==0 &&
+          game.world().entities.front().visible,"failed Lua leaked effect");
+
+    p.assets[0].data="function update(self,dt) end\n"
+                     "function on_collision(self,other) add_score(1) end";
+    pilot.explosive=false;
+    auto floor=block(2,100,120,300,20,false);
+    p.entities.push_back(floor);
+    p.acceleration=760;
+    check(game.start(p,error),"rigid callback setup");
+    game.tick(.5f,{});
+    check(game.world().score==1,"rigid contact callback fired multiple times");
+}
 } // namespace
 
 int main() {
@@ -464,6 +614,10 @@ int main() {
         testButtons();
         testSceneLua();
         testScreenSpaceAndAnimation();
+        testMomentum();
+        testTower();
+        testLauncher();
+        testPhysicsLua();
         std::cout << "Gameplay tests passed: physics, animation, UI, campaigns, Lua, reload and limits\n";
     } catch (const std::exception& error) {
         std::cerr << "Gameplay test failed: " << error.what() << '\n';

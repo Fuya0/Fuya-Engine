@@ -15,7 +15,7 @@ public:
     Stage();
     ~Stage();
     void load(const Project& project);
-    void draw(Canvas& canvas, const Project& project, const World* world, float time);
+    void draw(Canvas& canvas, const Project& project, const World* world, float time, bool debug=false);
     void play(std::string_view asset);
     void stop();
 

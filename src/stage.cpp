@@ -743,6 +743,653 @@ struct Feedback {
     }
 };
 
+
+// A baked atmosphere and three layers of moving geometry keep the scene
+// independent of level layout and dynamic-body coordinates.
+struct Foundry {
+    static constexpr unsigned width=1728, height=972;
+    std::uint64_t id{};
+    std::vector<std::uint32_t> pixels;
+
+    static Light landscape(const Noise& n,float x,float y,float ridge,float front) {
+        const float dx=x-398, dy=y-148;
+        const float d=std::sqrt(dx*dx+dy*dy);
+        const float mist=falloff((y-282)*.008f);
+        const float rim=falloff((x-408)*.005f);
+        const float sun=mist*rim;
+        const float h=n.clouds(.004f*x,.008f*y);
+        const float cloud=n.clouds(.008f*x+h*.78f,.016f*y+h*.67f);
+        const float strand=n.clouds(.019f*x,.041f*y+cloud);
+        const float ragged=saturate((cloud*.62f+.31f*h+.13f*strand-.42f)*5);
+        const float rays=(.35f+n(.058f*(x+.46f*y),4)*.48f+n(.20f*(x+.46f*y),3)*.17f);
+        Light sky=Light{10,19,45}+Light{13,64,93}*(mist+.17f*h)+
+                  Light{38,103,123}*(rim*.56f+sun*.6f)+Light{82,57,28}*sun;
+        // The satellite's terminator is shaded from a 3D surface normal.
+        const float dist=d/54;
+        if(dist<1) {
+            const float z=std::sqrt(1-dist*dist);
+            const float edge=saturate((-.86f*dx-.46f*dy)/54-.85f*z);
+            const float dust=n.clouds(x*.06f+strand,y*.07f);
+            sky=sky*.71f + Light{128,188,207}*(edge*edge*(.34f+dust))+
+                Light{28,73,85}*falloff(6*z);
+        }
+        const float halo=falloff(3.7f*(dist-1))*.43f+falloff(55*(dist-1))*.69f;
+        sky=sky+Light{71,174,195}*(halo*saturate(.56f-.009f*dx-.006f*dy));
+        const float bank=ragged*ragged*saturate(1.2f-.77f*mist);
+        const float silver=falloff((.5f-cloud)*11)*cloud;
+        sky=sky*(1.f-bank*.77f)+Light{14,20,40}*bank+
+            Light{31,54,65}*((.23f+silver)*(.4f+mist)*strand)+Light{65,92,108}*(sun*rays*(1-.53f*bank));
+        sky=sky+Light{110,54,4}*(falloff((y-281)*.054f)*rim);
+        if (y>ridge) {
+            const float light=saturate(1-(y-ridge)/65.f)*(strand*.55f+.28f*h);
+            sky=sky*.46f+Light{9,20,32}+Light{25,68,91}*light;
+        }
+        if (y>front) {
+            const float dusty=saturate((y-front)*.016f)*strand;
+            sky=sky*.20f+Light{8,19,40} + Light{12,54,66}*(h+dusty);
+        }
+        const float base=falloff((y-329)*.021f);
+        sky=sky+Light{32,84,99}*(base*(strand+.66f*cloud)*(.42f+.48f*rim));
+        const float brightness=.28f+.72f*falloff((x-470)*.00191f)*saturate(y*.004f+.46f);
+        return sky*brightness+Light{2,4,12};
+    }
+
+    void prepare() {
+        if(id) return;
+        static const Noise n;
+        id=nextId();
+        pixels.resize(size_t(width)*height);
+        const auto count=std::clamp(std::thread::hardware_concurrency(),1u,4u);
+        std::array<float,width> ridge{},front{};
+        for(unsigned i=0;i<width;++i) {
+            const float x=960.f*i/width;
+            float a=0,b=0;
+            for (int k=0;k<7;++k) {
+                const float f=float(1<<k);
+                a+=std::abs(n(x*.004f*f,42)-.56f)/std::pow(f,.81f);
+                b+=std::abs(n(x*.0036f*f,17)-.45f)/std::pow(f,.8f);
+            }
+            ridge[i]=289-103*a-std::abs(x-410)*.116f;
+            front[i]=331-79*b-std::abs(x-510)*.095f;
+        }
+        auto bake=[&](unsigned tile) {
+            for(unsigned j=height*tile/count;j<height*(tile+1)/count;++j)
+                for(unsigned i=0;i<width;++i) {
+                    const float x=960.f*(i+.5f)/width,y=540.f*(j+.5f)/height;
+                    const float grain=(n.table[(i+1117*j)&65535]-.5f)*4.f;
+                    pixels[size_t(j)*width+i]=(landscape(n,x,y,ridge[i],front[i])+
+                                              Light{grain,grain,grain}).pixel();
+                }
+        };
+        std::vector<std::jthread> workers;
+        for(unsigned i=1;i<count;++i) workers.emplace_back(bake,i);
+        bake(0);
+    }
+
+    static void beacon(Canvas& c,float x,float y,float t,float scale=1) {
+        const float intensity=.6f+.37f*std::cos(t*2.6f+x);
+        c.glow(x,y,18*scale,rgb(0xff5723,.7f*intensity));
+        c.line(x-6*scale,y,x+6*scale,y,rgb(0xff8450,.56f*intensity),scale*.7f);
+        c.circle(x,y,1.65f*scale,rgb(0xff6c35,intensity));
+        c.circle(x,y,.9f*scale,rgb(0xffedb0,intensity));
+    }
+
+    static void wire(Canvas& c,Vec2 a,Vec2 b,float sag,Color color,float thick) {
+        std::array<Vec2,33> points{};
+        for(size_t i=0;i<points.size();++i) {
+            const float u=float(i)/(points.size()-1);
+            points[i]=lerp(a,b,u)+Vec2{0,4*sag*u*(1-u)};
+        }
+        c.path(points,color,thick);
+    }
+
+    static void truss(Canvas& c,float x,float y,int bays,float step,Color color) {
+        const float end=x+bays*step;
+        c.line(x,y,end,y,color,step*.19f);
+        c.line(x,y+step,end,y+step,color,step*.22f);
+        for(int k=0;k<bays;++k) {
+            const float l=x+k*step,r=l+step;
+            c.line(l,y,r,y+step,color,step*.12f);
+            c.line(l,y+step,r,y,color,step*.12f);
+            c.line(l,y,l,y+step,color,step*.12f);
+        }
+    }
+
+    static void crane(Canvas& c,float x,float y,float size,float t,Color tone) {
+        Local frame(c,x,y,0,size,std::abs(size));
+        c.rect(-10,89,20,270,tone);
+        c.rect(-19,89,39,71,tone);
+        c.rect(-25,99,49,46,tone);
+        truss(c,-56,77,19,11,tone);
+        c.rect(-51,67,41,18,tone);
+        c.rect(-56,70,11,32,tone);
+        c.rect(-2,54,21,36,tone);
+        c.rect(11,62,16,14,tone);
+        c.rect(13,63,10,1.6f,rgb(0x89c2d3,.5f));
+        for (int k=0;k<3;++k)c.rect(-22,106+9.f*k,14,1.6f,rgb(0x6892a3,.3f));
+        face(c,tone,{{-12,77},{-5,14},{-2,14},{-4,77}});
+        c.line(-3,17,17,76,tone,4);
+        c.line(-4,18,-49,73,tone,2);
+        c.line(-4,18,145,77,tone,2);
+        c.line(-4,18,92,77,tone,1.25f);
+        c.line(-4,18,-4,1,tone,1.1f);
+        c.line(121,86,121,147,tone,1.45f);
+        c.line(127,86,127,147,tone,1.4f);
+        c.rect(119,142,11,11,tone);
+        c.line(124,152,124,161,tone,2.5f);
+        c.line(124,161,129,158,tone,2);
+        beacon(c,-4,1,t,1.3f);
+        beacon(c,150,77,t,.94f);
+    }
+
+    static void stacks(Canvas& c,float x,float y,float size,float t) {
+        Local frame(c,x,y,0,size,size);
+        const auto shade=rgb(0x152d43);
+        for(int i=0;i<3;++i) {
+            const float m=26.f*i,top=13.f*i;
+            face(c,shade,{{m-7,top},{m+7,top},{m+12,210},{m-10,210}});
+            c.line(m-6,top,m-8,167,rgb(0x30536b),2);
+            for(int j=0;j<3;++j)c.rect(m-7,top+j*17+3,14,7,rgb(0x324860));
+            c.rect(m-9,top-2,18,4,shade);
+            c.rect(m-11,top+47,22,4,shade);
+            c.rect(m-11,top+42,22,1,shade);
+            c.rect(m+3,top-7,1.5f,10,shade);
+            beacon(c,m+3,top-7,t,.9f);
+            // Exhaust dissolves into the cloud deck, drifting crosswind.
+            for(int j=0;j<18;++j) {
+                const float u=std::fmod(.12f*t+(j+3*i)/18.f,1.f);
+                const float a=m+70*u*u+8*u*std::sin(9*u+t*1.2f+i);
+                c.glow(a,top-u*103,12+29*u,rgb(0x1b3446,.34f*(1-u)));
+            }
+        }
+        c.rect(-16,110,78,100,shade);
+        c.rect(-18,126,85,13,shade);
+        for (int i=0;i<12;++i)c.rect(-7+i*5.f,132,3,2,rgb(i%4?0x7f8f93:0xff925f,.73f));
+    }
+
+    static void dock(Canvas& c,float t) {
+        const auto shadow=rgb(0x0b1728),edge=rgb(0x28455e);
+        c.rect(-100,15,148,475,shadow);
+        c.rect(21,-24,32,276,rgb(0x122035));
+        c.rect(19,96,38,44,shadow);
+        c.rect(52,129,3,326,edge);
+        c.line(35,142,35,212,rgb(0x455676),3);
+        c.rect(40,151,3,54,rgb(0x43677e));
+        c.rect(22,141,8,102,rgb(0x05101f));
+        for(int i=0;i<6;++i) c.rect(30,154+13.f*i,18,2,shadow);
+        truss(c,-58,69,14,14,shadow);
+        c.line(-20,-35,138,69,shadow,6);
+        c.line(-22,-58,110,69,shadow,2.5f);
+        c.line(51,168,112,83,shadow,9);
+        c.line(48,161,104,80,edge,3);
+        float hook=122+2.7f*std::sin(t*.66f);
+        c.line(124,84,hook,191,shadow,1.7f);
+        c.line(131,84,hook+6,191,shadow,1.5f);
+        c.rect(hook-4,187,14,14,shadow,2);
+        c.rect(hook-2,190,10,4,rgb(0x946644));
+        c.line(hook+3,200,hook+3,211,shadow,3);
+        c.line(hook+3,211,hook+8,207,shadow,3);
+        beacon(c,138,68,t);
+        wire(c,{33,53},{496,-64},136,rgb(0x101c2f,.9f),1.2f);
+        wire(c,{38,64},{463,-64},105,rgb(0x101c2f),2.4f);
+        wire(c,{39,35},{359,-64},117,rgb(0x101c2f),1.f);
+        wire(c,{35,81},{182,-59},128,shadow,4.2f);
+        wire(c,{35,81},{200,-59},119,shadow,1.9f);
+        c.rect(-33,234,113,38,shadow);
+        c.rect(32,240,46,3,edge);
+        truss(c,-63,269,9,16,shadow);
+        c.rect(-10,217,89,2,shadow);
+        for(int k=0;k<7;++k)c.rect(2+12.f*k,217,1,18,shadow);
+        c.circle(78,220,1,rgb(0xabe6f4));
+        c.glow(78,220,39,rgb(0x5ec9ff,.31f));
+        c.line(33,285,78,285,edge,1.2f);
+        c.line(3,288,73,288,shadow,2.3f);
+        c.line(53,289,53,472,shadow,5);
+        c.line(41,307,41,452,edge,2);
+        c.rect(-12,362,57,86,rgb(0x0f2033));
+        for(int k=0;k<3;++k)c.rect(-5,385+k*7.f,47,2,rgb(0x385269));
+    }
+
+    void draw(Canvas& c,const Project& p,float t,Vec2 offset) {
+        prepare();
+        const float w=float(p.width),h=float(p.height);
+        Local stage(c,0,0,0,w/960,h/540);
+        const float a=offset.x/w,b=offset.y/h;
+        const auto* bytes=reinterpret_cast<const char*>(pixels.data());
+        c.sprite(ImageView{id,{bytes,pixels.size()*4},width,height},-9-13*a,-6-9*b,978,552);
+        unsigned rng=1177;
+        auto rnd=[&]{rng=rng*1664525u+1013904223u;return (rng>>8)/16777216.f;};
+        {
+            Local vista(c,-28*a,-17*b);
+            for (int layer=0;layer<3;++layer) {
+                const float size=layer*.56f+.6f;
+                const auto base=rgb(layer==0?0x254b61:layer==1?0x19374d:0x10263b);
+                for(float l=-48;l<996;) {
+                    const float y=282+layer*58.f+(rnd()-.5f)*84-std::abs(l-428)*.067f;
+                    const float width0=(5+27*rnd())*size;
+                    c.rect(l,y,width0,560-y,base);
+                    c.rect(l,y-5,width0*.6f,11,base);
+                    if(rnd()<.25f){
+                        c.rect(l+2,y-17,width0*.23f,22,base);
+                        const float h0=rnd()*41;
+                        c.line(l+3,y-16-h0,l+3,y-16,base,1.2f);
+                        if(rnd()<.41f)beacon(c,l+3,y-16-h0,t,.52f);
+                    }
+                    c.rect(l,y,1,67,rgb(0x7297a9,.39f));
+                    const float y0=y+rnd()*34;
+                    for(int k=0;k<4;++k)
+                        if(rnd()<.64f)c.rect(l+width0*(.1f+.2f*k),y0,width0*.09f,1.5f,
+                                    rgb(k%3?0x83cfde:0xff9254,rnd()*.64f+.21f));
+                    l+=width0+1;
+                }
+                if(layer==0) {
+                    crane(c,487,162,-.63f,t,rgb(0x24495e));
+                    crane(c,585,185,.54f,t,rgb(0x24495e));
+                    stacks(c,285,182,.73f,t);
+                }
+                if(layer==1) {
+                    truss(c,-80,321,82,14,rgb(0x193549));
+                    for(int k=0;k<11;++k) c.rect(k*93.f,336,11,115,rgb(0x172e41));
+                    crane(c,795,64,-1.11f,t,rgb(0x142d43));
+                    stacks(c,178,237,.79f,t);
+                }
+                const float y=327+52.f*layer;
+                for(int k=-1;k<12;++k) {
+                    float x=k*91.f+std::fmod(9*t,91.f);
+                    c.glow(x,y+21*std::sin(3.2f*k),155,
+                           rgb(k%4==0?0x4b92b8:0x357a95,.17f+.06f*layer));
+                }
+            }
+        }
+        {
+            Local close(c,-61*a,-37*b);
+            dock(c,t);
+            c.rect(-45,489,1060,94,rgb(0x081628));
+            c.rect(87,334,7,105,rgb(0x0b192b));
+            c.rect(462,356,8,81,rgb(0x0d1b2b));
+            beacon(c,90,334,t,.64f);
+            wire(c,{90,344},{465,364},43,rgb(0x0b1b30),1.6f);
+            wire(c,{90,346},{465,370},47,rgb(0x102030),1.1f);
+            truss(c,-33,436,56,19,rgb(0x0a1627));
+            c.line(-40,434,1000,434,rgb(0x21405d),2);
+            c.line(-40,426,1000,426,rgb(0x0c1b2c),1);
+            for(int k=-1;k<53;++k)c.rect(k*20.f,426,1.2f,9,rgb(0x0b1b31));
+            for(int k=-1;k<15;++k) {
+                const float x=k*80.f;
+                c.rect(x,454,19,108,rgb(0x091323));
+                c.line(x,455,x+35,487,rgb(0x0b1424),6);
+                c.rect(x+5,438,8,2,rgb(0xff9a52,.89f));
+                c.glow(x+9,440,16,rgb(0xff7222,.29f));
+            }
+            Local mirror(c,960,0,0,-1,1);
+            const auto shade=rgb(0x0a1426);
+            wire(c,{-5,53},{244,-55},98,shade,3);
+            wire(c,{-5,49},{221,-64},90,shade,1);
+            wire(c,{-5,53},{198,-30},111,shade,1.2f);
+            wire(c,{26,104},{157,145},42,shade,1.4f);
+            wire(c,{26,104},{157,144},54,shade,1.25f);
+            c.rect(-60,65,91,460,shade);
+            c.rect(31,187,21,275,shade);
+            truss(c,-28,149,7,15,shade);
+            c.line(66,163,19,232,shade,6);
+            c.line(66,163,19,232,rgb(0x273951),1.2f);
+            c.line(26,98,73,148,shade,5);
+            c.rect(-16,319,82,121,shade);
+            c.line(46,198,46,305,rgb(0x304460),1.6f);
+            c.rect(37,211,5,89,rgb(0x182b46));
+            c.rect(33,176,15,14,rgb(0x243444));
+            c.rect(-12,309,80,10,rgb(0x11243a));
+            for(int i=0;i<3;++i)c.rect(16,330+9.f*i,42,4,rgb(0x1b3854));
+            c.rect(46,316,17,2,rgb(0xff7948));
+            c.glow(54,316,18,rgb(0xff6c24,.5f));
+            beacon(c,72,150,t);
+        }
+        // Dust crosses the silhouette and disappears into the edge haze.
+        for(int i=0;i<103;++i) {
+            const float x=std::fmod(1040*rnd()+t*(7+14*rnd()),1040.f)-43;
+            const float y=std::fmod(540*rnd()-t*(3+7*rnd()),540.f);
+            const float f=.35f+.27f*std::cos(3*t+i);
+            const auto color=rgb(i%8?0xaadaf1:0xffaf62,f);
+            c.circle(x,y>0?y:y+540,.25f+rnd()*.86f,color);
+        }
+        c.glow(0,536,222,rgb(0x020619,.82f));
+        c.glow(965,504,188,rgb(0x030820,.71f));
+    }
+};
+
+constexpr auto ice=0x64eeffu, orange=0xff9040u, shell=0x101b2cu;
+
+void hazardMarks(Canvas& c,float x,float y,int count,float height) {
+    for (int i=0;i<count;++i) {
+        const float u=x+i*height*1.42f;
+        face(c,rgb(0xffad40),{{u,y},{u+height*.7f,y},{u+height*.04f,y+height},{u-height*.66f,y+height}});
+    }
+}
+
+// A modular trim fits the top edge of long floor bodies. All details are
+// drawn in object space and follow the slab, including its rotation.
+void deck(Canvas& c,const Entity& e) {
+    const float l=-.5f*e.w,r=.5f*e.w,y=-.5f*e.h;
+    c.rect(l,y,e.w,17,rgb(0x0a1825));
+    c.line(l,y,r,y,rgb(0x91dffe),2);
+    c.line(l,y+3,r,y+3,rgb(0x325774),2);
+    c.line(l,y+16,r,y+16,rgb(0x537695),1);
+    int sections=std::clamp(int(e.w/111),1,48);
+    float step=e.w/sections;
+    for(int i=0;i<sections;++i) {
+        float a=l+step*i;
+        c.rect(a+2,y+5,step-4,8,rgb(0x1b3246));
+        c.rect(a+6,y+6,step-12,5,rgb(0x07101b));
+        if(i%3==0)hazardMarks(c,a+16,y+6,10,5);
+        else {
+            c.glow(a+.5f*step,y+8,27,rgb(ice,.26f));
+            c.rect(a+step*.29f,y+7,step*.42f,3,rgb(0x40bcde));
+            c.rect(a+step*.3f,y+7,step*.4f,1,rgb(0xdaffff));
+        }
+        for(float d:{9.f,step-9})c.circle(a+d,y+8.5f,1.5f,rgb(0x8ba9bf));
+    }
+}
+
+void baseUnit(Canvas& c,float h) {
+    if(h<49||h>280)return;
+    Local local(c,0,0,0,1,h/114);
+    const auto black=rgb(0x06101b),steel=rgb(0x375773),edge=rgb(0x6696ac);
+    c.glow(0,83,82,rgb(0x0b253b,.78f));
+    c.rect(-13,25,26,80,black,3);
+    c.rect(-8,37,16,59,rgb(0x1c3347),4);
+    c.rect(-2,34,4,57,rgb(0x4eebff));
+    c.glow(0,71,36,rgb(ice,.47f));
+    for(int side:{-1,1}){
+        Local mirror(c,0,0,0,float(side),1);
+        c.line(15,25,37,104,black,14);
+        c.line(15,25,37,104,steel,8);
+        c.line(14,25,36,104,edge,2);
+        c.line(29,61,41,100,black,14);
+        c.line(29,60,41,100,edge,7);
+        c.line(31,71,39,100,rgb(0x162e42),10);
+        c.circle(29,60,5,black);
+        c.circle(29,60,3,edge);
+        c.rect(7,37,11,50,black,4);
+        c.line(10,40,10,80,edge,1);
+        c.rect(8,45,7,27,steel);
+        c.line(12,49,12,68,rgb(ice),2);
+        face(c,black,{{0,82},{23,82},{40,95},{54,95},{64,107},{64,114},{0,114}});
+        face(c,steel,{{0,85},{20,85},{39,99},{52,99},{59,106},{0,106}});
+        face(c,rgb(0x15283c),{{0,88},{19,88},{33,100},{0,100}});
+        c.line(21,87,35,98,edge,1);
+        c.circle(49,103,2.6f,black);
+        c.circle(49,103,1.35f,edge);
+        c.line(23,109,57,109,edge,2);
+        c.rect(46,109,12,2,rgb(ice));
+    }
+    c.rect(-23,92,46,20,black,3);
+    c.outline(-22,93,44,18,steel,1,3);
+    hazardMarks(c,-13,99,4,6);
+}
+
+bool forecastHit(const std::vector<Entity>& entities,const Entity& ball,Vec2 at,float r) {
+    for(const auto& other:entities) {
+        if(other.id==ball.id||other.rigid==Rigid::Off||!other.visible||screenSpace(other))continue;
+        const auto d=at-Vec2{other.x,other.y};
+        if(std::abs(d.x)+std::abs(d.y)>other.w+other.h+2*r)continue;
+        if(other.shape==Shape::Ball){
+            if(length(d)<=r+std::min(other.w,other.h)*.5f)return true;
+        }else{
+            const float a=other.angle*pi/180, co=std::cos(a),si=std::sin(a);
+            const float u=std::max(0.f,std::abs(co*d.x+si*d.y)-other.w*.5f);
+            const float v=std::max(0.f,std::abs(si*d.x-co*d.y)-other.h*.5f);
+            if(u*u+v*v<=r*r)return true;
+        }
+    }
+    return false;
+}
+
+void arc(Canvas& c,const Entity& e,const World& world,float acceleration) {
+    if(!world.aiming || length(world.launchVelocity)<1)return;
+    const Vec2 start{e.x,e.y};
+    const float r=std::min(e.w,e.h)*.5f;
+    Vec2 last=start;
+    float along=0;
+    for(int i=1;i<=360;++i) {
+        float t=i/120.f;
+        Vec2 p=start+world.launchVelocity*t+Vec2{0,.5f*acceleration*t*t};
+        along+=length(p-last);
+        if(forecastHit(world.entities,e,p,r)){
+            c.glow(p.x,p.y,31,rgb(orange,.5f));
+            c.ring(p.x,p.y,10,rgb(0xffdda2),1.5f);
+            c.line(p.x-6,p.y,p.x+6,p.y,rgb(orange),1.4f);
+            c.line(p.x,p.y-6,p.x,p.y+6,rgb(orange),1.4f);
+            break;
+        }
+        if(along>17) {
+            along-=17;
+            const auto f=1.f-.64f*t/3;
+            c.circle(p.x,p.y,3.55f*f,rgb(0x031326,.61f));
+            c.circle(p.x,p.y,2.36f*f,rgb(0xe4fcff,f));
+            c.glow(p.x,p.y,9,rgb(ice,f*.32f));
+        }
+        last=p;
+    }
+}
+
+// Launch hardware is visual only. Its socket is fixed at the saved spawn,
+// even while the projectile is being pulled or travelling through the level.
+void launcher(Canvas& c,const Entity& e,const Scene& scene,const World* world,float t) {
+    const Vec2 origin=world?world->anchor:Vec2{e.x,e.y};
+    const bool active=!world||(!world->inFlight&&e.visible);
+    const bool aim=world&&world->aiming;
+    const Vec2 ball{e.x,e.y};
+    const float pulse=.5f+.5f*std::cos(t*4);
+    const auto tone=rgb(active?ice:0x517087);
+    const float rim=std::max(32.f,e.w*.5f+11.f);
+    const float factor=rim/33;
+    Local moving(c,origin.x,origin.y);
+    if(scene.industrial) {
+        float below=10000;
+        for(auto& b:scene.entities)if(b.rigid==Rigid::Static&&b.visible&&std::abs(origin.x-b.x)<b.w*.5f&&
+          b.y-b.h*.5f>origin.y) below=std::min(below,b.y-b.h*.5f-origin.y);
+        baseUnit(c,below);
+    }
+    if(aim) {
+        auto v=ball-origin;
+        if(length(v)>1) {
+            Vec2 n=Vec2{-v.y,v.x}*(rim*.78f/length(v));
+            for(const float side:{-1.f,1.f}) {
+                auto a=n*side,b=v+a*.3f;
+                c.line(a.x,a.y,b.x,b.y,rgb(0x012c51,.8f),6);
+                c.line(a.x,a.y,b.x,b.y,rgb(0x22deff,.76f),3);
+                c.line(a.x,a.y,b.x,b.y,rgb(0xd4fdff),1);
+            }
+        }
+    }
+    {
+        const float angle=aim?std::atan2(world->launchVelocity.y,world->launchVelocity.x)*180/pi:-21;
+        Local ring(c,0,0,angle,factor,factor);
+        c.glow(0,0,94,alpha(tone,active?.20f+.11f*pulse:.06f));
+        c.circle(0,0,35,rgb(0x071421));
+        c.ring(0,0,31,rgb(0x36506e),5);
+        c.ring(0,0,34,rgb(0x79abc2),1);
+        c.ring(0,0,26,tone,1.5f);
+        if(active)c.ring(0,0,39+4*pulse,alpha(tone,.45f-.34f*pulse),1.1f);
+        for(int k=0;k<12;++k) {
+            Local turn(c,0,0,30.f*k);
+            c.line(-6,31,6,31,rgb(0x162d44),4);
+            if(k%3)c.line(-5,31,5,31,tone,2.2f);
+        }
+        for(int side:{-1,1}) {
+            Local mirror(c,0,0,0,1,float(side));
+            face(c,rgb(shell),{{-18,22},{15,20},{34,16},{52,12},{46,27},{26,34},{-19,34}});
+            face(c,rgb(0x5d819d),{{-14,26},{23,22},{48,16},{44,24},{24,31},{-15,31}});
+            c.line(-13,25,30,21,rgb(0x8cb8d4),1.2f);
+            c.line(9,25,44,18,rgb(shell),4.3f);
+            c.line(10,25,43,18,tone,1.6f);
+            c.circle(-7,28,3.5f,rgb(0x0d2234));
+            c.circle(-7,28,1.7f,rgb(0xc0d6de));
+            c.glow(43,18,18,alpha(tone,.46f));
+        }
+        c.circle(0,0,8,rgb(0x1c354a));
+        c.ring(0,0,12,alpha(tone,.44f),1);
+        c.circle(0,0,3,tone);
+    }
+    if(aim) {
+        float pull=saturate(length(origin-ball)*.01f);
+        c.rect(-46,-64,92,14,rgb(0x081326,.9f),4);
+        for(int i=0;i<14;++i)
+            c.rect(-41.f+i*6,-60,4,6,rgb((i+.5f)/14>pull?0x294257:i>=12?orange:ice),.8f);
+    }
+}
+
+// Particle position, velocity and lifetime belong to simulation. Only
+// visual falloff and sprite assembly run in the renderer.
+void particles(Canvas& c,const World& world) {
+    for(int pass:{0,1}) for(auto& p:world.particles) {
+        if(p.life<=0 || (pass==0)!=(p.kind==2||p.kind==5))continue;
+        const float f=saturate(p.life/std::max(.001f,p.duration));
+        const float age=1-f,r=p.size,x=p.pos.x,y=p.pos.y;
+        const auto tint=rgb(p.color);
+        switch(p.kind) {
+        case 0: {
+            const Vec2 end=p.pos-p.vel*(.028f+.029f*f);
+            c.line(x,y,end.x,end.y,alpha(tint,.26f*f),r*2.8f);
+            c.line(x,y,end.x,end.y,alpha(tint,f),r);
+            c.circle(x,y,r*.72f,rgb(0xfff7d0,f));
+            break;
+        }
+        case 1: {
+            c.glow(x,y,r*(2.4f+2*f),alpha(tint,f*.77f));
+            c.circle(x,y,r*f,mix(alpha(tint,.72f*f),0xffeba8,f*f));
+            c.glow(x,y,r*1.65f,rgb(0xffed9f,f*f));
+            c.circle(x,y,r*.67f*f*f,rgb(0xfffbde,f));
+            break;
+        }
+        case 2: {
+            const float opacity=saturate(age*7)*f;
+            c.glow(x,y,r*(2.7f-f),alpha(tint,.87f*opacity));
+            c.glow(x,y-r*.45f,r,alpha(mix(tint,0x9aabba,.33f),opacity*.48f));
+            break;
+        }
+        case 3: {
+            const float wave=(1-f*f*f)*r,fade=f*f;
+            c.glow(x,y,r*.98f,alpha(tint,fade*.94f));
+            c.ring(x,y,wave,rgb(0xff8b38,fade*.32f),22*fade);
+            c.ring(x,y,wave,rgb(0xffe199,.94f*fade),4*f+.8f);
+            c.ring(x,y,wave+6,rgb(0xfff9ca,fade),1.15f);
+            c.ring(x,y,wave*.69f,rgb(0xffd692,fade*.68f),1.25f);
+            c.ellipse(x,y,wave*1.22f,wave*.29f,alpha(tint,fade*.72f),2*f);
+            for(int i=0;i<17;++i) {
+                Local ray(c,x,y,360.f*i/17);
+                float a=wave*(.54f+.041f*(i%6));
+                c.line(a,0,wave+17*(i%4),0,rgb(0xffdf96,fade*.68f),.85f);
+            }
+            c.glow(x,y,r*.62f,rgb(0xfff8cc,fade));
+            c.circle(x,y,r*.23f*fade,rgb(0xffffff,fade));
+            break;
+        }
+        case 4:{
+            Local bit(c,x,y,age*564+x*2);
+            c.rect(-r,-r*.51f,r*2,r,alpha(mix(tint,0x0e1221,.66f),saturate(f*4)),.5f);
+            c.line(-r,-r*.51f,r,-r*.51f,alpha(tint,f),1);
+            break;
+        }
+        case 5:
+            c.glow(x,y,r*3,alpha(tint,.73f*f));
+            c.circle(x,y,r*f,alpha(mix(tint,0xffffff,.48f),f*.87f));
+            break;
+        }
+    }
+}
+
+void debugShapes(Canvas& c,const std::vector<Entity>& objects,const World* world) {
+    for(auto& e:objects) {
+        if(!e.visible||screenSpace(e)||e.rigid==Rigid::Off)continue;
+        auto col=rgb(e.rigid==Rigid::Static?0x70bfff:0x79ffb6);
+        if(e.explosive)c.ring(e.x,e.y,e.radius,rgb(orange,.6f),1.25f);
+        {
+            Local frame(c,e.x,e.y,e.angle);
+            if(e.shape==Shape::Ball)c.ring(0,0,std::min(e.w,e.h)*.5f,col,1.65f);
+            else c.outline(-e.w*.5f,-e.h*.5f,e.w,e.h,col,1.65f);
+            c.line(-5,0,5,0,col,1.6f);
+            c.line(0,-5,0,5,col,1.6f);
+        }
+        if(e.vx*e.vx+e.vy*e.vy>4)c.line(e.x,e.y,e.x+.09f*e.vx,e.y+.09f*e.vy,col,2);
+    }
+    if(!world)return;
+    for(auto& contact:world->contacts) {
+        Vec2 p=contact.pos,n=contact.normal;
+        Vec2 q=p+n*(15.f+std::min(35.f,contact.impulse*.04f));
+        c.line(p.x,p.y,q.x,q.y,rgb(0xffcf58),1.8f);
+        c.circle(p.x,p.y,3.5f,rgb(0xff542f));
+        c.circle(p.x,p.y,1.9f,rgb(0xffedd4));
+    }
+}
+
+void rangeHud(Canvas& c,const Project& p,const Scene& scene,const World* world) {
+    const float s=std::min(p.width/960.f,p.height/540.f);
+    const float w=p.width/s,h=p.height/s;
+    Local frame(c,0,0,0,s,s);
+    const int goal=scene.goal;
+    const int score=world?world->score:0;
+    const int count=scene.ammo>0?std::max(0,scene.ammo-(world?world->shots:0)):-1;
+    auto plate=[&](float x,unsigned accent){
+        c.rect(x,15,158,39,rgb(0x050f22,.86f),7);
+        c.outline(x,15,158,39,rgb(accent,.38f),1,7);
+        c.rect(x+13,22,2,25,rgb(accent),1);
+    };
+    if(goal>0) {
+        plate(21,orange);
+        c.ring(57,34,10,rgb(orange),2);
+        c.circle(57,34,4,rgb(orange));
+        c.glow(57,34,16,rgb(orange,.4f));
+        c.text(L"目标",76,15,44,39,15,rgb(0xd5e1ee),Align::Left,true);
+        c.text(std::to_wstring(score)+L" / "+std::to_wstring(goal),113,15,55,39,17,rgb(0xffdb9d),Align::Right,true);
+    }
+    const bool hasPad=std::any_of(scene.entities.begin(),scene.entities.end(),[](const auto& e){return e.launcher;});
+    if(!hasPad)return;
+    const float x=w-179;
+    plate(x,ice);
+    c.text(L"弹药",x+28,15,44,39,15,rgb(0xd5e1ee),Align::Left,true);
+    if(scene.ammo>0&&scene.ammo<=5) {
+        const float stride=scene.ammo==5?15.f:18.f;
+        for(int j=0;j<scene.ammo;++j){
+            float a=x+139-(scene.ammo-1-j)*stride;
+            c.ring(a,34,6,rgb(j<count?ice:0x304760),1.25f);
+            if(j<count) {
+                c.circle(a,34,4,rgb(ice));
+                c.circle(a-1,33,1.6f,rgb(0xffffff));
+                c.glow(a,34,12,rgb(ice,.45f));
+            }
+        }
+    } else c.text(count<0?L"∞":std::to_wstring(count),x+76,15,62,39,18,rgb(ice),Align::Right,true);
+    const bool flying=world&&world->inFlight;
+    auto tip=flying?L"空格  回收弹体      /      R  重新开始":L"向后拖动能量球，松开发射      /      R  重新开始";
+    c.rect(w*.5f-198,h-40,396,33,rgb(0x061324,.94f),7);
+    c.outline(w*.5f-198,h-40,396,33,rgb(0x51758e,.82f),1,7);
+    c.text(tip,w*.5f-198,h-40,396,33,15,rgb(0xc8e6fa),Align::Center,true);
+}
+
+void castShadow(Canvas& c,const Entity& e) {
+    if(!e.visible||e.rigid==Rigid::Off||screenSpace(e))return;
+    Local frame(c,e.x+3,e.y+5,e.angle);
+    if(e.shape==Shape::Ball)c.circle(0,0,std::min(e.w,e.h)*.51f,rgb(0x020812,.47f));
+    else c.rect(-e.w*.5f-1,-e.h*.5f-1,e.w+2,e.h+2,rgb(0x020812,.50f),2);
+}
+
+bool shaded(Canvas& c,const Entity& e,float time) {
+    if(e.surface==Surface::Flat || (e.shape!=Shape::Box&&e.shape!=Shape::Ball))return false;
+    if(e.surface==Surface::Plasma || e.surface==Surface::Reactor || e.surface==Surface::Glass) {
+        const float r=std::min(e.w,e.h);
+        const float k=e.surface==Surface::Glass?.18f:.63f;
+        const float pulse=.92f+.08f*std::cos(time*4.4f);
+        const auto color=rgb(e.color,saturate(k*e.emission*pulse));
+        c.glow(e.x,e.y,r*1.62f,color);
+        c.glow(e.x,e.y,r*.92f,color);
+    }
+    Local frame(c,e.x,e.y,e.angle);
+    if(!c.material(-e.w*.5f,-e.h*.5f,e.w,e.h,static_cast<unsigned>(e.surface),e.color,
+                   e.shape==Shape::Ball,time,e.emission,e.roughness,e.shader))return false;
+    return true;
+}
+
 struct Texture {
     std::uint64_t id{};
     std::string bytes;
@@ -753,6 +1400,7 @@ struct Texture {
 struct Stage::Impl {
     Sky sky;
     Cosmos cosmos;
+    Foundry foundry;
     Feedback feedback;
     std::map<std::string, Texture, std::less<>> images;
     std::map<std::string, Sound, std::less<>> audio;
@@ -800,6 +1448,13 @@ struct Stage::Impl {
             widget(c,e,scene,world,time);
             return;
         }
+        if(shaded(c,e,time)) {
+            if(scene.industrial&&e.rigid==Rigid::Static&&e.shape==Shape::Box&&e.w>=500&&e.h>=18) {
+                Local framing(c,e.x,e.y,e.angle);
+                deck(c,e);
+            }
+            return;
+        }
         Local frame(c,e.x,e.y,e.angle,e.w * .01f,e.h * .01f);
         if (e.shape == Shape::Sprite) {
             auto it = images.find(e.image);
@@ -841,7 +1496,7 @@ void Stage::load(const Project& project) {
     }
 }
 
-void Stage::draw(Canvas& canvas, const Project& p, const World* world, float time) {
+void Stage::draw(Canvas& canvas, const Project& p, const World* world, float time, bool debug) {
     if (p.width<=0 || p.height<=0) return;
     const auto* active=world?p.scene(world->sceneId):&p;
     if(!active) return;
@@ -850,12 +1505,13 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     const Vec2 half{p.width*.5f,p.height*.5f};
     const Vec2 center=world?cameraCenter(scene,p.width,p.height,entities):half;
     const float zoom=world?scene.zoom:1;
-    if (scene.stars && scene.cinematic) impl_->cosmos.draw(canvas,p,scene,time,center-half);
+    if (scene.industrial) impl_->foundry.draw(canvas,p,time,center-half);
+    else if (scene.stars && scene.cinematic) impl_->cosmos.draw(canvas,p,scene,time,center-half);
     else if(scene.stars) impl_->sky.draw(canvas,p,scene.background,time);
     else canvas.rect(0,0,float(p.width),float(p.height),rgb(scene.background));
 
     auto& fx=impl_->feedback;
-    const bool cinematic=world && scene.stars && scene.cinematic;
+    const bool cinematic=world && scene.stars && scene.cinematic && !scene.industrial;
     if(cinematic) fx.sample(*world);
     else fx.reset();
     auto drawLayer=[&](bool ui) {
@@ -868,13 +1524,27 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     // Only world entities inherit the camera. The editing canvas stays at
     // identity, and the same screen-space pass handles UI in every viewport.
     {
-        const auto offset=toScreen({},center,zoom,p.width,p.height);
+        auto offset=toScreen({},center,zoom,p.width,p.height);
+        if(world&&world->shake>0)
+            offset+=Vec2{std::sin(137*time),std::cos(171*time)}*(5.f*saturate(world->shake));
         Local camera(canvas,offset.x,offset.y,0,zoom,zoom);
+        const Entity* shot=nullptr;
+        for(const auto& e:entities) {
+            castShadow(canvas,e);
+            if(e.launcher&&!screenSpace(e)&&!shot)shot=&e;
+        }
+        if(shot)launcher(canvas,*shot,scene,world,time);
         drawLayer(false);
         if(cinematic) fx.draw(canvas);
+        if(world){
+            particles(canvas,*world);
+            if(shot&&world->aiming)arc(canvas,*shot,*world,scene.acceleration+shot->gravity);
+        }
+        if(debug)debugShapes(canvas,entities,world);
     }
     if(cinematic) fx.alert(canvas,float(p.width),float(p.height));
-    if(world && scene.hud) hud(canvas,p,scene,*world);
+    if(scene.hud&&scene.industrial)rangeHud(canvas,p,scene,world);
+    else if(world&&scene.hud)hud(canvas,p,scene,*world);
     drawLayer(true);
     if(!world) return;
     if(world->phase!=Phase::Playing) result(canvas,p,world->phase);

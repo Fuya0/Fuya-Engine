@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d2d1_2.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dwrite.h>
 #include <dxgi1_5.h>
 #include <wincodec.h>
@@ -328,6 +329,8 @@ public:
     }
 };
 
+#include "materials.inl"
+
 struct Halo {
     unsigned rgb{};
     ComPtr<ID2D1RadialGradientBrush> brush;
@@ -347,6 +350,7 @@ struct Surface {
     UINT flags{};
     bool software{};
     bool lost{};
+    Materials materials;
     Textures textures;
     Paths paths;
 
@@ -573,6 +577,7 @@ bool Canvas::begin(Color clear) {
         state.rebuild();
     }
     auto* dc = state.surface->painter.Get();
+    state.surface->materials.begin();
     dc->BeginDraw();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->Clear(rgba(clear));
@@ -751,6 +756,31 @@ void Canvas::text(std::wstring_view s, float x, float y, float w, float h, float
     auto& f = impl_->frame();
     auto* layout = impl_->labels.get(s, w, h, size, align, bold);
     f.painter->DrawTextLayout({x, y}, layout, f.color(c));
+}
+
+bool Canvas::validateShader(std::string_view expression,std::string& error) {
+    error.clear();
+    return compileMaterial(expression,false,error)!=nullptr;
+}
+
+bool Canvas::material(float x,float y,float w,float h,unsigned shader,unsigned rgb,
+                      bool circle,float time,float emission,float roughness,std::string_view expression) {
+    if(shader==0||shader>4||!(w>0&&h>0&&w<=1e7f&&h<=1e7f)||
+       !std::isfinite(time)||!std::isfinite(roughness)||!std::isfinite(emission))return false;
+    auto& f=impl_->frame();
+    if(f.lost)return false;
+    try {
+        auto* image=f.materials.render(f.device.Get(),f.immediate.Get(),f.painter.Get(),w,h,shader,rgb,
+                                      circle,time,std::clamp(emission,0.f,4.f),
+                                      std::clamp(roughness,0.f,1.f),expression);
+        if(!image)return false;
+        const auto box=D2D1::RectF(x,y,x+w,y+h);
+        f.painter->DrawBitmap(image,&box,1.f,D2D1_INTERPOLATION_MODE_LINEAR,nullptr,nullptr);
+        return true;
+    } catch(const GraphicsError& error) {
+        if(deviceLost(error.code))f.lost=true;
+        return false;
+    }
 }
 
 void Canvas::savePng(std::wstring_view path) {

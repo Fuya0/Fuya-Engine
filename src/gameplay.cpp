@@ -1,4 +1,5 @@
 #include "fuya/project.hpp"
+#include "fuya/rigid.hpp"
 
 #include <lua.hpp>
 
@@ -27,6 +28,7 @@ struct Context {
     std::shared_ptr<const Project> project;
     const Scene* scene{};
     World world;
+    rigid::State physics;
     Vec2 cursor;
     int nextScene{}, previousScore{};
     bool resetRun{};
@@ -90,6 +92,13 @@ void pushEntity(lua_State* L, const Entity& e) {
     boolean(L, "pickup", e.pickup);
     boolean(L, "hazard", e.hazard);
     boolean(L, "bounce", e.bounce);
+    number(L, "spin", e.spin);
+    number(L, "mass", e.mass);
+    number(L, "friction", e.friction);
+    number(L, "restitution", e.restitution);
+    boolean(L, "launcher", e.launcher);
+    boolean(L, "explosive", e.explosive);
+    boolean(L, "dynamic", e.rigid == Rigid::Dynamic);
 }
 
 float readNumber(lua_State* L, const char* key, float low = -1000000, float high = 1000000) {
@@ -110,6 +119,7 @@ void readEntity(lua_State* L, Entity& e) {
     e.vx = readNumber(L, "vx");
     e.vy = readNumber(L, "vy");
     e.gravity = readNumber(L, "gravity");
+    e.spin = readNumber(L, "spin");
     e.speed = readNumber(L, "speed", 0);
     e.color = static_cast<unsigned>(readNumber(L, "color", 0, 16777215.f));
     if (lua_getfield(L, -1, "visible") != LUA_TBOOLEAN) luaL_error(L, "invalid self.visible");
@@ -212,6 +222,37 @@ class Script {
         return 0;
     }
 
+    static int impulse(lua_State* L) {
+        auto& ctx = action(L);
+        auto& s = script(L);
+        const auto& e = *s.entity_;
+        const auto x = luaL_checknumber(L, 1), y = luaL_checknumber(L, 2);
+        if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > 1e6 || std::abs(y) > 1e6)
+            return luaL_error(L, "apply_impulse expects two finite numbers within +/-1000000");
+        if (e.rigid != Rigid::Dynamic || screenSpace(e) || (e.launcher && !ctx.world.inFlight)) return 0;
+        // Apply to the persistent table so readEntity retains the new velocity
+        // together with any other changes made in this same callback.
+        lua_rawgeti(L, LUA_REGISTRYINDEX, s.table_);
+        const auto m = std::max(.05f, e.mass);
+        number(L, "vx", std::clamp(readNumber(L,"vx") + x/m, -6000., 6000.));
+        number(L, "vy", std::clamp(readNumber(L,"vy") + y/m, -6000., 6000.));
+        return 0;
+    }
+
+    static int queueEffect(lua_State* L, int n) {
+        auto& ctx = action(L);
+        auto& pending = ctx.physics.pending;
+        if (pending.size() >= 256) return luaL_error(L, "effect limit exceeded");
+        pending.push_back({script(L).entity_->id, n});
+        return 0;
+    }
+    static int explode(lua_State* L) { return queueEffect(L, -1); }
+    static int emit(lua_State* L) {
+        const auto n = luaL_checkinteger(L, 1);
+        if (n < 0 || n > 512) return luaL_error(L, "emit expects an integer from 0 to 512");
+        return queueEffect(L, static_cast<int>(n));
+    }
+
     static int gotoScene(lua_State* L) {
         const auto id = luaL_checkinteger(L, 1);
         if (!lua_isnoneornil(L, 2)) luaL_checktype(L, 2, LUA_TBOOLEAN);
@@ -237,6 +278,10 @@ class Script {
         number(L_, "world_x", ctx_.cursor.x);
         number(L_, "world_y", ctx_.cursor.y);
         number(L_, "total_time", ctx_.world.totalTime);
+        number(L_, "shots", ctx_.world.shots);
+        number(L_, "detonations", ctx_.world.detonations);
+        boolean(L_, "in_flight", ctx_.world.inFlight);
+        boolean(L_, "aiming", ctx_.world.aiming);
         lua_pushinteger(L_, ctx_.world.totalScore);
         lua_setfield(L_, -2, "total_score");
         lua_pushinteger(L_, ctx_.world.sceneId);
@@ -288,6 +333,9 @@ class Script {
         lua_register(L, "add_score", addScore);
         lua_register(L, "play", play);
         lua_register(L, "win", win);
+        lua_register(L, "apply_impulse", impulse);
+        lua_register(L, "explode", explode);
+        lua_register(L, "emit", emit);
         lua_register(L, "goto_scene", gotoScene);
         lua_register(L, "lose", lose);
         s.globals();
@@ -427,7 +475,7 @@ struct Game::Impl {
     std::vector<std::unique_ptr<Script>> scripts;
     std::string diagnostic;
     std::unique_ptr<Impl> previous;
-    bool active{}, scripted{}, timed{};
+    bool active{}, scripted{}, timed{}, physical{}, challenge{};
 
     // Suppression survives a transfer. Keeping a button down cannot select a
     // second button or trigger an input handler in the destination scene.
@@ -442,6 +490,18 @@ struct Game::Impl {
         world.totalTime = old.totalTime;
         world.totalScore = old.totalScore;
         world.hovered = old.hovered;
+        world.particles = old.particles;
+        world.contacts = old.contacts;
+        world.launchVelocity = old.launchVelocity;
+        world.anchor = old.anchor;
+        world.aiming = old.aiming;
+        world.inFlight = old.inFlight;
+        world.shots = old.shots;
+        world.detonations = old.detonations;
+        world.shake = old.shake;
+        world.cooldown = old.cooldown;
+        world.finishDelay = old.finishDelay;
+        ctx.physics = source.ctx.physics;
         ctx.previousScore = source.ctx.previousScore;
         input = source.input;
         world.score = old.score;
@@ -461,6 +521,7 @@ struct Game::Impl {
             e.vx = prior->vx;
             e.vy = prior->vy;
             e.gravity = prior->gravity;
+            e.spin = prior->spin;
             e.speed = prior->speed;
             e.color = prior->color;
             e.text = prior->text;
@@ -481,6 +542,12 @@ struct Game::Impl {
         boxes.resize(scene.entities.size());
         timed = scene.goal > 0 || std::any_of(scene.entities.begin(), scene.entities.end(),
             [](const Entity& e) { return e.control && e.visible && !screenSpace(e); });
+        for (const auto& e : scene.entities) if (!screenSpace(e)) {
+            physical |= e.rigid != Rigid::Off || e.emitter != Emitter::Off;
+            challenge |= e.explosive || e.launcher;
+        }
+        timed |= challenge;
+        rigid::initialize(ctx.physics, ctx.world);
         if (old) inherit(*old);
         if (carry) {
             ctx.previousScore = ctx.world.totalScore = carry->totalScore;
@@ -548,20 +615,40 @@ struct Game::Impl {
             auto& e = entities[i];
             if (!e.visible) continue;
             if (!run(i)) return false;
-            if (e.visible && !screenSpace(e)) move(e, ctx);
+            if (e.visible && e.rigid == Rigid::Off && !screenSpace(e)) move(e, ctx);
         }
 
+        std::set<Contact> now;
+        bool outOfShots = false;
+        if (physical || !ctx.physics.pending.empty() || !ctx.physics.fuses.empty() ||
+            !world.particles.empty() || world.shake > 0) {
+            auto result = rigid::advance(ctx.physics, world, *ctx.scene, ctx.width, ctx.height,
+                                         pad, ctx.cursor, seconds);
+            if (result.points) ctx.add(result.points);
+            outOfShots = result.outOfShots;
+            for (auto [i, j] : result.touching) {
+                auto& a = entities[i];
+                auto& b = entities[j];
+                const Contact pair = std::minmax(a.id, b.id);
+                now.insert(pair);
+                if (!contacts.contains(pair) && (!run(i, &b) || !run(j, &a))) return false;
+                if (a.visible && b.visible) {
+                    if (a.control) touch(b);
+                    if (b.control) touch(a);
+                }
+            }
+        }
         // Sample a pose once per collider, not once for every candidate pair.
         for (std::size_t i = 0; i < entities.size(); ++i)
             if (solid(entities[i])) boxes[i] = bounds(entities[i], world.time);
 
-        std::set<Contact> now;
         for (std::size_t i = 0; i < entities.size(); ++i) {
             auto& a = entities[i];
             if (!solid(a)) continue;
             for (auto j = i + 1; j < entities.size(); ++j) {
                 auto& b = entities[j];
-                if (!solid(b) || !boxes[i].overlaps(boxes[j])) continue;
+                if ((a.rigid != Rigid::Off && b.rigid != Rigid::Off) ||
+                    !solid(b) || !boxes[i].overlaps(boxes[j])) continue;
                 const Contact pair = std::minmax(a.id, b.id);
                 now.insert(pair);
                 if (!contacts.contains(pair)) {
@@ -577,7 +664,16 @@ struct Game::Impl {
         contacts.swap(now);
         if (world.phase == Phase::Playing) {
             if (initialLives > 0 && world.lives <= 0) world.phase = Phase::Lost;
-            else if (goal > 0 && world.score >= goal) world.phase = Phase::Won;
+            else if (goal > 0 && world.score >= goal) {
+                if (!challenge) world.phase = Phase::Won;
+                else {
+                    // Let fragments, shockwaves and secondary detonations play
+                    // before a win screen replaces the current world.
+                    if (world.finishDelay <= 0) world.finishDelay = 1.5f;
+                    world.finishDelay = std::max(0.f, world.finishDelay - seconds);
+                    if (world.finishDelay <= 0) world.phase = Phase::Won;
+                }
+            } else if (outOfShots && goal > 0) world.phase = Phase::Lost;
         }
         return true;
     }
@@ -656,6 +752,18 @@ struct Game::Impl {
                 error = scene->sceneName + ": invalid scene, zoom or destination";
                 return {};
             }
+            std::size_t bodies = 0, launchers = 0;
+            for (const auto& e : scene->entities) if (!screenSpace(e)) {
+                if (e.rigid != Rigid::Off) ++bodies;
+                if (e.launcher && (e.rigid != Rigid::Dynamic || ++launchers > 1)) {
+                    error = scene->sceneName + ": only one dynamic launcher is supported";
+                    return {};
+                }
+            }
+            if (bodies > rigid::maxBodies) {
+                error = scene->sceneName + ": too many rigid bodies (maximum 256)";
+                return {};
+            }
             // Probe scripts attached to *every* level before export or reload.
             // Only keep the VMs for the actual level, without probe side effects.
             if (std::none_of(scene->entities.begin(), scene->entities.end(),
@@ -693,9 +801,11 @@ struct Game::Impl {
         if (!live->scripted) return live->step(seconds, pad);
         const auto saved = live->ctx.world;
         const auto immunity = live->immunity;
+        const auto physics = live->ctx.physics;
         if (live->step(seconds, pad)) return true;
         live->ctx.world = saved;
         live->immunity = immunity;
+        live->ctx.physics = physics;
         if (!live->previous) return false;
         auto previous = std::move(live->previous);
         previous->inherit(*live);
@@ -705,6 +815,7 @@ struct Game::Impl {
         if (live->step(seconds, pad)) return true;
         live->ctx.world = saved;
         live->immunity = immunity;
+        live->ctx.physics = physics;
         return false;
     }
 };

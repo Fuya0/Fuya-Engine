@@ -27,9 +27,10 @@ bool App::canLeave() {
 }
 
 Box App::surface() const {
-    const float k=std::min(930.f/s.project.width,544.f/s.project.height);
+    const float k=std::min(944.f/s.project.width,540.f/s.project.height)*(s.running?1:viewZoom);
     const float w=k*s.project.width,h=k*s.project.height;
-    return {720-w*.5f,401-h*.5f,w,h};
+    const auto offset=s.running?Vec2{}:pan;
+    return {720-w*.5f+offset.x,401-h*.5f+offset.y,w,h};
 }
 Vec2 App::logical(Vec2 p) const {
     Box r=surface();
@@ -42,10 +43,10 @@ void App::changeSwitch(int i) {
     s.mark();
     if(i==Overlay) {e->ui=!e->ui;return;}
     if(i==ResetScore) {e->resetRun=!e->resetRun;return;}
-    if(i==Cinematic){s.project.cinematic=!s.project.cinematic;if(s.project.cinematic)s.project.stars=true;return;}
+    if(i==Cinematic){s.project.industrial=false;s.project.cinematic=!s.project.cinematic;if(s.project.cinematic)s.project.stars=true;return;}
     if(i==Follow){s.project.follow=!s.project.follow;return;}
     if(i==Hud) {s.project.hud=!s.project.hud;return;}
-    if(i==Stars){s.project.stars=!s.project.stars;return;}
+    if(i==Stars){s.project.industrial=false;s.project.stars=!s.project.stars;return;}
     if(i==Control) {
         e->control=!e->control;
         if(e->control){e->collider=true;e->pickup=e->hazard=false;}
@@ -132,6 +133,7 @@ void App::seek(float x) {
 }
 void App::sceneChanged() {
     layerScroll=0;stopPreview();drag=false;
+    pan={};viewZoom=1;tool=axis=0;feedback.clear();
     auto scenes=s.orderedScenes();
     int index=0;
     for(auto* sc:scenes){if(sc->sceneId==s.project.sceneId)break;++index;}
@@ -166,10 +168,17 @@ void App::play(bool restart) {
     stopPreview();pad={};clickPending=actionPending=false;
     stage.stop();
     if(s.running&&!restart)s.stop();
-    else s.play(playHere);
+    else if(validatePrograms()) {
+        particleLog={};contactLog={};sampleIndex=0;
+        s.play(playHere);
+        if(s.running&&s.project.industrial)s.say(L"拖住蓝色能量球向左下方拉，松手发射    ·    空格回收    ·    P 暂停    ·    F8 物理调试");
+    }
 }
 void App::go(Op op,int n) {
     stale=true;
+    if(op==Op::OverlayPhysics||op==Op::OneFrame||op==Op::Slow||op==Op::Replay||op==Op::Menu) {
+        instrument(op,n);return;
+    }
     if(s.running && op!=Op::Pause && op!=Op::Stop && op!=Op::Play && op!=Op::Export &&
        op!=Op::Folder && op!=Op::BuildFolder && op!=Op::Save && op!=Op::EditScript &&
        op!=Op::Help && op!=Op::Prev && op!=Op::Next && op!=Op::Music && op!=Op::Tab && op!=Op::PickAsset && op!=Op::Bind) {
@@ -177,9 +186,9 @@ void App::go(Op op,int n) {
     }
     auto& p=s.project;auto e=s.selected();
     switch(op) {
-    case Op::New:case Op::Example:case Op::Classic:{
+    case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
         if(!canLeave()) break;
-        const std::wstring prefix=op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":L"星潮信使";
+        const std::wstring prefix=op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":op==Op::Reactor?L"裂核行动":L"星潮信使";
         int seq=1;
         while(fs::exists(projects/(prefix+std::to_wstring(seq)))) ++seq;
         auto name=automated ? std::optional<std::wstring>{L"拾星"} : prompt(window,L"新建项目  ·  游戏名称",prefix+std::to_wstring(seq));
@@ -187,20 +196,20 @@ void App::go(Op op,int n) {
         if(!validName(*name)) {s.say(L"请输入可用的 Windows 文件夹名，最多 60 个字符",true);break;}
         const auto dir=projects/ *name;
         auto file=dir/(*name+L".fuya");
-        if(op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic)) {
-            tab=Scenes;sceneScroll=prefabScroll=assetScroll=0;assetIndex=-1;sceneChanged();
+        if(op==Op::Reactor?s.demolition(file):op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic)) {
+            defaults();
         }
         break;
     }
     case Op::Open: {
         auto file=choose(window,true,projects);
         if(!file.empty()&&canLeave()&&s.open(file)){
-            tab=Scenes;sceneScroll=prefabScroll=assetScroll=0;assetIndex=-1;sceneChanged();
+            defaults();
         }
         break;
     }
     case Op::Save:s.save();break;
-    case Op::Export:if(closeScript())s.build(home/L"FuyaPlayer.exe");break;
+    case Op::Export:if(closeScript()&&validatePrograms())s.build(home/L"FuyaPlayer.exe");break;
     case Op::BuildFolder:if(!s.exported.empty())reveal(window,s.exported.parent_path());break;
     case Op::Folder:reveal(window,s.document.parent_path());break;
     case Op::Help:help(window);break;
@@ -270,19 +279,21 @@ void App::go(Op op,int n) {
     case Op::Preview:preview=!preview;break;
     case Op::Rewind:stopPreview();break;
     case Op::Seek:scrub=true;seek(mouse.x);break;
-    case Op::Pause:if(s.running){s.paused=!s.paused;stage.stop();pad={};clickPending=actionPending=false;}break;
+    case Op::Pause:if(s.running){s.paused=!s.paused;stage.stop();clearPointer();
+        s.say(s.paused?L"模拟暂停，按 F10 单步前进":L"模拟中    ·    P 暂停    ·    F8 调试    ·    F10 单步");}break;
     case Op::Stop:if(s.running)play(false);break;
     case Op::Undo:s.undo();sceneChanged();break;
     case Op::Redo:s.undo(true);sceneChanged();break;
-    case Op::Select:stopPreview();s.selection=n;break;
+    case Op::Select:stopPreview();s.selection=n;feedback.clear();break;
     case Op::Delete:stopPreview();s.remove();break;
     case Op::Up:s.order(-1);break;
     case Op::Down:s.order(1);break;
     case Op::Duplicate:stopPreview();s.duplicate();break;
-    case Op::Create:stopPreview();s.create(Shape(n));break;
+    case Op::Create:stopPreview();inspectorPage=0;s.create(Shape(n));break;
     case Op::Visible:if(auto obj=p.find(n)){s.mark();obj->visible=!obj->visible;}break;
     case Op::Choose:if(e) {
-        s.mark();e->shape=Shape((int(e->shape)+1)%10);
+        if(e->launcher){s.say(L"需先取消弹射器角色",true);break;}
+        s.mark();e->shape=Shape((int(e->shape)+1)%(e->rigid==Rigid::Off?10:8));
         e->target=0;e->resetRun=false;
         if(e->shape==Shape::Button&&e->text.empty())e->text="开始游戏";
         if(e->shape==Shape::Label&&e->text.empty())e->text="Fuya";
@@ -328,7 +339,7 @@ void App::go(Op op,int n) {
         else if(n==3) prefabScroll+=op==Op::Next?1:-1;
         else assetScroll+=op==Op::Next?1:-1;
         break;
-    default:break;
+    default:instrument(op,n);break;
     }
     if(op==Op::Create||op==Op::Duplicate||op==Op::PlacePrefab) layerScroll=std::max(0,int(p.entities.size())-11);
     refresh();
@@ -344,14 +355,25 @@ void App::click(Vec2 p,bool twice) {
         else go(h.op,h.arg);
         return;
     }
-    if(!surface().hit(p)) return;
+    if(!Box{241,123,958,555}.hit(p)||!surface().hit(p))return;
     const Vec2 v=logical(p);
     if(s.running) {
         pad.mx=v.x;pad.my=v.y;pad.click=true;clickPending=true;clickAt=v;
         if(s.game.world().phase!=Phase::Playing) play(true);
         return;
     }
-    keyDrag=resize=drag=moved=false;
+    keyDrag=resize=drag=moved=false;axis=0;
+    if(tool==3){panning=true;panBase=pan;start=p;return;}
+    if(auto* e=s.selected();e&&e->visible&&tab!=Timeline) {
+        const float scale=surface().w/s.project.width;
+        const auto r=(v-Vec2{e->x,e->y})*scale;
+        if(tool==0 && std::abs(r.y)<8 && r.x>11&&r.x<70)axis=1;
+        if(tool==0 && std::abs(r.x)<8 && r.y< -11&&r.y> -70)axis=2;
+        if(tool==1 && std::abs(length(r)-56)<12)axis=3;
+        if(axis) {
+            start=v;base={e->x,e->y};initialAngle=e->angle;drag=true;return;
+        }
+    }
     if(auto* current=s.selected();current&&current->visible&&tab==Timeline&&current->motion==Motion::Keys) {
         const auto sample=pose(*current,previewAt);
         if(std::abs(v.x-sample.x)<=sample.w*.5f+5&&std::abs(v.y-sample.y)<=sample.h*.5f+5) {
@@ -379,12 +401,27 @@ void App::click(Vec2 p,bool twice) {
         }
     }
     if(auto e=s.selected()) {
+        if(tool==1){axis=3;initialAngle=e->angle;resize=false;}
+        if(tool==2)resize=true;
         start=v;base=resize?Vec2{e->w,e->h}:Vec2{e->x,e->y};
         drag=true;
     }
 }
 void App::move(Vec2 p) {
     mouse=p;stale=true;
+    if(panning){
+        pan=panBase+p-start;
+        pan.x=std::clamp(pan.x,-surface().w*.5f,surface().w*.5f);
+        pan.y=std::clamp(pan.y,-surface().h*.5f,surface().h*.5f);
+        return;
+    }
+    if(adjust>=0){
+        const float d=p.x-scrubOrigin.x;
+        if(!moved&&std::abs(d)<3)return;
+        if(!moved){s.mark();moved=true;}
+        constexpr float increments[]={.05f,.01f,.01f,2,.1f,1,6,2,.01f,.02f,1,.01f,2,5,1,1};
+        param(adjust,initialValue+d*increments[adjust]);return;
+    }
     const Vec2 v=logical(p);
     pad.mx=v.x;pad.my=v.y;
     if(scrub){seek(p.x);return;}
@@ -394,7 +431,11 @@ void App::move(Vec2 p) {
     if(!moved){s.mark();moved=true;}
     auto e=s.selected();
     auto snap=[&](float n){return grid?std::round(n/16)*16:std::round(n);};
-    if(keyDrag&&e->motion==Motion::Keys) {
+    if(axis==3){
+        auto ang=[&](Vec2 r){return std::atan2(r.y,r.x);};
+        const auto a=initialAngle+(ang(v-base)-ang(start-base))*57.2957795f;
+        e->angle=grid?std::round(a/15)*15:std::round(a);
+    } else if(keyDrag&&e->motion==Motion::Keys) {
         auto sample=sampleKeys(e->keys,std::clamp(previewAt/e->period,0.f,1.f));
         sample.dx=snap(base.x+delta.x)-e->x;sample.dy=snap(base.y+delta.y)-e->y;
         s.keyframe(sample,false,false);
@@ -402,12 +443,13 @@ void App::move(Vec2 p) {
         e->w=std::clamp(snap(base.x+2*delta.x),6.f,2000.f);
         e->h=std::clamp(snap(base.y+2*delta.y),6.f,2000.f);
     } else {
-        e->x=std::clamp(snap(base.x+delta.x),0.f,float(s.project.width));
-        e->y=std::clamp(snap(base.y+delta.y),0.f,float(s.project.height));
+        if(axis!=2)e->x=std::clamp(snap(base.x+delta.x),0.f,float(s.project.width));
+        if(axis!=1)e->y=std::clamp(snap(base.y+delta.y),0.f,float(s.project.height));
     }
 }
 void App::wheel(int delta) {
-    if(mouse.x<240)layerScroll-=delta;
+    if(!s.running&&Box{241,123,958,555}.hit(mouse))setView(viewZoom*std::pow(1.15f,float(delta)),mouse);
+    else if(mouse.x<240)layerScroll-=delta;
     else if(mouse.y>675){
         if(tab==Scenes)sceneScroll-=delta;
         if(tab==Prefabs)prefabScroll-=delta;
@@ -428,6 +470,15 @@ void App::key(unsigned v,bool down,bool repeat) {
     if(!repeat){
         if(v==VK_F5){go(Op::Play);return;}
         if(v==VK_F6&&!s.running){go(Op::PlayHere);return;}
+        if(v==VK_F8){go(Op::OverlayPhysics);return;}
+        if(v==VK_F10&&s.running){go(Op::OneFrame);return;}
+        if(!s.running&&GetKeyState(VK_CONTROL)>=0){
+            if(v=='W')go(Op::Tool,0);
+            if(v=='E')go(Op::Tool,1);
+            if(v=='R')go(Op::Tool,2);
+            if(v=='Q')go(Op::Tool,3);
+            if(v=='F')go(Op::Center,1);
+        }
         if(v==VK_F1){go(Op::Help);return;}
         if(v==VK_ESCAPE){go(Op::Stop);return;}
         if(GetKeyState(VK_CONTROL)<0){
@@ -461,6 +512,7 @@ void App::tick() {
     event.click|=clickPending;event.action|=actionPending;
     clickPending=actionPending=false;
     if(s.step(event)) {
+        plot();
         for(const auto& name:s.game.world().sounds)stage.play(name);
         stale=true;
     }

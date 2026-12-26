@@ -121,6 +121,9 @@ void Session::create(Shape shape) {
 }
 void Session::duplicate() {
     auto* e=selected(); if(running||!e) return;
+    if(e->launcher){say(L"弹射器不能重复放置",true);return;}
+    if(e->rigid!=Rigid::Off&&std::count_if(project.entities.begin(),project.entities.end(),
+        [](auto& obj){return obj.rigid!=Rigid::Off;})>=256){say(L"刚体已达上限",true);return;}
     mark();
     Entity copy=*e;
     copy.id=nextId();copy.name+=" "+std::to_string(copy.id);
@@ -396,6 +399,8 @@ bool Session::makePrefab(std::string name) {
 bool Session::placePrefab(int id) {
     if(running) return false;
     for(auto& v:project.prefabs) if(v.id==id) {
+        if(v.launcher&&std::any_of(project.entities.begin(),project.entities.end(),
+           [](auto& obj){return obj.launcher;}))return say(L"已存在弹射器",true);
         mark();
         Entity item=v;item.id=nextId();item.prefab=id;
         item.name+=" "+std::to_string(item.id);

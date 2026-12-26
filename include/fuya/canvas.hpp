@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <string>
 
 namespace fuya {
 
@@ -69,6 +70,14 @@ public:
     void sprite(ImageView image, float x, float y, float w, float h, unsigned tint = 0xffffff);
     void text(std::wstring_view s, float x, float y, float w, float h, float size, Color c,
               Align align = Align::Left, bool bold = false);
+
+    // Draw a premultiplied HLSL pass in the current transform and clip.
+    // 1 alloy, 2 plasma, 3 reactor, 4 glass. On failure nothing is drawn,
+    // so a host can use its regular shape renderer on unsupported devices.
+    bool material(float x, float y, float w, float h, unsigned shader, unsigned rgb,
+                  bool circle, float time, float emission, float roughness,
+                  std::string_view expression = {});
+    static bool validateShader(std::string_view expression, std::string& error);
 
     // Synchronous capture of the current frame, before end(). Requires COM.
     void savePng(std::wstring_view path);

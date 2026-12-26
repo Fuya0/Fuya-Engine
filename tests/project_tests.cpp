@@ -115,10 +115,25 @@ void legacy(const fs::path& root) {
           p.entities.size() == 1 && p.entities[0].shape == Shape::Gem && p.entities[0].pickup &&
           p.entities[0].angle == -22 && p.entities[0].motion == Motion::None && !p.entities[0].ui,
           "read 0.3 document with sensible defaults");
-    check(saveProject(p, path, error) && read(path).at(4) == 2, "upgrade 0.3 on save");
+    check(saveProject(p, path, error) && read(path).at(4) == 3, "upgrade 0.3 on save");
     Project restored;
     check(loadProject(restored, path, error) && restored.find(42) &&
           restored.find(42)->name == "gem" && restored.goal == 2, "reopen upgraded document");
+
+    // An independent hand-written v2 document (0.4, no body or material fields).
+    const auto old=doc;
+    doc="FUYA";number(2);number(4);doc+="test";
+    number(960);number(540);number(4);number(0);number(1);
+    number(4);number(4);doc+="menu";
+    for(int v:{0x103052,0,3,1,0,0,0})number(v);
+    for(float f:{1.f,480.f,270.f})number(std::bit_cast<unsigned>(f));
+    number(0);number(1);number(0);number(0);
+    const auto v2=root/"legacy04.fuya";
+    write(v2,doc);
+    check(loadProject(restored,v2,error)&&restored.sceneId==4&&restored.cinematic&&
+          !restored.industrial&&restored.acceleration==760&&restored.ammo==0,"read 0.4 scene");
+    check(saveProject(restored,v2,error)&&read(v2).at(4)==3,"upgrade 0.4");
+    doc=old;
 
     // Exercise replacement of a previous export without running legacy code.
     auto game = root / "legacy.exe";
@@ -143,6 +158,10 @@ void addScenes(Project& p) {
     prefab.id = 301;
     prefab.motion = Motion::Slide; prefab.amount = -50; prefab.period = 2.75f;
     p.prefabs.push_back(prefab);
+    p.industrial=true;p.acceleration=600;p.ammo=7;
+    auto& ball=p.entities[0];ball.rigid=Rigid::Dynamic;ball.mass=4;ball.launcher=true;ball.spin=-45;
+    ball.surface=Surface::Plasma;ball.shader="color * 0.8";ball.emission=1.45f;
+    ball.emitter=Emitter::Sparks;ball.burst=50;ball.spread=288;ball.lifetime=.62f;
     p.entities[0].prefab = prefab.id;
     p.entities[0].motion = Motion::Keys;
     p.entities[0].keys = {{0,0,0,0,1}, {0.25f,25,-70.5f,-30,1.5f}, {1,0,0,360,1}};
@@ -168,6 +187,11 @@ void verifyScenes(const Project& p) {
     check(p.prefabs.size() == 1 && p.prefabs[0].id == 301 && p.entities[0].prefab == 301 &&
           p.prefabs[0].motion == Motion::Slide && p.prefabs[0].amount == -50 &&
           p.prefabs[0].period == 2.75f && p.prefabs[0].script == "控制.lua", "prefab round trip");
+    const auto& ball=p.entities[0];
+    check(p.industrial&&p.acceleration==600&&p.ammo==7&&ball.rigid==Rigid::Dynamic&&ball.mass==4&&
+          ball.launcher&&ball.spin==-45&&ball.surface==Surface::Plasma&&ball.shader=="color * 0.8"&&
+          ball.emission==1.45f&&ball.emitter==Emitter::Sparks&&ball.spread==288&&ball.lifetime==.62f&&
+          ball.burst==50,"physics, particles and material data");
     const auto& keys = p.entities[0].keys;
     check(p.entities[0].motion == Motion::Keys && keys.size() == 3 &&
           keys.front().t == 0 && keys[1].t == 0.25f && keys[1].dx == 25 && keys[1].dy == -70.5f &&
@@ -191,6 +215,11 @@ void checkInvalidScenes(const Project& p, const fs::path& doc) {
         check(!saveProject(invalid, doc, error) && !error.empty() && read(doc) == saved, reason);
     };
     reject([](Project& q) { q.entry = 0; }, "missing entry");
+    reject([](Project& q){q.entities.front().mass=0;},"invalid mass");
+    reject([](Project& q){q.scenes.front().acceleration=std::numeric_limits<float>::infinity();},"gravity");
+    reject([](Project& q){q.entities.front().emission=5;},"bad shader parameter");
+    reject([](Project& q){q.entities.front().shader.assign(193,'a');},"shader size");
+    reject([](Project& q){q.entities.front().burst=513;},"particle cap");
     reject([](Project& q) { q.scenes[1].sceneId = 42; }, "duplicate scene");
     reject([](Project& q) { q.scenes[0].sceneName.clear(); }, "empty scene name");
     reject([](Project& q) { q.scenes[1].onWin = 99; }, "unresolved scene transition");

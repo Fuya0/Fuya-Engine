@@ -47,6 +47,8 @@ public:
     bool open(const fs::path& path);
     bool fresh(const fs::path& path,bool sample=false);
     bool build(const fs::path& player);
+    bool demolition(const fs::path& path);
+    bool device(int type);
     bool adventure(const fs::path& path);
     bool play(bool fromCurrent=false);
     bool selectScene(int id);

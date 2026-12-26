@@ -19,6 +19,17 @@ struct Asset {
     Kind kind{Kind::Image};
     std::string data; // Raw PNG, PCM WAV or UTF-8 Lua text
 };
+enum class Rigid { Off, Static, Dynamic };
+enum class Surface { Flat, Alloy, Plasma, Reactor, Glass };
+enum class Emitter { Off, Sparks, Fire, Mist };
+struct Particle {
+    Vec2 pos{}, vel{};
+    float life{}, duration{1}, size{3};
+    unsigned color{0xffb456};
+    int kind{}; // 0 streak, 1 flame, 2 smoke, 3 shockwave, 4 debris, 5 trail
+};
+struct ContactPoint { Vec2 pos{},normal{};float impulse{}; };
+
 struct Entity {
     int id{};
     std::string name;
@@ -34,12 +45,25 @@ struct Entity {
     Motion motion{Motion::None};
     float amount{12}, period{2};
     std::vector<Keyframe> keys;
+    Rigid rigid{Rigid::Off};
+    float mass{1}, friction{.55f}, restitution{.24f}, spin{}; // degrees/sec
+    bool launcher{}, explosive{};
+    float launchPower{9.6f}, radius{168}, blast{810}, threshold{145};
+    Surface surface{Surface::Flat};
+    float roughness{.38f}, emission{1};
+    Emitter emitter{Emitter::Off};
+    int burst{76};
+    float rate{}, lifetime{.8f}, spread{300};
+    unsigned particleColor{0xffb65b};
+    std::string shader;
 };
 struct Scene {
     int sceneId{1}, onWin{}, onLose{};
     std::string sceneName{"Scene 1"};
     float zoom{1},camX{480},camY{270};
-    bool follow{},cinematic{};
+    bool follow{},cinematic{},industrial{};
+    float acceleration{760};
+    int ammo{};
     unsigned background{0x0b1830};
     int goal{}, lives{3};
     bool stars{}, hud{};
@@ -150,6 +174,12 @@ struct World {
     float totalTime{};
     float time{};
     Phase phase{Phase::Playing};
+    std::vector<Particle> particles;
+    std::vector<ContactPoint> contacts;
+    Vec2 anchor{}, launchVelocity{};
+    bool aiming{}, inFlight{};
+    int shots{}, detonations{};
+    float shake{}, cooldown{}, finishDelay{};
     std::vector<std::string> sounds; // current tick only
 };
 class Game {
