@@ -33,6 +33,89 @@ Project scripted(const std::string& source) {
     return p;
 }
 
+void testHierarchy() {
+    auto p=scripted("function update(self,dt) self.angle=self.angle+90 end");
+    Entity child;
+    child.id=2;child.parent=1;child.x=150;child.y=100;
+    Entity leaf=child;leaf.id=3;leaf.parent=2;leaf.x=200;
+    p.entities.insert(p.entities.begin(),{leaf,child});
+    Game game;
+    std::string error;
+    check(game.start(p,error),"runtime hierarchy");
+    game.tick(dt,{.right=true});
+    const auto& nodes=game.world().entities;
+    check(nodes[0].x==101&&nodes[0].y==200&&nodes[1].x==101&&nodes[1].y==150&&nodes[0].angle==90,
+          "follow a scripted ancestor before drawing");
+    check(game.reload(p,error),"reload hierarchy");
+    game.tick(dt,{});
+    check(game.world().entities[0].x==1&&game.world().entities[0].y==100,
+          "hot reload retains complete world pose");
+    p.entities[2].parent=3;
+    check(!game.start(p,error)&&!error.empty(),"reject runtime hierarchy cycle");
+    p.entities[2].parent=0;
+    p.entities[2].script.clear();
+    p.entities[2].motion=Motion::Spin;p.entities[2].period=1;p.entities[2].amount=360;
+    auto visual=p.entities;
+    sampleHierarchy(visual,.25f);
+    check(visual[0].x==100&&visual[0].y==200&&visual[2].angle==90&&visual[2].motion==Motion::None,
+          "editor animation hierarchy");
+    check(game.start(p,error),"animated parent");
+    game.tick(.25f,{});
+    check(std::abs(game.world().entities[0].x-100)<.01f&&std::abs(game.world().entities[0].y-200)<.01f,
+          "runtime animation hierarchy");
+    p.entities[2].motion=Motion::None;
+    p.entities[1].rigid=Rigid::Dynamic;p.entities[1].vx=120;
+    p.acceleration=0;
+    check(game.start(p,error),"dynamic child setup");
+    game.tick(dt,{.left=true});
+    const auto& moved=game.world().entities;
+    check(moved[2].x==99&&std::abs(moved[1].x-151)<.01f&&std::abs(moved[0].x-201)<.01f,
+          "dynamic child independent, its children follow simulation");
+}
+
+void testConsole(){
+    Game game;std::string error;
+    auto project=scripted(R"(
+        print("scene start")
+        function update(self,dt)
+            print("position",self.x,self.parent,nil,true)
+            warn("danger",self.name)
+            for n=1,50 do print(string.rep("火",400)) end
+        end
+    )");
+    check(game.start(project,error)&&game.world().console.size()==1,"preflight log isolation");
+    game.tick(dt,{});
+    const auto& lines=game.world().console;
+    check(lines.size()==16&&!lines[0].warning&&lines[1].warning&&lines[2].text.size()<=768&&
+          lines[0].text.find("pilot.lua")!=std::string::npos&&
+          lines[0].text.find("position")!=std::string::npos&&
+          lines[1].text.find("danger")!=std::string::npos,"bounded console");
+    project.assets.front().data="function update(self,dt) end";
+    check(game.reload(project,error),"console reload");
+    game.tick(dt,{});
+    check(game.world().console.empty(),"log event repeated across ticks");
+}
+
+void testProfile() {
+    Game game;
+    std::string error;
+    check(game.start(basic(),error),"empty profile start");
+    game.tick(dt,{});
+    const auto empty=game.profile();
+    check(empty.luaCalls==0&&empty.luaBytes==0&&empty.scriptCount==0&&
+          empty.scriptMs==0&&empty.physicsMs==0,"idle scene costs");
+    auto p=scripted("function update(self,dt) self.angle=self.angle+1 end");
+    p.entities.front().rigid=Rigid::Dynamic;
+    check(game.start(p,error),"profile start");
+    check(!game.profile().luaCalls,"preflight calls in profiler");
+    game.tick(dt*8,{});
+    const auto totals=game.profile();
+    check(totals.scriptCount==1&&totals.luaCalls==8&&totals.luaBytes>0&&
+          totals.scriptMs>0&&totals.physicsMs>0,"sample real script and solver CPU costs");
+    game.tick(dt,{});
+    check(game.profile().luaCalls==1,"profile should reset on each tick");
+}
+
 void testMotion() {
     auto p = basic();
     auto ball = p.entities.front();
@@ -605,6 +688,9 @@ void testPhysicsLua(){
 
 int main() {
     try {
+        testHierarchy();
+        testConsole();
+        testProfile();
         testMotion();
         testContacts();
         testBindings();

@@ -19,6 +19,15 @@ try {
     if ($CoreOnly) { $desktop='OFF' } else {
         $deps=Join-Path $work 'deps'
         [void][IO.Directory]::CreateDirectory($deps)
+        $ui=Join-Path $deps 'imgui-1.92.5-docking.zip'
+        if(-not (Test-Path -LiteralPath $ui)) {
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://codeload.github.com/ocornut/imgui/zip/refs/tags/v1.92.5-docking' -OutFile $ui
+        }
+        if((Get-FileHash -LiteralPath $ui -Algorithm SHA256).Hash -ne 'c893a95aa68e8e7380ca7868adfb2b19c45b9c6e6777a3bdd945c945972c2264'){throw 'ImGui checksum mismatch'}
+        if(-not (Test-Path -LiteralPath (Join-Path $deps 'imgui-1.92.5-docking\imgui.h'))){
+            tar.exe -xf $ui -C $deps
+            if($LASTEXITCODE){throw 'ImGui extraction failed'}
+        }
         $luaPath=Join-Path $deps 'lua-5.4.8.tar.gz'
         if(-not (Test-Path -LiteralPath $luaPath)){
            Invoke-WebRequest -UseBasicParsing -Uri 'https://www.lua.org/ftp/lua-5.4.8.tar.gz' -OutFile $luaPath
@@ -47,7 +56,7 @@ try {
         if ($LASTEXITCODE) { throw 'Regression tests failed' }
     }
     if(-not $CoreOnly){
-        & $cmake --install $build --config Release --prefix (Join-Path $work 'bin-0.5')
+        & $cmake --install $build --config Release --prefix (Join-Path $work 'bin-0.6')
         if ($LASTEXITCODE){ throw 'Packaging failed' }
     }
 } finally {

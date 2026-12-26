@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FuyaEngine VERSION 0.5.0 LANGUAGES CXX)
+project(FuyaEngine VERSION 0.6.0 LANGUAGES CXX)
 include(CTest)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
@@ -135,14 +135,30 @@ if(BUILD_TESTING)
   add_test(NAME session COMMAND session_tests)
 endif()
 
-add_executable(FuyaEngine WIN32 studio/main.cpp studio/actions.cpp studio/dialogs.cpp studio/gui.cpp studio/workbench.cpp studio/studio.rc)
+# The docking toolkit is a private editor dependency. Game exports use only
+# the lightweight Fuya runtime and the platform's graphics APIs.
+set(FUYA_IMGUI_HOME "${PROJECT_SOURCE_DIR}/.codex/deps/imgui-1.92.5-docking" CACHE PATH "Dear ImGui (docking)")
+set(ui_units imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp
+    backends/imgui_impl_win32.cpp backends/imgui_impl_dx11.cpp misc/cpp/imgui_stdlib.cpp)
+list(TRANSFORM ui_units PREPEND "${FUYA_IMGUI_HOME}/")
+add_library(fuya_imgui STATIC ${ui_units})
+target_include_directories(fuya_imgui SYSTEM PUBLIC "${FUYA_IMGUI_HOME}" "${FUYA_IMGUI_HOME}/misc/cpp")
+fuya_win(fuya_imgui)
+target_compile_options(fuya_imgui PRIVATE /MP4)
+target_compile_features(fuya_imgui PUBLIC cxx_std_20)
+target_link_libraries(fuya_imgui PRIVATE d3d11 d3dcompiler dwmapi imm32)
+install(FILES "${FUYA_IMGUI_HOME}/LICENSE.txt" DESTINATION . RENAME IMGUI-LICENSE.txt)
+
+add_executable(FuyaEngine WIN32 studio/main.cpp studio/actions.cpp studio/dialogs.cpp studio/gui.cpp studio/workbench.cpp
+    studio/inspector.cpp studio/library.cpp studio/views.cpp studio/diagnostics.cpp studio/timeline.cpp studio/smoke.cpp studio/studio.rc)
 target_include_directories(FuyaEngine PRIVATE examples/orbit)
 fuya_win(FuyaEngine)
-target_link_libraries(FuyaEngine PRIVATE FuyaSession fuya_stage shell32 ole32 comdlg32 gdi32)
+target_compile_options(FuyaEngine PRIVATE /MP4)
+target_link_libraries(FuyaEngine PRIVATE FuyaSession fuya_stage fuya_imgui shell32 ole32 comdlg32 gdi32 psapi)
 add_dependencies(FuyaEngine FuyaPlayer)
 install(TARGETS FuyaEngine RUNTIME DESTINATION .)
 
 if(BUILD_TESTING)
   add_test(NAME studio_window COMMAND FuyaEngine --smoke)
-  set_tests_properties(studio_window PROPERTIES TIMEOUT 60)
+  set_tests_properties(studio_window PROPERTIES TIMEOUT 110)
 endif()

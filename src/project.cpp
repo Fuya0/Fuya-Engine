@@ -19,7 +19,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 3;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 4;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -324,6 +324,7 @@ void validate(const Project& p) {
         reference(e.script, Kind::Lua);
     };
     for (auto& e : p.prefabs) {
+        require(!e.parent,"预制体不能引用场景中的父对象");
         require(validId(e.id) && prefabs.insert(e.id).second && !e.prefab, "预制体 ID 无效、重复或嵌套引用");
         checkEntity(e);
     }
@@ -349,6 +350,9 @@ void validate(const Project& p) {
             require(!e.prefab || prefabs.contains(e.prefab), "预制体不存在 " + std::to_string(e.prefab));
             checkEntity(e);
         }
+        std::vector<ParentLink> order;
+        const auto error=hierarchyOrder(s.entities,order);
+        require(error.empty(),error);
     };
     checkScene(p);
     for (auto& s : p.scenes) checkScene(s);
@@ -426,6 +430,7 @@ void writeEntities(Writer& out, const std::vector<Entity>& entities) {
         out.word(static_cast<unsigned>(e.surface));out.real(e.roughness);out.real(e.emission);out.blob(e.shader);
         out.word(static_cast<unsigned>(e.emitter));out.word(e.burst);out.real(e.rate);
         out.real(e.lifetime);out.real(e.spread);out.word(e.particleColor);
+        out.word(e.parent);
         require(out.data.size() <= maxDocument, "项目文档超过 8 MiB");
     }
 }
@@ -492,6 +497,7 @@ void readEntities(Reader& in, std::vector<Entity>& entities, unsigned limit, uns
             e.emitter=static_cast<Emitter>(in.count(3));e.burst=in.integer();e.rate=in.real();
             e.lifetime=in.real();e.spread=in.real();e.particleColor=in.word();
         }
+        if(format>=4)e.parent=in.integer();
     }
 }
 

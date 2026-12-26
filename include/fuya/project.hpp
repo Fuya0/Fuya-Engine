@@ -6,12 +6,14 @@
 #include <filesystem>
 #include <cstdint>
 #include <memory>
+#include <map>
+#include <numbers>
 
 namespace fuya::studio {
 namespace fs = std::filesystem;
 enum class Shape { Box, Ball, Star, Ship, Label, Sprite, Gem, Spikes, Panel, Button };
 enum class Motion { None, Bob, Spin, Pulse, Slide, Keys };
-struct Keyframe { float t{},dx{},dy{},angle{},scale{1}; };
+struct Keyframe { float t{},dx{},dy{},angle{},scale{1}; bool operator==(const Keyframe&) const=default; };
 enum class Kind { Image, Audio, Lua };
 
 struct Asset {
@@ -31,6 +33,7 @@ struct Particle {
 struct ContactPoint { Vec2 pos{},normal{};float impulse{}; };
 
 struct Entity {
+    bool operator==(const Entity&) const=default;
     int id{};
     std::string name;
     float x{480}, y{270}, w{64}, h{64}, angle{}; // center, logical pixels, degrees
@@ -56,8 +59,10 @@ struct Entity {
     float rate{}, lifetime{.8f}, spread{300};
     unsigned particleColor{0xffb65b};
     std::string shader;
+    int parent{}; // Scene-local stable ID. Zero is the scene root. Poses stay in world space.
 };
 struct Scene {
+    bool operator==(const Scene&) const=default;
     int sceneId{1}, onWin{}, onLose{};
     std::string sceneName{"Scene 1"};
     float zoom{1},camX{480},camY{270};
@@ -122,8 +127,15 @@ inline Keyframe sampleKeys(const std::vector<Keyframe>& keys,float t) {
 
 // Animation samples from the base pose, so pausing, seeking, and resuming
 // never introduce accumulated offsets. Pulse uses a percent, spin degrees.
-inline Entity pose(const Entity& e,float time) {
-    Entity result=e;
+struct NodePose {
+    float x{}, y{}, w{}, h{}, angle{};
+    NodePose() = default;
+    explicit NodePose(const Entity& e) : x(e.x),y(e.y),w(e.w),h(e.h),angle(e.angle) {}
+    void apply(Entity& e) const {e.x=x;e.y=y;e.w=w;e.h=h;e.angle=angle;}
+};
+
+inline NodePose samplePose(const Entity& e,float time) {
+    NodePose result(e);
     if(e.motion==Motion::None) return result;
     const float cycle=time/std::max(.1f,e.period);
     const float wave=e.amount*std::sin(6.28318530718f*cycle);
@@ -143,6 +155,84 @@ inline Entity pose(const Entity& e,float time) {
     default: break;
     }
     return result;
+}
+
+inline Entity pose(const Entity& e,float time) {
+    auto result=e;
+    samplePose(e,time).apply(result);
+    return result;
+}
+
+// Store parent-first edges separately from draw order. Kahn's walk also
+// validates disconnected cycles and never recurses on imported documents.
+struct ParentLink {std::size_t parent,child;};
+inline std::string hierarchyOrder(const std::vector<Entity>& nodes,std::vector<ParentLink>& edges) {
+    edges.clear();
+    if(std::none_of(nodes.begin(),nodes.end(),[](const auto& e){return e.parent!=0;}))return {};
+    std::map<int,std::size_t> indices;
+    std::vector<std::vector<std::size_t>> children(nodes.size());
+    std::vector<std::size_t> order;
+    for(std::size_t i=0;i<nodes.size();++i){
+        if(nodes[i].id<=0||!indices.emplace(nodes[i].id,i).second)return "层级中的对象 ID 无效或重复";
+        if(!nodes[i].parent)order.push_back(i);
+    }
+    for(std::size_t i=0;i<nodes.size();++i){
+        if(!nodes[i].parent)continue;
+        auto it=indices.find(nodes[i].parent);
+        if(it==indices.end())return "当前场景找不到父对象 "+std::to_string(nodes[i].parent);
+        if(screenSpace(nodes[i])!=screenSpace(nodes[it->second]))return "不能跨屏幕 UI 和世界空间建立父子关系";
+        children[it->second].push_back(i);
+    }
+    for(std::size_t i=0;i<order.size();++i){
+        auto p=order[i];
+        for(auto c:children[p]){
+            edges.push_back({p,c});
+            order.push_back(c);
+        }
+    }
+    if(order.size()!=nodes.size())return "父子关系形成了循环";
+    return {};
+}
+
+// Change basis without an intermediate shear. Extents scale along the
+// parent's axes, consistent with the rectangle and circle components.
+inline void inheritPose(NodePose& child,const NodePose& from,const NodePose& to) {
+    if(from.w<=0||from.h<=0)return;
+    if(from.w==to.w&&from.h==to.h&&from.angle==to.angle){
+        child.x+=to.x-from.x;child.y+=to.y-from.y;
+        return;
+    }
+    constexpr double rad=std::numbers::pi/180.;
+    const double a=from.angle*rad,b=to.angle*rad;
+    const double sx=double(to.w)/from.w,sy=double(to.h)/from.h;
+    const double dx=double(child.x)-from.x,dy=double(child.y)-from.y;
+    const double lx=(dx*std::cos(a)+dy*std::sin(a))*sx;
+    const double ly=(dy*std::cos(a)-dx*std::sin(a))*sy;
+    child.x=float(to.x+lx*std::cos(b)-ly*std::sin(b));
+    child.y=float(to.y+lx*std::sin(b)+ly*std::cos(b));
+    child.w=float(child.w*sx);child.h=float(child.h*sy);
+    child.angle+=to.angle-from.angle;
+}
+
+// Bake a single animated preview into a temporary editor copy. Runtime
+// propagation instead uses the previous frame's pose and live body motion.
+inline void sampleHierarchy(std::vector<Entity>& nodes,float time) {
+    std::vector<ParentLink> edges;
+    if(!hierarchyOrder(nodes,edges).empty())return;
+    std::vector<NodePose> original;
+    original.reserve(nodes.size());
+    for(auto& e:nodes)original.emplace_back(e);
+    for(auto [p,c]:edges){
+        if(nodes[c].rigid==Rigid::Dynamic)continue;
+        auto transform=original[c];
+        inheritPose(transform,original[p],samplePose(nodes[p],time));
+        transform.apply(nodes[c]);
+    }
+    for(auto& e:nodes){
+        samplePose(e,time).apply(e);
+        e.motion=Motion::None;
+        e.keys.clear();
+    }
 }
 
 inline Vec2 cameraCenter(const Scene& scene,int width,int height,const std::vector<Entity>& entities) {
@@ -167,6 +257,10 @@ struct Pad {
     float mx{}, my{};
 };
 enum class Phase { Playing, Won, Lost };
+struct ScriptMessage {
+    bool warning{};
+    std::string text;
+};
 struct World {
     std::vector<Entity> entities;
     int score{}, lives{};
@@ -181,6 +275,13 @@ struct World {
     int shots{}, detonations{};
     float shake{}, cooldown{}, finishDelay{};
     std::vector<std::string> sounds; // current tick only
+    std::vector<ScriptMessage> console; // active scene only, bounded per tick
+};
+// CPU costs cover the most recent tick (including all fixed substeps).
+// Lua memory and instance count describe the currently active scene.
+struct RuntimeProfile {
+    float scriptMs{}, physicsMs{};
+    std::size_t luaBytes{}, scriptCount{}, luaCalls{};
 };
 class Game {
 public:
@@ -190,6 +291,7 @@ public:
     bool reload(const Project& project,std::string& error);
     void tick(float seconds,const Pad& pad);
     const World& world() const;
+    RuntimeProfile profile() const;
     std::string error() const;
 private:
     struct Impl;

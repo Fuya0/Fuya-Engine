@@ -2,6 +2,7 @@
 #include "fuya/project.hpp"
 #include <deque>
 #include <map>
+#include <functional>
 
 namespace studio {
 using namespace fuya::studio;
@@ -27,6 +28,7 @@ public:
     std::wstring message;
     unsigned assetRevision{}, reloads{};
     Game game;
+    std::function<void(const std::wstring&,bool)> logSink;
 
     Entity* selected() {return project.find(selection);}
     bool say(std::wstring text,bool error=false);
@@ -37,6 +39,9 @@ public:
     void remove();
     void order(int direction);
     void move(Vec2 delta);
+    bool reparent(int child,int parent);
+    // Caller groups an entire drag or a numeric edit under a single mark().
+    void transform(int id,float x,float y,float w,float h,float angle);
     void bind(std::string_view name);
     bool addResource(const fs::path& file);
     bool removeResource(std::size_t index);
@@ -64,6 +69,8 @@ public:
     bool step(const Pad& input);
 private:
     std::deque<Snapshot> past_,future_;
+    unsigned consoleTicks_{},consoleLines_{};
+    void relayConsole();
     std::map<std::string,std::pair<fs::file_time_type,std::uintmax_t>> stamps_;
     Snapshot snapshot() const;
     void initDocument(const fs::path&);

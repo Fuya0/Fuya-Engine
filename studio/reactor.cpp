@@ -126,10 +126,10 @@ bool Session::demolition(const fs::path& path) {
             block(1,718,409,224,24,"承重横梁");
             block(4,642,453.5f,33,65,"左支柱");
             block(4,794,453.5f,33,65,"右支柱");
-            block(1,777,326,107,26,"防护板");
-            block(4,751,282,23,62,"散热管 A");
-            block(4,803,282,23,62,"散热管 B");
-            block(1,777,241,104,20,"顶部护栏");
+            const int plate=block(1,777,326,107,26,"防护板").id;
+            block(4,751,282,23,62,"散热管 A").parent=plate;
+            block(4,803,282,23,62,"散热管 B").parent=plate;
+            block(1,777,241,104,20,"顶部护栏").parent=plate;
             block(1,876,462,42,48,"配重箱 A");
             block(1,876,414,42,48,"配重箱 B");
         } else {
@@ -140,8 +140,8 @@ bool Session::demolition(const fs::path& path) {
             block(4,600,406,32,160,"冷凝管 A");
             block(4,724,406,32,160,"冷凝管 B");
             block(1,854,463.5f,81,45,"备用基座");
-            block(1,711,236,106,20,"顶部配重");
-            block(1,711,206,51,40,"金属箱");
+            const int counterweight=block(1,711,236,106,20,"顶部配重").id;
+            block(1,711,206,51,40,"金属箱").parent=counterweight;
         }
         ui(sc,Shape::Panel,i==1?"01    /    冷却基站":"02    /    空中熔炉",480,33,197,34,0x152538);
     }

@@ -16,7 +16,7 @@ bool validName(std::wstring_view s) {
 
 void App::refresh() {
     if(loaded!=s.assetRevision) {
-        stage.stop();stage.load(s.project);loaded=s.assetRevision;
+        stage.stop();stage.load(s.project);editStage.load(s.project);loaded=s.assetRevision;
     }
 }
 bool App::canLeave() {
@@ -27,10 +27,9 @@ bool App::canLeave() {
 }
 
 Box App::surface() const {
-    const float k=std::min(944.f/s.project.width,540.f/s.project.height)*(s.running?1:viewZoom);
+    const float k=sceneFit*viewZoom;
     const float w=k*s.project.width,h=k*s.project.height;
-    const auto offset=s.running?Vec2{}:pan;
-    return {720-w*.5f+offset.x,401-h*.5f+offset.y,w,h};
+    return {sceneArea.x+(sceneArea.w-w)*.5f+pan.x,sceneArea.y+(sceneArea.h-h)*.5f+pan.y,w,h};
 }
 Vec2 App::logical(Vec2 p) const {
     Box r=surface();
@@ -41,7 +40,7 @@ void App::changeSwitch(int i) {
     auto e=s.selected();
     if(i<Stars&&!e) return;
     s.mark();
-    if(i==Overlay) {e->ui=!e->ui;return;}
+    if(i==Overlay) {if(!e->parent&&!std::any_of(s.project.entities.begin(),s.project.entities.end(),[e](auto& t){return t.parent==e->id;}))e->ui=!e->ui;return;}
     if(i==ResetScore) {e->resetRun=!e->resetRun;return;}
     if(i==Cinematic){s.project.industrial=false;s.project.cinematic=!s.project.cinematic;if(s.project.cinematic)s.project.stars=true;return;}
     if(i==Follow){s.project.follow=!s.project.follow;return;}
@@ -111,12 +110,16 @@ void App::edit(int i) {
         s.say(L"镜头范围 1–4 倍，动画幅度不超过 3600，周期 0.1–120 秒",true);return;
     }
     s.mark();
-    if(number) *number=f; else (i==Goal?p.goal:p.lives)=int(f);
+    if(number&&i>=X&&i<=Angle){
+        Entity copy=*e;
+        float* fields[]{&copy.x,&copy.y,&copy.w,&copy.h,&copy.angle};
+        *fields[i-X]=f;s.transform(e->id,copy.x,copy.y,copy.w,copy.h,copy.angle);
+    } else if(number)*number=f;else (i==Goal?p.goal:p.lives)=int(f);
     if(i==Goal||i==Lives)p.hud=true;
     if(i==Period)stopPreview();
 }
 
-void App::stopPreview() {preview=scrub=false;previewAt=0;}
+void App::stopPreview() {record=preview=scrub=false;previewAt=0;}
 void App::seek(float x) {
     auto* e=s.selected();
     if(!e||s.running)return;
@@ -132,7 +135,7 @@ void App::seek(float x) {
     stale=true;
 }
 void App::sceneChanged() {
-    layerScroll=0;stopPreview();drag=false;
+    layerScroll=0;stopPreview();drag=false;extras.clear();collapsed.clear();treeQuery.clear();record=false;
     pan={};viewZoom=1;tool=axis=0;feedback.clear();
     auto scenes=s.orderedScenes();
     int index=0;
@@ -165,17 +168,19 @@ void App::jumpList(int field) {
     if(next!=dest){s.mark();dest=next;}
 }
 void App::play(bool restart) {
-    stopPreview();pad={};clickPending=actionPending=false;
+    stopPreview();pad={};clickPending=actionPending=gameHeld=false;extras.clear();
     stage.stop();
-    if(s.running&&!restart)s.stop();
+    if(s.running&&!restart){s.stop();revealPanel(SceneView);gameInput=false;}
     else if(validatePrograms()) {
         particleLog={};contactLog={};sampleIndex=0;
         s.play(playHere);
+        if(s.running){revealPanel(GameView);gameInput=true;}else revealPanel(Console);
         if(s.running&&s.project.industrial)s.say(L"拖住蓝色能量球向左下方拉，松手发射    ·    空格回收    ·    P 暂停    ·    F8 物理调试");
     }
 }
 void App::go(Op op,int n) {
     stale=true;
+    if(op==Op::Tab)revealPanel(n);
     if(op==Op::OverlayPhysics||op==Op::OneFrame||op==Op::Slow||op==Op::Replay||op==Op::Menu) {
         instrument(op,n);return;
     }
@@ -209,14 +214,16 @@ void App::go(Op op,int n) {
         break;
     }
     case Op::Save:s.save();break;
-    case Op::Export:if(closeScript()&&validatePrograms())s.build(home/L"FuyaPlayer.exe");break;
+    case Op::Export:
+        if(closeScript()&&validatePrograms()&&!s.build(home/L"FuyaPlayer.exe"))revealPanel(Console);
+        break;
     case Op::BuildFolder:if(!s.exported.empty())reveal(window,s.exported.parent_path());break;
     case Op::Folder:reveal(window,s.document.parent_path());break;
     case Op::Help:help(window);break;
     case Op::Play:playHere=false;play(false);break;
     case Op::PlayHere:playHere=true;play(false);break;
     case Op::Tab:
-        stopPreview();tab=n;break;
+        if(tab!=n)stopPreview();tab=n;break;
     case Op::Camera:cameraTab=n!=0;break;
     case Op::SceneSelect:if(s.selectScene(n))sceneChanged();break;
     case Op::AddScene:case Op::SceneCopy:case Op::SceneRename:{
@@ -284,7 +291,7 @@ void App::go(Op op,int n) {
     case Op::Stop:if(s.running)play(false);break;
     case Op::Undo:s.undo();sceneChanged();break;
     case Op::Redo:s.undo(true);sceneChanged();break;
-    case Op::Select:stopPreview();s.selection=n;feedback.clear();break;
+    case Op::Select:extras.clear();stopPreview();s.selection=n;feedback.clear();break;
     case Op::Delete:stopPreview();s.remove();break;
     case Op::Up:s.order(-1);break;
     case Op::Down:s.order(1);break;
@@ -345,176 +352,24 @@ void App::go(Op op,int n) {
     refresh();
 }
 
-void App::click(Vec2 p,bool twice) {
-    mouse=p;
-    for(auto it=hot.rbegin();it!=hot.rend();++it) if(it->box.hit(p)) {
-        const auto h=*it;
-        if(twice && h.op==Op::PickAsset && h.arg>=0&&h.arg<int(s.project.assets.size()) &&
-           s.project.assets[h.arg].kind==Kind::Lua) go(Op::EditScript,h.arg);
-        else if(twice && h.op==Op::Select) go(Op::Edit,Name);
-        else go(h.op,h.arg);
-        return;
-    }
-    if(!Box{241,123,958,555}.hit(p)||!surface().hit(p))return;
-    const Vec2 v=logical(p);
-    if(s.running) {
-        pad.mx=v.x;pad.my=v.y;pad.click=true;clickPending=true;clickAt=v;
-        if(s.game.world().phase!=Phase::Playing) play(true);
-        return;
-    }
-    keyDrag=resize=drag=moved=false;axis=0;
-    if(tool==3){panning=true;panBase=pan;start=p;return;}
-    if(auto* e=s.selected();e&&e->visible&&tab!=Timeline) {
-        const float scale=surface().w/s.project.width;
-        const auto r=(v-Vec2{e->x,e->y})*scale;
-        if(tool==0 && std::abs(r.y)<8 && r.x>11&&r.x<70)axis=1;
-        if(tool==0 && std::abs(r.x)<8 && r.y< -11&&r.y> -70)axis=2;
-        if(tool==1 && std::abs(length(r)-56)<12)axis=3;
-        if(axis) {
-            start=v;base={e->x,e->y};initialAngle=e->angle;drag=true;return;
-        }
-    }
-    if(auto* current=s.selected();current&&current->visible&&tab==Timeline&&current->motion==Motion::Keys) {
-        const auto sample=pose(*current,previewAt);
-        if(std::abs(v.x-sample.x)<=sample.w*.5f+5&&std::abs(v.y-sample.y)<=sample.h*.5f+5) {
-            preview=false;keyDrag=drag=true;start=v;base={sample.x,sample.y};return;
-        }
-    }
-    stopPreview();
-    if(auto e=s.selected();e&&e->visible&&length(v-Vec2{e->x+e->w/2,e->y+e->h/2})<12)
-        resize=true;
-    if(!resize) {
-        s.selection=0;
-        auto& list=s.project.entities;
-        for(bool ui:{true,false})for(auto it=list.rbegin();it!=list.rend()&&!s.selection;++it) {
-            if(!it->visible||screenSpace(*it)!=ui)continue;
-            const auto shape=pose(*it,0);
-            Vec2 r=v-Vec2{shape.x,shape.y};
-            const float rad=shape.angle*.01745329252f;
-            const float cs=std::cos(rad),sn=std::sin(rad);
-            if(std::abs(cs*r.x+sn*r.y)<=shape.w*.5f+3&&std::abs(cs*r.y-sn*r.x)<=shape.h*.5f+3) {
-                s.selection=it->id;
-                int i=int(&*it-list.data());
-                layerScroll=std::clamp(layerScroll,std::max(0,i-10),i);
-                break;
-            }
-        }
-    }
-    if(auto e=s.selected()) {
-        if(tool==1){axis=3;initialAngle=e->angle;resize=false;}
-        if(tool==2)resize=true;
-        start=v;base=resize?Vec2{e->w,e->h}:Vec2{e->x,e->y};
-        drag=true;
-    }
-}
-void App::move(Vec2 p) {
-    mouse=p;stale=true;
-    if(panning){
-        pan=panBase+p-start;
-        pan.x=std::clamp(pan.x,-surface().w*.5f,surface().w*.5f);
-        pan.y=std::clamp(pan.y,-surface().h*.5f,surface().h*.5f);
-        return;
-    }
-    if(adjust>=0){
-        const float d=p.x-scrubOrigin.x;
-        if(!moved&&std::abs(d)<3)return;
-        if(!moved){s.mark();moved=true;}
-        constexpr float increments[]={.05f,.01f,.01f,2,.1f,1,6,2,.01f,.02f,1,.01f,2,5,1,1};
-        param(adjust,initialValue+d*increments[adjust]);return;
-    }
-    const Vec2 v=logical(p);
-    pad.mx=v.x;pad.my=v.y;
-    if(scrub){seek(p.x);return;}
-    if(s.running||!drag||!s.selected())return;
-    const auto delta=v-start;
-    if(!moved&&length(delta)<1) return;
-    if(!moved){s.mark();moved=true;}
-    auto e=s.selected();
-    auto snap=[&](float n){return grid?std::round(n/16)*16:std::round(n);};
-    if(axis==3){
-        auto ang=[&](Vec2 r){return std::atan2(r.y,r.x);};
-        const auto a=initialAngle+(ang(v-base)-ang(start-base))*57.2957795f;
-        e->angle=grid?std::round(a/15)*15:std::round(a);
-    } else if(keyDrag&&e->motion==Motion::Keys) {
-        auto sample=sampleKeys(e->keys,std::clamp(previewAt/e->period,0.f,1.f));
-        sample.dx=snap(base.x+delta.x)-e->x;sample.dy=snap(base.y+delta.y)-e->y;
-        s.keyframe(sample,false,false);
-    } else if(resize) {
-        e->w=std::clamp(snap(base.x+2*delta.x),6.f,2000.f);
-        e->h=std::clamp(snap(base.y+2*delta.y),6.f,2000.f);
-    } else {
-        if(axis!=2)e->x=std::clamp(snap(base.x+delta.x),0.f,float(s.project.width));
-        if(axis!=1)e->y=std::clamp(snap(base.y+delta.y),0.f,float(s.project.height));
-    }
-}
-void App::wheel(int delta) {
-    if(!s.running&&Box{241,123,958,555}.hit(mouse))setView(viewZoom*std::pow(1.15f,float(delta)),mouse);
-    else if(mouse.x<240)layerScroll-=delta;
-    else if(mouse.y>675){
-        if(tab==Scenes)sceneScroll-=delta;
-        if(tab==Prefabs)prefabScroll-=delta;
-        if(tab==Resources)assetScroll-=delta;
-    }
-    stale=true;
-}
-void App::key(unsigned v,bool down,bool repeat) {
-    stale=true;
-    if(s.running&&(!down||GetKeyState(VK_CONTROL)>=0)) {
-        if(v=='W'||v==VK_UP)pad.up=down;
-        if(v=='S'||v==VK_DOWN)pad.down=down;
-        if(v=='A'||v==VK_LEFT)pad.left=down;
-        if(v=='D'||v==VK_RIGHT)pad.right=down;
-        if(v==VK_SPACE||v==VK_RETURN) {pad.action=down;if(down&&!repeat)actionPending=true;}
-    }
-    if(!down)return;
-    if(!repeat){
-        if(v==VK_F5){go(Op::Play);return;}
-        if(v==VK_F6&&!s.running){go(Op::PlayHere);return;}
-        if(v==VK_F8){go(Op::OverlayPhysics);return;}
-        if(v==VK_F10&&s.running){go(Op::OneFrame);return;}
-        if(!s.running&&GetKeyState(VK_CONTROL)>=0){
-            if(v=='W')go(Op::Tool,0);
-            if(v=='E')go(Op::Tool,1);
-            if(v=='R')go(Op::Tool,2);
-            if(v=='Q')go(Op::Tool,3);
-            if(v=='F')go(Op::Center,1);
-        }
-        if(v==VK_F1){go(Op::Help);return;}
-        if(v==VK_ESCAPE){go(Op::Stop);return;}
-        if(GetKeyState(VK_CONTROL)<0){
-            switch(v){
-            case 'S':go(Op::Save);return;
-            case 'B':go(Op::Export);return;
-            case 'Z':go(Op::Undo);return;
-            case 'Y':go(Op::Redo);return;
-            case 'N':go(Op::New);return;
-            case 'O':go(Op::Open);return;
-            case 'D':go(Op::Duplicate);return;
-            }
-        }
-        if(s.running) {
-            if(v=='P')go(Op::Pause);
-            if(v=='R')play(true);
-            return;
-        }
-        if(v==VK_DELETE)go(Op::Delete);
-        if(v==VK_F2)go(Op::Edit,Name);
-    }
-    if(!s.running&&s.selected()&&v>=VK_LEFT&&v<=VK_DOWN){
-        if(!repeat)s.mark();
-        s.move(Vec2{float(v==VK_RIGHT)-float(v==VK_LEFT),float(v==VK_DOWN)-float(v==VK_UP)}
-               *(GetKeyState(VK_SHIFT)<0?10.f:1.f));
-    }
-}
 void App::tick() {
+    auto before=Clock::now();
     Pad event=pad;
     if(clickPending){event.mx=clickAt.x;event.my=clickAt.y;}
     event.click|=clickPending;event.action|=actionPending;
     clickPending=actionPending=false;
+    const auto& w=s.game.world();
+    int oldScene=w.sceneId,shots=w.shots,blasts=w.detonations;
     if(s.step(event)) {
+        auto profile=s.game.profile();current.script+=profile.scriptMs;current.physics+=profile.physicsMs;current.calls+=int(profile.luaCalls);
+        const auto& next=s.game.world();
+        if(oldScene!=next.sceneId){if(auto sc=s.project.scene(next.sceneId))log("进入场景    "+sc->sceneName);clearPointer();}
+        else if(next.detonations>blasts)log(std::format("物理    引爆 {} 个目标，当前 {} 个粒子",next.detonations-blasts,next.particles.size()));
+        else if(next.shots>shots)log(std::format("弹射    第 {} 发已发射",next.shots));
         plot();
-        for(const auto& name:s.game.world().sounds)stage.play(name);
+        if(!automated)for(const auto& name:s.game.world().sounds)stage.play(name);
         stale=true;
     }
+    current.logic+=ms(before);++current.steps;
 }
 } // namespace studio

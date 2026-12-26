@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <numbers>
+#include <set>
 #include <stdexcept>
 
 namespace studio {
@@ -70,7 +71,12 @@ std::string blip() {
 }
 }
 
-bool Session::say(std::wstring s,bool error) {message=std::move(s);failed=error;return !error;}
+bool Session::say(std::wstring s,bool error) {
+    message=std::move(s);
+    failed=error;
+    if(logSink)logSink(message,failed);
+    return !error;
+}
 Snapshot Session::snapshot() const {
     const auto& p=project;
     return {p.title,p,selection,p.entry,p.scenes,p.prefabs};
@@ -96,11 +102,69 @@ void Session::undo(bool redo) {
     dirty=true;
     say(redo?L"已重做":L"已撤销");
 }
+namespace {
+std::set<int> subtree(const std::vector<Entity>& nodes,int root) {
+    std::vector<ParentLink> edges;
+    if(!hierarchyOrder(nodes,edges).empty())return {};
+    std::set<int> family{root};
+    for(auto [p,c]:edges)
+        if(family.contains(nodes[p].id))family.insert(nodes[c].id);
+    return family;
+}
+
+bool validPose(const NodePose& t) {
+    for(float x:{t.x,t.y,t.w,t.h,t.angle})if(!std::isfinite(x)||std::abs(x)>1e6f)return false;
+    return t.w>0&&t.h>0;
+}
+}
+
 int Session::nextId() const {
+    std::set<int> used;
+    for(const auto& e:project.entities)used.insert(e.id);
     int id=1;
-    while(std::any_of(project.entities.begin(),project.entities.end(),
-                      [&](const Entity& e){return id==e.id;})) ++id;
+    while(used.contains(id))++id;
     return id;
+}
+
+bool Session::reparent(int child,int parent) {
+    auto* current=project.find(child);
+    auto* owner=parent?project.find(parent):nullptr;
+    if(running||!current||(parent&&!owner))return say(L"当前场景找不到该对象或父对象",true);
+    if(current->parent==parent)return true;
+    if(owner&&screenSpace(*current)!=screenSpace(*owner))
+        return say(L"世界对象和屏幕 UI 不能互为父子",true);
+    const auto family=subtree(project.entities,child);
+    if(family.empty()||family.contains(parent))return say(L"不能将对象挂到自身或其后代",true);
+    mark();
+    current->parent=parent;
+    return say(wide(current->name)+(owner?L"  →  "+wide(owner->name):L" 已移至场景根节点"));
+}
+
+void Session::transform(int id,float x,float y,float w,float h,float angle) {
+    auto* root=project.find(id);
+    if(!root||running)return;
+    const NodePose before(*root);
+    NodePose after=before;
+    after.x=x;after.y=y;after.w=w;after.h=h;after.angle=angle;
+    if(!validPose(after)){say(L"对象尺寸和变换超出范围",true);return;}
+    auto& list=project.entities;
+    if(std::none_of(list.begin(),list.end(),[&](auto& e){return e.parent==id;})){
+        after.apply(*root);
+        return;
+    }
+    std::vector<ParentLink> edges;
+    const auto error=hierarchyOrder(list,edges);
+    if(!error.empty()){say(wide(error),true);return;}
+    // Stage all poses before applying them. An invalid scale must not leave
+    // just the first few descendants transformed.
+    std::vector<NodePose> changed(list.size());
+    changed[std::size_t(root-list.data())]=after;
+    for(auto [p,c]:edges)if(changed[p].w>0){
+        changed[c]=NodePose(list[c]);
+        inheritPose(changed[c],NodePose(list[p]),changed[p]);
+        if(!validPose(changed[c])){say(L"变换会使子对象超出有效范围",true);return;}
+    }
+    for(std::size_t i=0;i<list.size();++i)if(changed[i].w>0)changed[i].apply(list[i]);
 }
 void Session::create(Shape shape) {
     if(running) return;
@@ -117,24 +181,52 @@ void Session::create(Shape shape) {
     if(shape==Shape::Button){e.ui=true;e.text="开始游戏";e.color=0x78f3db;e.w=206;e.h=56;}
     selection=e.id;
     project.entities.push_back(std::move(e));
-    say(L"已添加"+kindName(shape)+L"  ·  拖动位置，拖右下角调整尺寸");
+    say(L"已添加"+kindName(shape)+L"  ·  可在检查器中修改变换与组件");
 }
 void Session::duplicate() {
-    auto* e=selected(); if(running||!e) return;
-    if(e->launcher){say(L"弹射器不能重复放置",true);return;}
-    if(e->rigid!=Rigid::Off&&std::count_if(project.entities.begin(),project.entities.end(),
-        [](auto& obj){return obj.rigid!=Rigid::Off;})>=256){say(L"刚体已达上限",true);return;}
+    const auto* source=selected();
+    if(running||!source)return;
+    auto& list=project.entities;
+    const auto family=subtree(list,selection);
+    if(family.empty()){say(L"层级关系无效",true);return;}
+    std::size_t total=list.size()+family.size();
+    for(const auto& scene:project.scenes)total+=scene.entities.size();
+    if(list.size()+family.size()>4096||total>16384){say(L"复制后场景或项目对象将超出上限",true);return;}
+
+    int bodies=0;
+    std::set<int> used;
+    for(const auto& e:list){
+        used.insert(e.id);
+        if(e.launcher&&family.contains(e.id)){say(L"弹射器不能重复放置",true);return;}
+        if(e.rigid!=Rigid::Off)bodies+=family.contains(e.id)?2:1;
+    }
+    if(bodies>256){say(L"复制后刚体数量将超出上限",true);return;}
+    std::map<int,int> copies;
+    int next=1;
+    for(int id:family){
+        while(used.contains(next))++next;
+        copies[id]=next++;
+    }
+    const auto dx=std::clamp(source->x+24,0.f,float(project.width))-source->x;
+    const auto dy=std::clamp(source->y+24,0.f,float(project.height))-source->y;
     mark();
-    Entity copy=*e;
-    copy.id=nextId();copy.name+=" "+std::to_string(copy.id);
-    selection=copy.id; project.entities.push_back(std::move(copy));
-    move({24,24});
+    const auto count=list.size();
+    list.reserve(count+family.size());
+    for(std::size_t i=0;i<count;++i)if(family.contains(list[i].id)){
+        Entity copy=list[i];
+        copy.id=copies.at(copy.id);
+        if(family.contains(copy.parent))copy.parent=copies.at(copy.parent);
+        copy.name+=" "+std::to_string(copy.id);
+        copy.x+=dx;copy.y+=dy;
+        list.push_back(std::move(copy));
+    }
+    selection=copies.at(selection);
+    say(L"已复制 "+std::to_wstring(family.size())+L" 个对象");
 }
 void Session::move(Vec2 delta) {
-    if(auto e=selected();e && !running) {
-        e->x=std::clamp(e->x+delta.x,0.f,float(project.width));
-        e->y=std::clamp(e->y+delta.y,0.f,float(project.height));
-    }
+    if(auto e=selected();e&&!running)
+        transform(e->id,std::clamp(e->x+delta.x,0.f,float(project.width)),
+                  std::clamp(e->y+delta.y,0.f,float(project.height)),e->w,e->h,e->angle);
 }
 void Session::order(int d) {
     auto& list=project.entities;
@@ -143,10 +235,14 @@ void Session::order(int d) {
     if(i+d>=0&&i+d<int(list.size())) {mark();std::swap(list[i],list[i+d]);}
 }
 void Session::remove() {
-    if(running||!selected()) return;
+    if(running||!selected())return;
+    const auto parent=selected()->parent;
+    const auto family=subtree(project.entities,selection);
+    if(family.empty()){say(L"层级关系无效",true);return;}
     mark();
-    std::erase_if(project.entities,[this](auto& e){return e.id==selection;});
-    selection=project.entities.empty()?0:project.entities.back().id;
+    std::erase_if(project.entities,[&](auto& e){return family.contains(e.id);});
+    selection=parent?parent:project.entities.empty()?0:project.entities.back().id;
+    say(L"已移除 "+std::to_wstring(family.size())+L" 个对象，可按 Ctrl+Z 撤销");
 }
 void Session::bind(std::string_view name) {
     if(running) return;
@@ -156,7 +252,7 @@ void Session::bind(std::string_view name) {
     auto e=selected();
     if(!e){say(L"先选择一个场景对象，再绑定资源",true);return;}
     mark();
-    if(a->kind==Kind::Image){e->image=a->name;e->shape=Shape::Sprite;e->color=0xffffff;}
+    if(a->kind==Kind::Image){e->ui=screenSpace(*e);e->image=a->name;e->shape=Shape::Sprite;e->color=0xffffff;}
     if(a->kind==Kind::Audio) e->sound=a->name;
     if(a->kind==Kind::Lua) e->script=a->name;
     say(L"已绑定  "+wide(a->name)+L"  →  "+wide(e->name));
@@ -180,7 +276,7 @@ bool Session::addResource(const fs::path& src) {
     std::string err;
     if(!importAsset(project,src,err)) return say(wide(err),true);
     dirty=true; ++assetRevision;
-    return say(L"已导入 "+src.filename().wstring()+L"，选择对象后点击资源即可绑定");
+    return say(L"已导入 "+src.filename().wstring()+L"，在资源浏览器中点击右键可绑定资源");
 }
 void Session::initDocument(const fs::path& file) {
     document=file;past_.clear();future_.clear();
@@ -218,7 +314,7 @@ bool Session::fresh(const fs::path& file,bool makeSample) {
     if(!saveProject(fresh.project,file,err)) return say(wide(err),true);
     project=std::move(fresh.project);
     initDocument(file);
-    return say(makeSample?L"按 F5 试玩，用方向键收集星核，避开红色刺球":L"点击左上方「添加对象」或工具栏图形开始创作");
+    return say(makeSample?L"按 F5 试玩，用方向键收集星核，避开红色刺球":L"从场景树添加第一个对象开始创作");
 }
 
 bool Session::newScript() {
@@ -262,6 +358,7 @@ bool Session::editScript(std::string name,std::string code,bool external) {
     }
     stamps_[name]=stamp(path);
     ++reloads;
+    if(running)relayConsole();
     return say((running?L"已热更新  ":L"已保存  ")+wide(name)+L"  ·  "+std::to_wstring(reloads));
 }
 void Session::watch() {
@@ -296,15 +393,35 @@ bool Session::play(bool fromCurrent) {
     std::string error;
     if(!game.start(project,error,fromCurrent)) return say(wide(error),true);
     running=true;paused=false;
+    consoleTicks_=consoleLines_=0;
+    relayConsole();
     return say(L"试玩中  ·  回车确认    方向键 / WASD 移动    R 重来    Esc 停止    Lua 热更新");
 }
 void Session::stop() {
     running=paused=false;
     say(L"已停止试玩，回到编辑状态");
 }
+void Session::relayConsole() {
+    if(!logSink)return;
+    for(const auto& event:game.world().console){
+        if(consoleLines_>=64){
+            if(consoleLines_==64){
+                logSink(L"[警告] Lua 输出过于频繁，已暂时省略后续消息",false);
+                ++consoleLines_;
+            }
+            break;
+        }
+        ++consoleLines_;
+        auto line=wide(event.text);
+        if(line.empty())line=L"无法显示非 UTF-8 消息";
+        logSink((event.warning?L"[警告] [Lua] ":L"[Lua] ")+line,false);
+    }
+}
 bool Session::step(const Pad& input) {
     if(!running || paused) return false;
     game.tick(1.f/120,input);
+    relayConsole();
+    if(++consoleTicks_==120)consoleTicks_=consoleLines_=0;
     if(!game.error().empty()&&!failed) say(wide(game.error()),true);
     return true;
 }
@@ -391,18 +508,20 @@ bool Session::makePrefab(std::string name) {
     while(std::any_of(lib.begin(),lib.end(),[&](auto& v){return v.id==id;}))++id;
     mark();
     Entity model=*source;
-    model.id=id;model.prefab=0;model.name=std::move(name);
+    model.id=id;model.prefab=0;model.parent=0;model.name=std::move(name);
     lib.push_back(std::move(model));
     source->prefab=id;
-    return say(L"已创建预制体，点击下方卡片可在任意场景放置实例");
+    return say(L"已创建预制体，双击资源卡片可在任意场景放置实例");
 }
 bool Session::placePrefab(int id) {
     if(running) return false;
     for(auto& v:project.prefabs) if(v.id==id) {
+        if(v.rigid!=Rigid::Off&&std::count_if(project.entities.begin(),project.entities.end(),
+           [](auto& e){return e.rigid!=Rigid::Off;})>=256)return say(L"刚体已达上限",true);
         if(v.launcher&&std::any_of(project.entities.begin(),project.entities.end(),
            [](auto& obj){return obj.launcher;}))return say(L"已存在弹射器",true);
         mark();
-        Entity item=v;item.id=nextId();item.prefab=id;
+        Entity item=v;item.id=nextId();item.prefab=id;item.parent=0;
         item.name+=" "+std::to_string(item.id);
         item.x=project.width*.5f;item.y=project.height*.5f;
         selection=item.id;
@@ -416,16 +535,37 @@ bool Session::syncPrefab(bool revert) {
     auto* source=selected();
     if(running||!source||!source->prefab)return say(L"请先选中一个预制体实例",true);
     for(auto& v:project.prefabs) if(v.id==source->prefab) {
+        const auto& model=revert?v:*source;
+        for(auto* scene:orderedScenes()){
+            int bodies=0,launchers=0;
+            bool layerChange=false;
+            auto updated=[&](const Entity& e){return revert?&e==source:e.prefab==v.id;};
+            for(const auto& e:scene->entities){
+                const auto& next=updated(e)?model:e;
+                bodies+=next.rigid!=Rigid::Off;
+                launchers+=next.launcher;
+                layerChange|=screenSpace(next)!=screenSpace(e);
+            }
+            if(bodies>256||launchers>1)return say(L"同步后将超出刚体或弹射器数量限制",true);
+            if(layerChange){
+                auto test=scene->entities;
+                for(std::size_t i=0;i<test.size();++i)if(updated(scene->entities[i])){
+                    test[i].shape=model.shape;test[i].ui=model.ui;
+                }
+                std::vector<ParentLink> edges;
+                if(!hierarchyOrder(test,edges).empty())return say(L"同步会使父子对象跨越屏幕和世界空间",true);
+            }
+        }
         mark();
         auto apply=[&](Entity& to) {
             if(to.prefab!=v.id)return;
             Entity next=v;
-            next.prefab=to.prefab;next.name=to.name;next.id=to.id;
+            next.prefab=to.prefab;next.name=to.name;next.id=to.id;next.parent=to.parent;
             next.x=to.x;next.y=to.y;next.angle=to.angle;next.visible=to.visible;
             to=std::move(next);
         };
         if(revert){apply(*source);return say(L"已还原当前实例的组件");}
-        auto next=*source;next.name=v.name;next.id=v.id;next.prefab=0;v=std::move(next);
+        auto next=*source;next.name=v.name;next.id=v.id;next.prefab=0;next.parent=0;v=std::move(next);
         for(auto& e:project.entities) apply(e);
         for(auto& scene:project.scenes) for(auto& e:scene.entities)apply(e);
         return say(L"已同步至全部场景，保留实例的位置、朝向、可见性和名称");
@@ -558,6 +698,6 @@ bool Session::adventure(const fs::path& file) {
     std::error_code ec;fs::create_directories(file.parent_path(),ec);
     if(ec||!saveProject(p,file,err))return say(L"示例保存失败  "+wide(err),true);
     project=std::move(p);initDocument(file);selection=0;
-    return say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   在下方选择场景、预制体、资源和动画");
+    return say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   可在资源浏览器中查看预制体和脚本");
 }
 } // namespace studio

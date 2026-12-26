@@ -71,17 +71,17 @@ void reveal(HWND owner,const fs::path& dir) {
 }
 void help(HWND owner) {
     MessageBoxW(owner,
-        L"裂核行动    按 F5，拖住蓝球向左下拉，松手发射。第二关再向下拉一些。\n\n"
-        L"1    Ctrl+N 新建。右键画布依次添加静态地台、弹射器和反应堆。左侧把目标设为 1。\n"
-        L"2    选中对象，在右侧“刚体”调质量、摩擦和回弹，在“特效”调粒子和材质。\n"
-        L"3    打开“材质”页，选中方块或圆球，点材质球。可用“脉冲示例”预览着色器。\n"
-        L"4    F5 从入口运行，F6 从当前场景运行。F8 显示碰撞，底部“监视”显示曲线。\n"
-        L"5    P 暂停或继续，F10 推进 1/120 秒，R 重试，Esc 返回编辑。\n\n"
-        L"滚轮缩放，中键平移。W 移动，E 旋转，R 缩放，F 聚焦选中对象。\n"
-        L"在场景页设置关卡跳转。预制体可跨场景复用，动画页可记录关键帧。\n"
-        L"资源页支持 PNG、WAV、Lua。双击脚本修改，Ctrl+S 热更新。\n\n"
-        L"Ctrl+O 打开    Ctrl+S 保存    Ctrl+Z / Y 撤销与重做    Ctrl+B 导出 EXE",
-        L"Fuya Engine   /   快速入门",MB_OK|MB_ICONINFORMATION);
+        L"工作区    拖动标签停靠到蓝色区域，或拖到主窗口外。窗口菜单找回面板。\n"
+        L"Ctrl+K 搜索命令   /   Ctrl+Shift+L 恢复布局   /   工作区 → 双视图布局\n\n"
+        L"层级    拖到另一个对象下创建父子关系，拖回场景名解除。Ctrl+点击可多选移动。\n"
+        L"场景    W 移动，E 旋转，R 缩放，Q 平移，F 聚焦。滚轮缩放，中键平移。\n"
+        L"检查器    添加、删除和编辑组件。选择场景名可调整相机、重力与胜负跳转。\n"
+        L"项目    从文件夹拖入 PNG、WAV 或 Lua。将素材拖至场景对象，双击脚本编辑。\n\n"
+        L"裂核行动    F5 运行，向左下拉动蓝球发射。第二关再向下拉一些。\n"
+        L"F6 运行当前关    F8 碰撞调试    P 暂停    F10 单步    R 重试    Esc 停止\n"
+        L"控制台    查看脚本输出、警告与错误。性能面板可冻结采样并导出 CSV。\n\n"
+        L"Ctrl+N 新建    Ctrl+O 打开    Ctrl+S 保存    Ctrl+Z / Y 撤销与重做    Ctrl+B 导出",
+        L"Fuya Engine   /   0.6   快速入门",MB_OK|MB_ICONINFORMATION);
 }
 
 struct ScriptWindow {

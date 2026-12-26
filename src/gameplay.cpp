@@ -70,6 +70,7 @@ void text(lua_State* L, const char* key, const std::string& value) {
 
 void pushEntity(lua_State* L, const Entity& e) {
     number(L, "id", e.id);
+    number(L, "parent", e.parent);
     number(L, "prefab", e.prefab);
     number(L, "target", e.target);
     boolean(L, "ui", screenSpace(e));
@@ -186,6 +187,40 @@ class Script {
         lua_call(L, argc, 1);
         return 1;
     }
+
+    // Never call the process stdout/stderr from an embedded script. Format
+    // only primitive values and type names, with bounded stack storage. No
+    // C++ owner crosses a Lua allocation that could longjmp on memory limits.
+    static int console(lua_State* L,bool warning) {
+        auto& s=script(L);
+        auto& messages=s.ctx_.world.console;
+        if(messages.size()>=16)return 0;
+        char data[768];
+        std::size_t used=0;
+        const auto append=[&](std::string_view value){
+            auto count=std::min(value.size(),sizeof(data)-used);
+            if(count<value.size())
+                while(count&&(static_cast<unsigned char>(value[count])&0xc0)==0x80)--count;
+            for(char ch:value.substr(0,count))data[used++]=ch=='\0'||ch=='\r'||ch=='\n'?' ':ch;
+        };
+        if(s.entity_)append(s.entity_->script);
+        else if(s.source_)append(s.source_->name);
+        append("  ");
+        for(int i=1;i<=lua_gettop(L)&&used<sizeof(data);++i){
+            if(i!=1)append("  ");
+            const int kind=lua_type(L,i);
+            if(kind==LUA_TSTRING||kind==LUA_TNUMBER){
+                std::size_t size{};
+                const char* str=lua_tolstring(L,i,&size);
+                if(str)append({str,size});
+            }else if(kind==LUA_TBOOLEAN)append(lua_toboolean(L,i)?"true":"false");
+            else append(lua_typename(L,kind));
+        }
+        messages.push_back({warning,std::string(data,used)});
+        return 0;
+    }
+    static int logLine(lua_State* L) {return console(L,false);}
+    static int logWarning(lua_State* L) {return console(L,true);}
 
     static int key(lua_State* L) {
         const auto& pad = script(L).ctx_.pad;
@@ -329,6 +364,8 @@ class Script {
         lua_pushcclosure(L, repeat, 1);
         lua_setfield(L, -2, "rep");
         lua_setglobal(L, "string");
+        lua_register(L, "print", logLine);
+        lua_register(L, "warn", logWarning);
         lua_register(L, "key", key);
         lua_register(L, "add_score", addScore);
         lua_register(L, "play", play);
@@ -472,7 +509,11 @@ struct Game::Impl {
     double immunity{};
     std::set<Contact> contacts;
     std::vector<Bounds> boxes;
+    std::vector<ParentLink> hierarchy;
+    std::vector<NodePose> priorPoses;
     std::vector<std::unique_ptr<Script>> scripts;
+    RuntimeProfile tickCost;
+    std::size_t scriptCount{};
     std::string diagnostic;
     std::unique_ptr<Impl> previous;
     bool active{}, scripted{}, timed{}, physical{}, challenge{};
@@ -482,6 +523,30 @@ struct Game::Impl {
     struct Input {
         bool click{}, action{}, blockClick{}, blockAction{};
     } input;
+
+    void rememberParents(bool authored=false) {
+        const auto& w=ctx.world;
+        for(auto [p,c]:hierarchy){
+            (void)c;
+            priorPoses[p]=authored?NodePose(w.entities[p]):samplePose(w.entities[p],w.time);
+        }
+    }
+
+    // Edges are parent-first, even when the scene's paint order is reversed.
+    // A dynamic body owns its world pose in play mode. Its decorative children
+    // can still follow the body's motion through impacts and rotation.
+    void followParents() {
+        auto& w=ctx.world;
+        for(auto [p,c]:hierarchy){
+            auto& child=w.entities[c];
+            if(child.rigid==Rigid::Dynamic)continue;
+            const NodePose now=samplePose(w.entities[p],w.time);
+            NodePose next(child);
+            inheritPose(next,priorPoses[p],now);
+            if(std::abs(next.x)<=1e6f&&std::abs(next.y)<=1e6f&&std::abs(next.angle)<=1e6f&&
+               next.w>0&&next.w<=1e6f&&next.h>0&&next.h<=1e6f)next.apply(child);
+        }
+    }
 
     void inherit(const Impl& source) {
         auto& world = ctx.world;
@@ -549,6 +614,15 @@ struct Game::Impl {
         timed |= challenge;
         rigid::initialize(ctx.physics, ctx.world);
         if (old) inherit(*old);
+        error=hierarchyOrder(scene.entities,hierarchy);
+        if(!error.empty())return false;
+        if(!hierarchy.empty()){
+            priorPoses.resize(scene.entities.size());
+            if(!old){
+                rememberParents(true);
+                followParents();
+            }
+        }
         if (carry) {
             ctx.previousScore = ctx.world.totalScore = carry->totalScore;
             ctx.world.totalTime = carry->totalTime;
@@ -566,6 +640,7 @@ struct Game::Impl {
                 return false;
             }
             scripted = true;
+            ++scriptCount;
             scripts[i] = std::make_unique<Script>(ctx);
             if (!scripts[i]->compile(*asset, error)) {
                 error = e.script + ": " + error;
@@ -579,7 +654,14 @@ struct Game::Impl {
     bool run(std::size_t index, const Entity* other = nullptr) {
         auto& vm = scripts[index];
         auto& self = ctx.world.entities[index];
-        if (!vm || vm->call(self, other, diagnostic)) return true;
+        if (!vm) return true;
+        const auto started = std::chrono::steady_clock::now();
+        const bool ok = vm->call(self, other, diagnostic);
+        tickCost.scriptMs += std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        ++tickCost.luaCalls;
+        if (ok) return true;
+        --scriptCount;
         diagnostic = self.script + ": " + diagnostic;
         vm.reset(); // A failing update cannot repeatedly stall future frames.
         return false;
@@ -608,6 +690,7 @@ struct Game::Impl {
         ctx.cursor = toWorld({pad.mx, pad.my}, center, ctx.scene->zoom, ctx.width, ctx.height);
         ctx.dt = seconds;
         ctx.budget = sceneInstructions;
+        rememberParents();
         world.time += seconds;
         if (timed) world.totalTime += seconds;
         immunity = std::max(0., immunity - seconds);
@@ -618,12 +701,17 @@ struct Game::Impl {
             if (e.visible && e.rigid == Rigid::Off && !screenSpace(e)) move(e, ctx);
         }
 
+        followParents();
         std::set<Contact> now;
         bool outOfShots = false;
         if (physical || !ctx.physics.pending.empty() || !ctx.physics.fuses.empty() ||
             !world.particles.empty() || world.shake > 0) {
+            rememberParents();
+            const auto started = std::chrono::steady_clock::now();
             auto result = rigid::advance(ctx.physics, world, *ctx.scene, ctx.width, ctx.height,
                                          pad, ctx.cursor, seconds);
+            tickCost.physicsMs += std::chrono::duration<float, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
             if (result.points) ctx.add(result.points);
             outOfShots = result.outOfShots;
             for (auto [i, j] : result.touching) {
@@ -637,7 +725,9 @@ struct Game::Impl {
                     if (b.control) touch(a);
                 }
             }
+            followParents();
         }
+        if(scripted)rememberParents();
         // Sample a pose once per collider, not once for every candidate pair.
         for (std::size_t i = 0; i < entities.size(); ++i)
             if (solid(entities[i])) boxes[i] = bounds(entities[i], world.time);
@@ -661,6 +751,7 @@ struct Game::Impl {
                 if (!a.visible) break;
             }
         }
+        if(scripted)followParents();
         contacts.swap(now);
         if (world.phase == Phase::Playing) {
             if (initialLives > 0 && world.lives <= 0) world.phase = Phase::Lost;
@@ -752,6 +843,12 @@ struct Game::Impl {
                 error = scene->sceneName + ": invalid scene, zoom or destination";
                 return {};
             }
+            std::vector<ParentLink> order;
+            error=hierarchyOrder(scene->entities,order);
+            if(!error.empty()){
+                error=scene->sceneName+": "+error;
+                return {};
+            }
             std::size_t bodies = 0, launchers = 0;
             for (const auto& e : scene->entities) if (!screenSpace(e)) {
                 if (e.rigid != Rigid::Off) ++bodies;
@@ -788,10 +885,16 @@ struct Game::Impl {
         const auto* scene = ctx.project->scene(target);
         if (!scene || !next->prepare(ctx.project, *scene, nullptr, reset ? nullptr : &ctx.world,
                                      source->diagnostic)) return;
+        next->tickCost = source->tickCost;
         next->input = source->input;
         next->input.blockClick = next->input.click;
         next->input.blockAction = next->input.action;
         next->ctx.world.sounds = std::move(ctx.world.sounds);
+        for(auto& line:next->ctx.world.console){
+            if(ctx.world.console.size()>=16)break;
+            ctx.world.console.push_back(std::move(line));
+        }
+        next->ctx.world.console=std::move(ctx.world.console);
         source = std::move(next);
     }
 
@@ -809,8 +912,10 @@ struct Game::Impl {
         if (!live->previous) return false;
         auto previous = std::move(live->previous);
         previous->inherit(*live);
+        previous->tickCost = live->tickCost;
         previous->diagnostic = live->diagnostic;
         previous->ctx.world.sounds = saved.sounds;
+        previous->ctx.world.console = saved.console;
         live = std::move(previous);
         if (live->step(seconds, pad)) return true;
         live->ctx.world = saved;
@@ -823,6 +928,12 @@ struct Game::Impl {
 Game::Game() : impl_(std::make_unique<Impl>()) {}
 Game::~Game() = default;
 const World& Game::world() const { return impl_->ctx.world; }
+RuntimeProfile Game::profile() const {
+    auto result = impl_->tickCost;
+    result.luaBytes = impl_->ctx.bytes;
+    result.scriptCount = impl_->scriptCount;
+    return result;
+}
 std::string Game::error() const { return impl_->diagnostic; }
 
 bool Game::start(const Project& project, std::string& error, bool fromCurrent) {
@@ -843,7 +954,9 @@ bool Game::reload(const Project& project, std::string& error) {
 }
 
 void Game::tick(float seconds, const Pad& pad) {
+    impl_->tickCost = {};
     impl_->ctx.world.sounds.clear();
+    impl_->ctx.world.console.clear();
     if (!impl_->active || world().phase != Phase::Playing || !std::isfinite(seconds) || seconds <= 0)
         return;
     if (const auto* button = impl_->button(pad)) {

@@ -350,6 +350,13 @@ struct Surface {
     UINT flags{};
     bool software{};
     bool lost{};
+    struct Layer {
+        UINT width{}, height{};
+        ComPtr<ID2D1Bitmap1> target;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    std::map<unsigned,Layer> layers;
+    ComPtr<ID3D11RenderTargetView> screen;
     Materials materials;
     Textures textures;
     Paths paths;
@@ -423,6 +430,7 @@ struct Surface {
         if (w == width && h == height) return;
         // DXGI requires every previous back-buffer reference to be released.
         painter->SetTarget(nullptr);
+        screen.Reset();
         immediate->ClearState();
         immediate->Flush();
         check(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, flags), "DXGI ResizeBuffers");
@@ -781,6 +789,63 @@ bool Canvas::material(float x,float y,float w,float h,unsigned shader,unsigned r
         if(deviceLost(error.code))f.lost=true;
         return false;
     }
+}
+
+void* Canvas::device() const {
+    return impl_->surface ? impl_->surface->device.Get() : nullptr;
+}
+
+void* Canvas::renderLayer(unsigned slot, unsigned width, unsigned height, Color clear,
+                          const std::function<void()>& draw) {
+    auto& f=impl_->frame();
+    if(!width||!height||width>8192||height>8192||slot>300)
+        throw std::invalid_argument("Invalid render layer size or slot");
+    auto& layer=f.layers[slot];
+    if(width!=layer.width||height!=layer.height) {
+        Surface::Layer next;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=width;desc.Height=height;desc.ArraySize=desc.MipLevels=desc.SampleDesc.Count=1;
+        desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> texture;
+        check(f.device->CreateTexture2D(&desc,nullptr,&texture),"Create viewport texture");
+        check(f.device->CreateShaderResourceView(texture.Get(),nullptr,&next.srv),"Create viewport SRV");
+        ComPtr<IDXGISurface> surface;
+        check(texture.As(&surface),"Query viewport surface");
+        auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET|D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(desc.Format,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
+        check(f.painter->CreateBitmapFromDxgiSurface(surface.Get(),&props,&next.target),"Bind viewport");
+        next.width=width;next.height=height;
+        layer=std::move(next);
+    }
+    auto* dc=f.painter.Get();
+    ComPtr<ID2D1Image> previous;
+    dc->GetTarget(&previous);
+    D2D1_MATRIX_3X2_F transform;
+    dc->GetTransform(&transform);
+    dc->SetTarget(layer.target.Get());
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    dc->Clear(rgba(clear));
+    draw();
+    dc->SetTarget(previous.Get());
+    dc->SetTransform(transform);
+    return layer.srv.Get();
+}
+
+void Canvas::overlay(const std::function<void()>& draw) {
+    auto& f=impl_->frame();
+    // Finish Direct2D work before sampling the previews on this same device.
+    check(f.painter->EndDraw(),"Flush editor layers");
+    if(!f.screen){
+        ComPtr<ID3D11Texture2D> back;
+        check(f.chain->GetBuffer(0,IID_PPV_ARGS(&back)),"Get editor backbuffer");
+        check(f.device->CreateRenderTargetView(back.Get(),nullptr,&f.screen),"Create editor RTV");
+    }
+    ID3D11RenderTargetView* target=f.screen.Get();
+    f.immediate->OMSetRenderTargets(1,&target,nullptr);
+    draw();
+    f.immediate->OMSetRenderTargets(0,nullptr,nullptr);
+    f.painter->BeginDraw();
 }
 
 void Canvas::savePng(std::wstring_view path) {

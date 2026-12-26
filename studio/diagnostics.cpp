@@ -1,0 +1,453 @@
+#include "editor.hpp"
+#include <psapi.h>
+#include <imgui.h>
+#include <misc/cpp/imgui_stdlib.h>
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <fstream>
+#include <unordered_map>
+#include <span>
+
+namespace studio {
+namespace {
+namespace ui=ImGui;
+constexpr size_t historyLimit=360,logLimit=1024;
+constexpr ImU32 blue=IM_COL32(87,164,255,255),mint=IM_COL32(82,220,187,255);
+constexpr ImU32 amber=IM_COL32(254,187,89,255),purple=IM_COL32(192,151,255,255);
+constexpr ImU32 textColor=IM_COL32(216,225,238,255),muted=IM_COL32(146,163,184,255);
+constexpr ImU32 stroke=IM_COL32(46,55,69,255),bg=IM_COL32(17,22,30,255);
+constexpr ImU32 severity[]{blue,amber,IM_COL32(255,119,117,255)};
+constexpr const char* labels[]{"消息","警告","错误"};
+
+void clipped(ImVec2 p,float width,ImU32 color,const std::string& text) {
+    if(width<=2)return;
+    auto* draw=ui::GetWindowDrawList();
+    draw->PushClipRect(p,{p.x+width,p.y+ui::GetFontSize()+3},true);
+    draw->AddText(p,color,text.c_str());
+    draw->PopClipRect();
+}
+
+struct LogRow {int index,count;};
+bool contains(std::string_view text,std::string_view needle) {
+    const auto fold=[](char c){return c>='A'&&c<='Z'?c+32:int(c);};
+    return needle.empty()||std::search(text.begin(),text.end(),needle.begin(),needle.end(),
+        [&](char a,char b){return fold(a)==fold(b);})!=text.end();
+}
+
+// Retain every timestamp. Collapse matching entries only in the view, with
+// the newest occurrence carrying the detail selection and repeat count.
+std::vector<LogRow> filtered(const App& app) {
+    std::vector<LogRow> rows;
+    std::unordered_map<std::string_view,size_t> seen[3];
+    for(int index=int(app.messages.size())-1;index>=0;--index){
+        const auto& m=app.messages[index];
+        if(!app.showLog[m.level]||(!contains(m.text,app.logQuery)&&!contains(m.time,app.logQuery)))continue;
+        if(app.mergeLog){
+            auto [pos,inserted]=seen[m.level].try_emplace(m.text,rows.size());
+            if(!inserted){
+                rows[pos->second].count+=m.count;
+                continue;
+            }
+        }
+        rows.push_back({index,m.count});
+    }
+    std::reverse(rows.begin(),rows.end());
+    return rows;
+}
+
+std::string lineFor(const LogEntry& msg,int count) {
+    auto line=std::format("[{}] [{}] {}",msg.time,labels[msg.level],msg.text);
+    if(count>1)line+=std::format("   ×{}",count);
+    return line;
+}
+
+void logItem(App& app,LogRow row) {
+    const auto& msg=app.messages[row.index];
+    ui::PushID(row.index);
+    float width=std::max(1.f,ui::GetContentRegionAvail().x);
+    float height=ui::GetFontSize()+8;
+    bool selected=app.logChoice==row.index;
+    auto p=ui::GetCursorScreenPos();
+    if(ui::Selectable("##line",selected,ImGuiSelectableFlags_None,{width,height}))
+        app.logChoice=selected?-1:row.index;
+    auto draw=ui::GetWindowDrawList();
+    const auto color=severity[msg.level];
+    draw->AddCircleFilled({p.x+7,p.y+height*.5f},3.5f,color);
+    const float font=ui::GetFontSize();
+    float offset=18,right=p.x+width-4;
+    if(width>=215){
+        draw->AddText({p.x+offset,p.y+4},muted,msg.time.c_str());
+        offset+=ui::CalcTextSize(msg.time.c_str()).x+9;
+    }
+    if(row.count>1){
+        auto badge="×"+std::to_string(row.count);
+        right-=ui::CalcTextSize(badge.c_str()).x;
+        draw->AddText({right,p.y+4},color,badge.c_str());
+        right-=6;
+    }
+    auto end=msg.text.find_first_of("\r\n");
+    clipped({p.x+offset,p.y+4},right-p.x-offset,msg.level?color:textColor,msg.text.substr(0,end));
+    if(ui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)&&ui::BeginTooltip()){
+        ui::PushTextWrapPos(font*31);
+        ui::TextUnformatted(msg.text.c_str());
+        ui::PopTextWrapPos();
+        ui::EndTooltip();
+    }
+    if(ui::BeginPopupContextItem("##options")){
+        if(ui::MenuItem("复制消息"))ui::SetClipboardText(msg.text.c_str());
+        if(ui::MenuItem("复制完整记录"))ui::SetClipboardText(lineFor(msg,row.count).c_str());
+        if(ui::MenuItem("查看详情"))app.logChoice=row.index;
+        ui::EndPopup();
+    }
+    ui::PopID();
+}
+
+void saveHistory(App& app) {
+    if(app.samples.empty()||app.workspace.empty())return;
+    try{
+        SYSTEMTIME now{};GetLocalTime(&now);
+        auto name=std::format(L"profile-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.csv",
+            now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds);
+        const auto path=app.workspace/name;
+        if(fs::exists(path)){app.log("同名采样文件已存在，请重试",1);return;}
+        std::ofstream csv;
+        csv.exceptions(std::ios::failbit|std::ios::badbit);
+        csv.open(path,std::ios::binary);
+        csv<<"frame,interval_ms,logic_cpu_ms,views_cpu_ms,ui_cpu_ms,working_set_mib,steps,contacts,particles,ui_triangles,physics_cpu_ms,lua_cpu_ms,lua_calls,lua_instances,lua_heap_bytes\r\n";
+        int frame{};
+        for(const auto& v:app.samples)csv<<std::format("{},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{},{},{},{},{:.5f},{:.5f},{},{},{}\r\n",
+            ++frame,v.frame,v.logic,v.views,v.render,v.resident,v.steps,int(v.contacts),int(v.particles),v.triangles,
+            v.physics,v.script,v.calls,v.scripts,v.luaBytes);
+        csv.close();
+        app.s.say(L"已导出帧采样  "+path.wstring());
+    }catch(const std::exception&){
+        app.s.say(L"采样导出失败，请检查工作区写入权限",true);
+    }
+}
+
+struct Summary {
+    float average{},peak{},p95{};
+    explicit Summary(const std::deque<Sample>& data) {
+        std::array<float,historyLimit> times{};
+        int i{};
+        for(auto& v:data){
+            times[i++]=v.frame;
+            average+=v.frame;
+            peak=std::max(peak,v.frame);
+        }
+        if(i){
+            average/=i;
+            auto k=times.begin()+(i*95-1)/100;
+            std::nth_element(times.begin(),k,times.begin()+i);
+            p95=*k;
+        }
+    }
+};
+
+void metricRow(const Summary& stat,const Sample& v) {
+    auto p=ui::GetCursorScreenPos();
+    float w=std::max(1.f,ui::GetContentRegionAvail().x);
+    float h=ui::GetFontSize()+5;
+    ui::Dummy({w,h});
+    const int n=w>=338?4:w>=245?3:2;
+    const float step=std::floor(w/n);
+    const std::string cells[]{
+        std::format("{:.0f} FPS",1000/std::max(.001f,stat.average)),
+        std::format("{:.2f} ms",v.frame),
+        std::format("P95 {:.1f}",stat.p95),
+        std::format("{:.0f} MiB",v.resident)};
+    for(int i=0;i<n;++i){
+        clipped({p.x+step*i+2,p.y+2},step-4,i==0?mint:i==1?blue:textColor,cells[i]);
+    }
+    if(ui::IsItemHovered()){
+        ui::SetTooltip("帧率由采样区间平均帧间距计算\n当前帧 %.3f ms   ·   平均 %.3f ms\nP95 帧时 %.3f ms   ·   最大 %.3f ms\n编辑器工作集 %.2f MiB",
+            v.frame,stat.average,stat.p95,stat.peak,v.resident);
+    }
+}
+
+struct Series {
+    const char* name;
+    float Sample::* field;
+    ImU32 color;
+};
+constexpr Series series[]{
+    {"帧时",&Sample::frame,blue},{"逻辑",&Sample::logic,mint},
+    {"视口",&Sample::views,amber},{"界面",&Sample::render,purple}
+};
+
+constexpr Series simulation[]{
+    {"逻辑",&Sample::logic,blue},{"刚体",&Sample::physics,mint},{"Lua",&Sample::script,amber}
+};
+constexpr Series actors[]{
+    {"活跃粒子",&Sample::particles,blue},{"接触点",&Sample::contacts,mint}
+};
+std::span<const Series> traces(int mode) {
+    if(mode==1)return simulation;
+    if(mode==2)return actors;
+    return series;
+}
+void frameTip(const Sample& v,int index) {
+    if(!ui::BeginTooltip())return;
+    ui::Text("第 %d 帧    ·    %.2f MiB",index+1,v.resident);
+    ui::Separator();
+    for(const auto& s:series)
+        ui::TextColored(ui::ColorConvertU32ToFloat4(s.color),"%s   %.3f ms",s.name,v.*(s.field));
+    ui::Separator();
+    ui::Text("刚体 %.3f ms    Lua %.3f ms",v.physics,v.script);
+    ui::Text("Lua 实例 %d    调用 %d    堆 %.2f KiB",v.scripts,v.calls,float(v.luaBytes)/1024);
+    ui::Text("物理步 %d    接触点 %d    粒子 %d",v.steps,int(v.contacts),int(v.particles));
+    ui::Text("界面三角形 %d",v.triangles);
+    ui::TextDisabled("逻辑、视口与界面均为 CPU 耗时");
+    ui::TextDisabled("单击冻结，拖动查看历史帧");
+    ui::EndTooltip();
+}
+
+int graph(App& app,float height,const Summary& stat,int mode) {
+    const auto& data=app.samples;
+    const int n=int(data.size());
+    const float width=std::max(2.f,ui::GetContentRegionAvail().x);
+    auto* draw=ui::GetWindowDrawList();
+    const auto p=ui::GetCursorScreenPos();
+    const ImVec2 end{p.x+width,p.y+height};
+    ui::InvisibleButton("##trace",{width,height});
+    draw->AddRectFilled(p,end,bg,4);
+    draw->PushClipRect(p,end,true);
+    const float right=end.x-3,left=p.x+2,base=end.y-4;
+    const float plot=std::max(1.f,right-left);
+    const auto fields=traces(mode);
+    const auto first=fields.front().field;
+    float ceiling=std::max(20.f,std::ceil(stat.p95/4.f)*5.f);
+    if(mode){
+        ceiling=mode==1?.05f:1.f;
+        for(const auto& v:data)for(const auto& f:fields)
+            ceiling=std::max(ceiling,v.*(f.field)*1.12f);
+    }
+    auto x=[&](int i){return right-(n-1-i)*plot/std::max(n-1,1);};
+    auto y=[&](float value){return base-std::clamp(value/ceiling,0.f,1.f)*(height-8);};
+    for(int i=1;i<4;++i){
+        float at=p.y+height*i*.25f;
+        draw->AddLine({left,at},{right,at},stroke);
+    }
+    for(int i=1;i<8;++i){
+        float at=left+plot*i/8;
+        draw->AddLine({at,p.y},{at,base},IM_COL32(33,42,54,255));
+    }
+    // 60 Hz target and a shaded interval curve. Outliers are marked rather
+    // than flattening the rest of the history after a modal dialog or resize.
+    const float target=y(1000.f/60);
+    if(mode==0&&target<base-5)for(float at=left;at<right;at+=8)
+        draw->AddLine({at,target},{at+4,target},IM_COL32(124,153,180,100));
+    std::array<ImVec2,historyLimit> points{};
+    for(auto& s:fields){
+        for(int i=0;i<n;++i){
+            points[i]={x(i),y(data[i].*(s.field))};
+            if(s.field==first){
+                if(data[i].*first>ceiling)draw->AddCircleFilled(points[i],2,amber);
+                if(i&&points[i].y<base&&points[i-1].y<base)
+                    draw->AddQuadFilled(points[i-1],points[i],{x(i),base},{x(i-1),base},IM_COL32(64,134,236,29));
+            }
+        }
+        if(n>1)draw->AddPolyline(points.data(),n,s.color,ImDrawFlags_None,s.field==first?1.7f:1.35f);
+    }
+    int index=app.sampleSel>=0&&app.sampleSel<n?app.sampleSel:n-1;
+    const bool mouse=ui::IsItemHovered()||ui::IsItemActive();
+    if(mouse){
+        ui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        index=std::clamp(int(std::lround((ui::GetIO().MousePos.x-left)*(n-1)/plot)),0,n-1);
+        if(ui::IsItemActive()||ui::IsItemClicked()){
+            app.collect=false;
+            app.sampleSel=index;
+        }
+    }
+    if(mouse||!app.collect)draw->AddLine({x(index),p.y},{x(index),base},muted);
+    draw->AddCircleFilled({x(index),y(data[index].*first)},3,blue);
+    draw->PopClipRect();
+    if(mouse)frameTip(data[index],index);
+    return index;
+}
+void legend(const Sample& v,int mode) {
+    auto p=ui::GetCursorScreenPos();
+    float width=std::max(1.f,ui::GetContentRegionAvail().x);
+    const float h=ui::GetFontSize()+2;
+    ui::Dummy({width,h});
+    auto fields=traces(mode);
+    const float step=width/float(fields.size());
+    for(int i=0;i<int(fields.size());++i){
+        const auto& s=fields[i];
+        const float x=p.x+step*i;
+        ui::GetWindowDrawList()->AddCircleFilled({x+6,p.y+h*.5f},3,s.color);
+        std::string label=s.name;
+        if(mode==2)label+=std::format(" {}",int(v.*(s.field)));
+        else if(step>=107)label+=std::format(" {:.2f}",v.*(s.field));
+        clipped({x+14,p.y},step-15,muted,label);
+    }
+    ui::SetItemTooltip("%s",mode==2?"当前帧对象数":mode==1?"逻辑 CPU 耗时包含刚体与 Lua":"毫秒    ·    视口和界面记录 CPU 提交耗时");
+}
+} // namespace
+
+void App::log(std::string text,int level) {
+    if(text.empty())return;
+    // Keep the console bounded even if a Lua error carries a large source string.
+    if(text.size()>8192){
+        size_t n=8192;
+        while(n&&(static_cast<unsigned char>(text[n])&0xc0u)==0x80u)--n;
+        text.resize(n);text+="…";
+    }
+    SYSTEMTIME now{};GetLocalTime(&now);
+    auto stamp=std::format("{:02}:{:02}:{:02}",now.wHour,now.wMinute,now.wSecond);
+    messages.push_back({std::move(stamp),std::move(text),std::clamp(level,0,2)});
+    if(messages.size()>logLimit){
+        messages.pop_front();
+        if(logChoice>=0)--logChoice;
+    }
+    ++logSerial;
+}
+
+void App::console() {
+    const float width=ui::GetContentRegionAvail().x;
+    ui::PushStyleVar(ImGuiStyleVar_FramePadding,{6,3});
+    ui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{5,4});
+    int levels[3]{};
+    for(const auto& e:messages)levels[e.level]+=e.count;
+    for(int i=0;i<3;++i){
+        if(i)ui::SameLine();
+        auto name=std::format("{} {}",labels[i],levels[i]);
+        ui::PushStyleColor(ImGuiCol_Text,showLog[i]?severity[i]:muted);
+        if(!showLog[i])ui::PushStyleColor(ImGuiCol_Button,bg);
+        const bool toggle=ui::Button(name.c_str());
+        ui::PopStyleColor(showLog[i]?1:2);
+        if(toggle)showLog[i]=!showLog[i];
+    }
+    if(width>=285)ui::SameLine();
+    if(ui::Button("选项"))ui::OpenPopup("##logs");
+    if(ui::BeginPopup("##logs")){
+        if(ui::MenuItem("跟随最新消息",nullptr,&pinLog))logLast=-1;
+        ui::MenuItem("合并同类消息",nullptr,&mergeLog);
+        ui::MenuItem("详情自动换行",nullptr,&wrapLog);
+        ui::EndPopup();
+    }
+    const bool wideBar=width>=570;
+    if(wideBar)ui::SameLine();
+    ui::SetNextItemWidth(std::max(45.f,ui::GetContentRegionAvail().x-118));
+    ui::InputTextWithHint("##q","过滤消息或时间",&logQuery,ImGuiInputTextFlags_EscapeClearsAll);
+    auto rows=filtered(*this);
+    ui::SameLine();
+    if(ui::Button("复制")){
+        std::string clipboard;
+        for(auto row:rows)clipboard+=lineFor(messages[row.index],row.count)+"\n";
+        ui::SetClipboardText(clipboard.c_str());
+    }
+    ui::SetItemTooltip("复制当前筛选的全部记录");
+    ui::SameLine();
+    if(ui::Button("清空")){
+        messages.clear();rows.clear();logChoice=-1;
+    }
+    ui::PopStyleVar(2);
+    const bool details=logChoice>=0&&std::any_of(rows.begin(),rows.end(),[&](auto& r){return r.index==logChoice;});
+    const float available=ui::GetContentRegionAvail().y;
+    const float reserve=details&&available>88?std::clamp(available*.45f,44.f,118.f):0;
+    if(ui::BeginChild("##records",{0,-reserve})){
+        if(rows.empty())ui::TextDisabled("%s",messages.empty()?"等待运行或编辑消息":"没有匹配的消息");
+        if(ui::IsWindowHovered()&&ui::GetIO().MouseWheel>0)pinLog=false;
+        ui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{2,1});
+        ImGuiListClipper clip;
+        clip.Begin(int(rows.size()),ui::GetFontSize()+9);
+        while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i)logItem(*this,rows[i]);
+        ui::PopStyleVar();
+        if(pinLog&&logLast!=logSerial)ui::SetScrollHereY(1);
+        logLast=logSerial;
+    }
+    ui::EndChild();
+    if(reserve&&logChoice>=0&&logChoice<int(messages.size())){
+        if(ui::BeginChild("##detail",{0,0},ImGuiChildFlags_Borders,
+                wrapLog?ImGuiWindowFlags_None:ImGuiWindowFlags_HorizontalScrollbar)){
+            if(wrapLog)ui::PushTextWrapPos(0);
+            ui::TextUnformatted(messages[logChoice].text.c_str());
+            if(wrapLog)ui::PopTextWrapPos();
+        }
+        ui::EndChild();
+    }
+}
+
+void App::sample() {
+    const auto now=Clock::now();
+    if(current.frame<=0)current.frame=std::chrono::duration<float,std::milli>(now-sampleTime).count();
+    sampleTime=now;
+    if(collect&&current.frame>0){
+        PROCESS_MEMORY_COUNTERS mem{};
+        mem.cb=sizeof(mem);
+        if(K32GetProcessMemoryInfo(GetCurrentProcess(),&mem,sizeof(mem)))
+            current.resident=float(mem.WorkingSetSize)/1048576.f;
+        if(s.running){
+            const auto profile=s.game.profile();
+            current.scripts=int(profile.scriptCount);
+            current.luaBytes=profile.luaBytes;
+            current.contacts=float(s.game.world().contacts.size());
+            current.particles=float(s.game.world().particles.size());
+        }
+        if(samples.size()==historyLimit)samples.pop_front();
+        samples.push_back(current);
+        sampleSel=-1;
+    }
+    current={};
+}
+
+void App::profiler() {
+    const float width=ui::GetContentRegionAvail().x;
+    const float font=ui::GetFontSize();
+    ui::PushStyleVar(ImGuiStyleVar_FramePadding,{7,3});
+    ui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{5,4});
+    ui::PushStyleColor(ImGuiCol_Text,collect?mint:amber);
+    if(ui::Button(collect?"暂停采样":"继续采样")){
+        collect=!collect;
+        sampleSel=collect?-1:int(samples.size())-1;
+    }
+    ui::PopStyleColor();
+    ui::SameLine();
+    if(ui::Button("清空")){
+        samples.clear();sampleSel=-1;
+    }
+    ui::SameLine();
+    ui::BeginDisabled(samples.empty());
+    if(ui::Button(width>=295?"导出 CSV":"导出"))saveHistory(*this);
+    ui::SetItemTooltip("将当前帧数据保存到工作区目录");
+    ui::EndDisabled();
+    const auto key=ui::GetID("##trace-mode");
+    int mode=ui::GetStateStorage()->GetInt(key);
+    if(width>322){
+        ui::SameLine();
+        ui::SetNextItemWidth(100.f);
+        if(ui::Combo("##metric",&mode,"帧耗时\0物理 Lua\0粒子碰撞\0"))
+            ui::GetStateStorage()->SetInt(key,mode);
+    }
+    if(width>=455){
+        ui::SameLine();
+        ui::AlignTextToFramePadding();
+        ui::TextDisabled("%zu / %zu 帧",samples.size(),historyLimit);
+    }
+    if(samples.empty())ui::TextDisabled("%s",collect?"等待第一帧":"采样已暂停");
+    else{
+        const Summary stat(samples);
+        int selected=sampleSel>=0&&sampleSel<int(samples.size())?sampleSel:int(samples.size())-1;
+        metricRow(stat,samples[selected]);
+        const auto room=ui::GetContentRegionAvail().y;
+        const bool footer=room>2*font+61&&width>=272;
+        const float chart=std::max(46.f,room-(font+7)-(footer?font+8:0));
+        const int num=graph(*this,chart,stat,mode);
+        const auto& v=samples[num];
+        legend(v,mode);
+        if(footer){
+            const auto stats=mode==1?
+                std::format("Lua    实例 {}    调用 {}    堆 {:.1f} KiB",v.scripts,v.calls,float(v.luaBytes)/1024):
+                std::format("接触点 {}    粒子 {}    步数 {}    UI {:.1f}k",
+                int(v.contacts),int(v.particles),v.steps,float(v.triangles)/1000);
+            clipped(ui::GetCursorScreenPos(),width,muted,stats);
+            ui::Dummy({width,font+1});
+            if(ui::IsItemHovered())frameTip(v,num);
+        }
+    }
+    ui::PopStyleVar(2);
+}
+} // namespace studio

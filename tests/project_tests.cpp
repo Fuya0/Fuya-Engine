@@ -115,7 +115,7 @@ void legacy(const fs::path& root) {
           p.entities.size() == 1 && p.entities[0].shape == Shape::Gem && p.entities[0].pickup &&
           p.entities[0].angle == -22 && p.entities[0].motion == Motion::None && !p.entities[0].ui,
           "read 0.3 document with sensible defaults");
-    check(saveProject(p, path, error) && read(path).at(4) == 3, "upgrade 0.3 on save");
+    check(saveProject(p, path, error) && read(path).at(4) == 4, "upgrade 0.3 on save");
     Project restored;
     check(loadProject(restored, path, error) && restored.find(42) &&
           restored.find(42)->name == "gem" && restored.goal == 2, "reopen upgraded document");
@@ -132,7 +132,27 @@ void legacy(const fs::path& root) {
     write(v2,doc);
     check(loadProject(restored,v2,error)&&restored.sceneId==4&&restored.cinematic&&
           !restored.industrial&&restored.acceleration==760&&restored.ammo==0,"read 0.4 scene");
-    check(saveProject(restored,v2,error)&&read(v2).at(4)==3,"upgrade 0.4");
+    check(saveProject(restored,v2,error)&&read(v2).at(4)==4,"upgrade 0.4");
+    // Reuse the hand-authored 0.4 header and a 0.3 gem record, then
+    // append the enum/float fields added by 0.4 and 0.5.
+    doc[4]=3;
+    doc.resize(doc.size()-8);
+    auto real=[&](float f){number(std::bit_cast<unsigned>(f));};
+    number(1);real(810);number(9);number(1);
+    doc+=old.substr(47,old.size()-47-4);
+    for(int v:{0,0,0,0,0})number(v);
+    real(12);real(2);number(2);
+    real(1);real(.55f);real(.24f);real(0);
+    number(0);number(0);real(10);real(200);real(800);real(100);
+    number(2);real(.3f);real(1);number(0);
+    number(1);number(76);real(15);real(1);real(300);number(0xff8844);
+    number(0);
+    const auto v3=root/"legacy05.fuya";
+    write(v3,doc);
+    check(loadProject(restored,v3,error)&&restored.entities.size()==1&&restored.find(42)&&
+          restored.find(42)->parent==0&&restored.find(42)->rigid==Rigid::Dynamic&&
+          restored.find(42)->surface==Surface::Plasma&&restored.ammo==9,"read 0.5 physics scene");
+    check(saveProject(restored,v3,error)&&read(v3).at(4)==4,"upgrade 0.5");
     doc=old;
 
     // Exercise replacement of a previous export without running legacy code.
@@ -172,6 +192,8 @@ void addScenes(Project& p) {
     button.shape = Shape::Button; button.target = 42; button.ui = button.resetRun = true;
     button.motion = Motion::Pulse; button.amount = 12.25f; button.period = 1.25f;
     menu.entities.push_back(button);
+    Entity caption;caption.id=58;caption.parent=7;caption.shape=Shape::Label;caption.ui=true;
+    menu.entities.push_back(caption);
     p.scenes.push_back(menu);
     Scene results;
     results.sceneId = 5; results.sceneName = "结算";
@@ -198,7 +220,7 @@ void verifyScenes(const Project& p) {
           keys[1].angle == -30 && keys[1].scale == 1.5f && keys.back().t == 1, "keyframe round trip");
     auto menu = p.scene(2);
     auto results = p.scene(5);
-    check(menu && results && menu->cinematic && menu->entities.size() == 1 && results->entities.size() == 1,
+    check(menu && results && menu->cinematic && menu->entities.size() == 2 && menu->entities[1].parent == 7 && results->entities.size() == 1,
           "menu and results present");
     auto& button = menu->entities[0];
     check(button.shape == Shape::Button && button.target == 42 && button.ui && button.resetRun &&
@@ -215,6 +237,10 @@ void checkInvalidScenes(const Project& p, const fs::path& doc) {
         check(!saveProject(invalid, doc, error) && !error.empty() && read(doc) == saved, reason);
     };
     reject([](Project& q) { q.entry = 0; }, "missing entry");
+    reject([](Project& q){q.scenes[0].entities[0].parent=58;},"scene tree cycle");
+    reject([](Project& q){q.scenes[0].entities[1].parent=88;},"broken parent");
+    reject([](Project& q){q.scenes[0].entities[1].ui=false;},"mixed UI tree");
+    reject([](Project& q){q.prefabs[0].parent=42;},"external parent on prefab template");
     reject([](Project& q){q.entities.front().mass=0;},"invalid mass");
     reject([](Project& q){q.scenes.front().acceleration=std::numeric_limits<float>::infinity();},"gravity");
     reject([](Project& q){q.entities.front().emission=5;},"bad shader parameter");

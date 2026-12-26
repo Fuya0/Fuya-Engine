@@ -24,10 +24,11 @@ struct Workspace {
     fs::path multi=root/"multi"/"multi.fuya";
     fs::path campaign=root/"campaign"/"start.fuya";
     fs::path range=root/"range"/"range.fuya";
+    fs::path tree=root/"tree"/"tree.fuya";
     Workspace() { check(fs::create_directory(root), "workspace collision"); }
     ~Workspace() {
         std::error_code ec;
-        for (const auto& file : {blank, sample, multi, campaign, range}) {
+        for (const auto& file : {blank, sample, multi, campaign, range, tree}) {
             const auto assets = file.parent_path() / "assets";
             for (const auto* name : {"motion.lua", "pickup.wav", "orbit.lua", "fly.lua"}) fs::remove(assets / name, ec);
             fs::remove(assets, ec);
@@ -230,6 +231,72 @@ void testAuthoring(const fs::path& file) {
     check(pose(s.project.entities.front(),.5f).y==292,"pose sampling");
 }
 
+void testHierarchy(const fs::path& file) {
+    Session s;
+    int notices=0,errors=0;
+    s.logSink=[&](const std::wstring& msg,bool error){if(!msg.empty())++notices;if(error)++errors;};
+    check(s.fresh(file),"create hierarchy");
+    s.create(Shape::Box);
+    const int child=s.selection;
+    s.transform(child,150,100,12,8,0);
+    s.create(Shape::Ball);
+    const int leaf=s.selection;
+    s.transform(leaf,200,100,16,16,0);
+    s.create(Shape::Box);
+    const int root=s.selection;
+    s.transform(root,100,100,40,40,0);
+    check(s.reparent(child,root)&&s.reparent(leaf,child)&&s.project.find(leaf)->x==200,
+          "reparent keeps world placement");
+    check(!s.reparent(root,leaf)&&!s.reparent(child,9999)&&!s.reparent(root,root),"reject invalid tree");
+    s.create(Shape::Panel);
+    check(!s.reparent(root,s.selection)&&errors==4&&notices>errors,"cross-layer cycle and log sink");
+    s.selection=root;s.mark();
+    s.transform(root,250,260,80,80,90);
+    auto* result=s.project.find(leaf);
+    check(result->x==250&&result->y==460&&result->angle==90&&result->w==32,"rotate scale descendants");
+    s.undo();
+    check(s.project.find(leaf)->x==200&&s.project.find(child)->w==12,"tree undo");
+    s.undo(true);
+    s.move({15,3});
+    check(s.project.find(child)->x==265&&s.project.find(leaf)->y==463,"move non-contiguous descendants");
+    s.selection=child;
+    check(s.makePrefab("支架")&&!s.project.prefabs.front().parent&&s.syncPrefab()&&
+          !s.project.prefabs.front().parent&&s.syncPrefab(true)&&s.selected()->parent==root,
+          "prefab must preserve scene relationships");
+    s.selection=root;
+    s.duplicate();
+    const int copied=s.selection;
+    check(copied!=root&&s.project.entities.size()==7,"duplicate subtree");
+    const int copiedChild=s.project.entities[4].id;
+    check(s.project.entities[4].parent==copied&&s.project.entities[5].parent==copiedChild&&
+          s.project.entities[5].x==289,"duplicate rewires child references");
+    check(s.save()&&s.open(file)&&s.project.find(copiedChild)->parent==copied,"reload tree");
+    s.selection=root;s.remove();
+    check(s.project.entities.size()==4&&!s.project.find(leaf)&&s.project.find(copiedChild),"delete subtree");
+    s.undo();
+    check(s.selection==root&&s.project.find(leaf)->parent==child,"restore subtree");
+    check(s.reparent(child,0)&&s.project.find(child)->x==265,"detach preserving pose");
+}
+
+void testConsole() {
+    Session s;
+    s.create(Shape::Box);
+    s.project.assets.push_back({"log.lua",Kind::Lua,
+        "function update(self,dt) print('hello') warn('warning') end"});
+    s.selected()->script="log.lua";
+    int logs=0,warnings=0;
+    s.logSink=[&](const std::wstring& msg,bool error){
+        check(!error,"console warnings are nonfatal");
+        if(msg.starts_with(L"[Lua] log.lua"))++logs;
+        if(msg.starts_with(L"[警告] [Lua] log.lua"))++warnings;
+    };
+    check(s.play(),"console start");
+    for(int i=0;i<120;++i)s.step({});
+    check(logs==32&&warnings==32&&!s.failed,"session console rate limit");
+    s.step({});
+    check(logs==33&&warnings==33,"console rate reset");
+}
+
 void testCampaign(const fs::path& file) {
     Session s;
     check(s.adventure(file)&&s.open(file)&&s.play(),"start five-scene game");
@@ -285,6 +352,8 @@ int main() {
         testPreview(files.blank);
         testSample(files.sample);
         testAuthoring(files.multi);
+        testHierarchy(files.tree);
+        testConsole();
         testCampaign(files.campaign);
         testBuildRange(files.range);
         std::cout << "Session tests passed: editing, persistence, live Lua and sample victory\n";

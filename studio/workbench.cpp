@@ -47,7 +47,7 @@ bool App::hasLauncher() const {
 
 void App::defaults() {
     auto& p=s.project;
-    tab=p.industrial?Materials:Scenes;
+    tab=Resources;library={};extras.clear();
     inspectorPage=p.industrial?1:0;cameraTab=false;
     sceneScroll=prefabScroll=assetScroll=0;assetIndex=-1;
     debugPhysics=slow=false;
@@ -56,7 +56,7 @@ void App::defaults() {
 }
 
 void App::setView(float z,Vec2 at) {
-    const Vec2 mid{720,401};
+    const Vec2 mid{sceneArea.x+sceneArea.w*.5f,sceneArea.y+sceneArea.h*.5f};
     const float next=std::clamp(z,.42f,5.f);
     pan=at-mid-(at-mid-pan)*(next/viewZoom);
     viewZoom=next;
@@ -171,7 +171,7 @@ void App::instrument(Op op,int n) {
     if(op==Op::SetupWorld){s.mark();p.industrial=!p.industrial;if(p.industrial){p.stars=false;p.hud=true;}return;}
     if(op==Op::Device) {
         if(s.device(n)){
-            inspectorPage=n==5?2:1;stopPreview();feedback.clear();tab=Materials;
+            inspectorPage=n==5?2:1;stopPreview();feedback.clear();
             layerScroll=std::max(0,int(p.entities.size())-11);
         }
         return;
@@ -201,7 +201,7 @@ void App::instrument(Op op,int n) {
             if(!n)e->explosive=false;
         } else {
             e->launcher=n==1;e->explosive=n==2;
-            if(e->launcher){e->shape=Shape::Ball;e->w=e->h=std::min(e->w,e->h);e->rigid=Rigid::Dynamic;}
+            if(e->launcher){e->shape=Shape::Ball;const auto d=std::min(e->w,e->h);s.transform(e->id,e->x,e->y,d,d,e->angle);e->rigid=Rigid::Dynamic;}
             if(e->explosive&&e->rigid==Rigid::Off)e->rigid=Rigid::Dynamic;
         }
         if(e->rigid!=Rigid::Off)e->body=e->bounce=e->control=e->collider=e->pickup=e->hazard=false;
@@ -215,123 +215,8 @@ void App::instrument(Op op,int n) {
     }
 }
 
-void App::panelTabs() {
-    const wchar_t* labels[]{L"属性",L"刚体",L"特效"};
-    for(int i=0;i<3;++i) {
-        Box box{1214.f+97*i,76,94,34};const bool on=i==inspectorPage;
-        if(on||box.hit(mouse))c.rect(box.x,box.y,box.w,box.h,on?hex(0x2b3a54):soft,4);
-        text(labels[i],box,15,on?accent:mute,Center,on);
-        zone(box,Op::Inspector,i);
-    }
-}
-void App::mixer() {
-    auto* e=s.selected();if(!e)return;
-    auto head=[&](float y,const wchar_t* name,const wchar_t* id){
-        c.line(1216,y,1503,y,line);
-        text(name,{1219,y+5,157,34},15,ink,Left,true);
-        text(id,{1374,y+5,126,34},11,mute,Right,true);
-    };
-    auto num=[&](float x,float y,int i){
-        Box r{x,y,136,34};const auto& f=specs[i];
-        float value=fieldValue(*e,s.project,i);
-        c.rect(x,y,136,34,r.hit(mouse)?line:dark,4);
-        if(i==Roughness||i==Emission||i==Elasticity||i==DragFriction)
-            c.rect(x+2,y+32,std::clamp(value/f.hi,0.f,1.f)*132,2,accent);
-        text(f.label,{x+9,y,62,33},14,mute);
-        text(fmt(value),{x+66,y,61,33},15,ink,Right);
-        zone(r,Op::Parameter,i);
-    };
-    auto choice=[&](float y,Op op,int index,std::initializer_list<const wchar_t*> opts){
-        int i=0;const float span=290.f/opts.size();
-        for(auto str:opts){button({1218+i*span,y,span-6,33},str,op,i,false,index==i,14);++i;}
-    };
-    button({1218,123,284,35},wide(e->name),Op::Edit,Name);
-    if(inspectorPage==1) {
-        head(173,L"刚体模式",L"RIGID BODY 2D");
-        choice(216,Op::BodyMode,int(e->rigid),{L"关闭",L"静态",L"动态"});
-        text(e->shape==Shape::Ball?L"圆形碰撞体":L"有向矩形碰撞体",{1220,253,215,33},14,mute);
-        text(std::format(L"#{:03}",e->id),{1410,253,89,33},13,accent,Right);
-        num(1218,291,Mass);num(1366,291,Angular);
-        num(1218,333,DragFriction);num(1366,333,Elasticity);
-        head(386,L"交互角色",L"INTERACTION");
-        choice(428,Op::Role,e->launcher?1:e->explosive?2:0,{L"普通",L"弹射器",L"爆炸物"});
-        if(e->explosive) {
-            num(1218,475,Radius);num(1366,475,Impulse);
-            num(1218,517,Threshold);num(1366,517,Burst);
-            text(L"碰撞速度超过阈值时触发范围冲量",{1219,559,288,30},13,mute);
-        } else if(e->launcher) {
-            num(1218,475,Power);
-            text(L"最大拉距 100 px",{1366,475,141,34},14,mute,Center);
-            text(L"拖住球体反向蓄力，松开后发射",{1219,522,280,34},14,mute);
-        } else {
-            text(L"沿用对象的初速度与附加重力",{1219,477,280,32},14,mute);
-            text(L"静态刚体可用作地面与障碍",{1219,513,280,32},14,mute);
-        }
-        head(602,L"场景物理",L"WORLD");
-        num(1218,647,WorldGravity);num(1366,647,Ammo);
-        text(L"重力单位 px/s²     ·     弹数 0 为无限",{1219,689,281,30},13,mute);
-        head(737,L"调试视图",L"DEBUG");
-        button({1218,784,284,35},debugPhysics?L"隐藏轮廓与接触点    F8":L"显示轮廓与接触点    F8",Op::OverlayPhysics,0,false,debugPhysics);
-        text(L"横拖数值快速调整，单击精确输入",{1218,839,288,38},14,mute);
-    } else {
-        head(174,L"材质",L"PIXEL SHADER");
-        button({1218,219,284,36},surfaceNames[int(e->surface)],Op::Tab,Materials,false,true);
-        num(1218,269,Roughness);num(1366,269,Emission);
-        button({1218,319,284,33},std::format(L"表面色    #{:06X}",e->color),Op::Edit,Tint);
-        head(373,L"粒子发射器",L"PARTICLES");
-        for(int i=0;i<4;++i)button({1218+i*73.f,419,65,33},fxNames[i],Op::PresetFx,i,false,i==int(e->emitter),14);
-        num(1218,470,Frequency);num(1366,470,Burst);
-        num(1218,515,Life);num(1366,515,Spread);
-        button({1218,565,284,33},std::format(L"粒子色    #{:06X}",e->particleColor),Op::Parameter,ParticleTint);
-        c.circle(1253,581,7,hex(e->particleColor));
-        text(L"每秒控制持续发射，爆发量控制瞬发",{1218,613,288,32},13,mute);
-        text(L"寿命单位 s，散射单位 px/s",{1218,642,288,32},13,mute);
-        head(696,L"着色器程序",L"HLSL");
-        button({1218,745,284,35},L"编辑颜色表达式",Op::Program);
-        button({1218,794,136,34},L"脉冲示例",Op::Program,2);
-        button({1366,794,136,34},L"恢复默认",Op::Program,1);
-        text(L"可用 color、tint、uv、time 等变量",{1218,842,287,35},13,mute);
-    }
-}
-
-void App::palette() {
-    auto* e=s.selected();
-    const bool valid=e&&!screenSpace(*e)&&(e->shape==Shape::Box||e->shape==Shape::Ball);
-    text(s.running?L"运行时只读":L"选择方块或圆球，再点击材质球应用",
-         {653,693,522,31},14,mute,Right);
-    for(int i=0;i<5;++i) {
-        const float x=256.f+i*114;
-        Box card{x,749,104,138};const bool on=valid&&int(e->surface)==i;
-        c.rect(x,749,104,138,card.hit(mouse)?soft:dark,5);
-        c.outline(x,749,104,138,on?accent:line,on?1.6f:1,5);
-        if(i==0)c.circle(x+52,801,35,hex(0x7489a3));
-        else {
-            constexpr unsigned cols[]{0,0x91aacf,0x28ccff,0xff7029,0x33f1dc};
-            if(!c.material(x+13,762,78,78,i,on?e->color:cols[i],true,artClock,
-                           on?e->emission:1.f,on?e->roughness:.3f,on?e->shader:std::string_view{}))
-                text(L"不可用",{x,769,104,60},14,orange,Center);
-        }
-        text(surfaceNames[i],{x+4,845,96,32},14,on?accent:ink,Center,on);
-        if(!s.running)zone(card,Op::Paint,i);
-    }
-    c.line(832,753,832,886,line);
-    text(L"像素着色器",{851,746,140,31},15,ink,Left,true);
-    text(L"HLSL   /   D3D11",{1040,746,136,31},12,accent,Right,true);
-    c.rect(850,782,330,36,dark,3);
-    text(valid&&!e->shader.empty()?wide(e->shader):L"color",{858,782,314,35},14,good);
-    if(!s.running) {
-        zone({850,782,330,36},Op::Program);
-        button({850,827,102,30},L"编辑代码",Op::Program,0,false,false,14);
-        button({962,827,105,30},L"脉冲示例",Op::Program,2,false,false,14);
-        button({1077,827,103,30},L"重置",Op::Program,1,false,false,14);
-    }
-    c.circle(855,875,3.5f,shaderError?orange:good);
-    text(feedback.empty()?L"颜色表达式    ·    点击编辑后编译":feedback,
-         {868,860,310,31},13,shaderError?orange:mute);
-}
-
 void App::clearPointer() {
-    pad={};clickPending=actionPending=false;
+    pad={};gameHeld=clickPending=actionPending=false;
     if(s.running&&s.game.world().aiming){
         const auto& state=s.game.world();const auto& p=s.project;
         if(auto sc=p.scene(state.sceneId)){
@@ -345,78 +230,5 @@ void App::plot() {
     particleLog[sampleIndex]=float(w.particles.size());
     contactLog[sampleIndex]=float(w.contacts.size());
     sampleIndex=(sampleIndex+1)%unsigned(particleLog.size());
-}
-void App::metrics() {
-    const World* world=s.running?&s.game.world():nullptr;
-    text(s.running?L"120 Hz    /    最近 160 个物理步":L"按 F5 运行，实时观察碰撞和粒子",
-         {676,689,505,39},14,mute,Right);
-    auto draw=[&](float x,const wchar_t* label,Color color,const auto& history,int value){
-        c.rect(x,749,454,138,dark,5);
-        c.circle(x+18,772,4,color);
-        text(label,{x+31,753,200,37},15,ink);
-        text(std::to_wstring(value),{x+340,752,96,39},21,color,Right,true);
-        float top=std::max(1.f,*std::max_element(history.begin(),history.end()));
-        for(int j=0;j<=3;++j)c.line(x+17,798+j*24.f,x+437,798+j*24.f,line);
-        Vec2 prev{};
-        for(int i=0;i<160;++i){
-            const float y=870-70*history[(sampleIndex+i)%160]/top;
-            const float px=x+17+420*i/159.f;
-            if(i)c.line(prev.x,prev.y,px,y,color,1.7f);
-            prev={px,y};
-        }
-    };
-    draw(255,L"接触点",accent,contactLog,world?int(world->contacts.size()):0);
-    draw(727,L"活跃粒子",orange,particleLog,world?int(world->particles.size()):0);
-}
-void App::gizmo(const Entity& e,Box b,float k) {
-    if(tool==3||tab==Timeline)return;
-    const float x=b.x+e.x*k,y=b.y+e.y*k;
-    if(tool==1) {
-        c.ring(x,y,56,orange,2);
-        c.circle(x+56*std::cos(e.angle*.01745329f),y+56*std::sin(e.angle*.01745329f),5,orange);
-    } else if(tool==0) {
-        const auto red=hex(0xff6378),green=hex(0x61e6aa);
-        c.line(x,y,x+60,y,red,2.5f);c.line(x,y,x,y-60,green,2.5f);
-        const Vec2 arrowX[]{{x+67,y},{x+56,y-5},{x+56,y+5}};
-        const Vec2 arrowY[]{{x,y-67},{x-5,y-56},{x+5,y-56}};
-        c.fillPath(arrowX,red);c.fillPath(arrowY,green);c.circle(x,y,4,ink);
-    }
-}
-void App::sceneTools() {
-    c.rect(240,67,960,55,hex(0x1a202b));
-    c.line(240,121,1200,121,line);
-    text(s.running?L"游戏":L"场景",{256,73,53,41},16,ink,Left,true);
-    c.line(308,81,308,108,line);
-    if(s.running) {
-        button({322,78,112,32},slow?L"0.25 ×":L"1.0 ×",Op::Slow,0,false,slow,14);
-        button({443,78,117,32},L"重试   R",Op::Replay,0,false,false,14);
-        text(s.paused?L"已暂停":L"运行中",{584,76,144,35},14,good);
-        button({1006,78,175,32},L"停止并返回  Esc",Op::Stop,0,false,false,14);
-    } else {
-        constexpr const wchar_t* tools[]{L"移动",L"旋转",L"缩放",L"平移"};
-        for(int i=0;i<4;++i) {
-            Box r{321+77.f*i,78,71,32};
-            bool on=tool==i;
-            if(on||r.hit(mouse))c.rect(r.x,r.y,r.w,r.h,on?hex(0x2c405f):line,4);
-            Color col=on?accent:mute;
-            float x=r.x+15,y=94;
-            if(i==0) {
-                c.line(x-7,y,x+7,y,col,1.6f);c.line(x,y-7,x,y+7,col,1.6f);
-                for(float d:{-1.f,1.f}) {
-                    c.line(x+7*d,y,x+4*d,y-3,col);c.line(x+7*d,y,x+4*d,y+3,col);
-                    c.line(x,y+7*d,x-3,y+4*d,col);c.line(x,y+7*d,x+3,y+4*d,col);
-                }
-            }
-            if(i==1){c.ring(x,y,6,col,1.6f);c.circle(x+6,y,2.6f,col);}
-            if(i==2){c.outline(x-5,y-5,10,10,col,1);c.rect(x-7,y-7,5,5,col);c.rect(x+3,y+3,5,5,col);}
-            if(i==3){for(int j=0;j<4;++j)c.line(x-5+3.f*j,y-4-(j==1?3.f:0.f),x-5+3.f*j,y+4,col,2);c.line(x-9,y,x-4,y+6,col,2);}
-            text(tools[i],{r.x+29,r.y,41,r.h},14,on?accent:ink);
-            zone(r,Op::Tool,i);
-        }
-        button({647,78,82,32},grid?L"16 px":L"吸附",Op::Grid,0,false,grid,14);
-        button({735,78,91,32},std::format(L"{:.0f} %",viewZoom*100),Op::Center,0,false,false,14);
-        button({1006,78,175,32},L"＋  添加对象    ▾",Op::Menu,2,false,true,14);
-    }
-    button({842,78,149,32},L"碰撞调试   F8",Op::OverlayPhysics,0,false,debugPhysics,14);
 }
 } // namespace studio

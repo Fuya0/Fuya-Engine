@@ -1,11 +1,11 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-$bin=Join-Path $root '.codex\bin-0.5'
-$out=Join-Path $root '.codex\artifacts'
+$bin=Join-Path $root '.codex\bin-0.6'
+$out=Join-Path $root '.codex\artifacts\0.6.0'
 [void][IO.Directory]::CreateDirectory($out)
 & (Join-Path $PSScriptRoot 'build.ps1')
 & (Join-Path $PSScriptRoot 'smoke.ps1')
-$files=@('FuyaEngine.exe','FuyaPlayer.exe','FuyaLab.exe','FuyaTemple.exe','LUA-LICENSE.txt','SDL3.dll','SDL3-LICENSE.txt','assets') | ForEach-Object { Join-Path $bin $_ }
+$files=@('FuyaEngine.exe','FuyaPlayer.exe','FuyaLab.exe','FuyaTemple.exe','LUA-LICENSE.txt','IMGUI-LICENSE.txt','SDL3.dll','SDL3-LICENSE.txt','assets') | ForEach-Object { Join-Path $bin $_ }
 $files+=Join-Path $root 'README.md'
 $version=(Get-Item -LiteralPath $files[0]).VersionInfo.ProductVersion -replace '\.0$',''
 $name="Fuya-Engine-$version-win64.zip"

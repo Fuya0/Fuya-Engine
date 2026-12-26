@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <span>
 #include <string_view>
 #include <string>
@@ -42,6 +43,13 @@ public:
     bool begin(Color clear);
     void end(bool vsync);
     bool software() const;
+
+    // Optional D3D11 editor interop. All native handles are borrowed for one frame.
+    // Layers remain available until resized or the device is replaced.
+    void* device() const;
+    void* renderLayer(unsigned slot, unsigned width, unsigned height, Color clear,
+                      const std::function<void()>& draw);
+    void overlay(const std::function<void()>& draw);
 
     // Replaces the current transform. Screen = logical * scale + offset.
     void transform(float scale, float dx, float dy);

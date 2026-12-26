@@ -1,16 +1,21 @@
 #pragma once
 #include "session.hpp"
+#include "library.hpp"
+#include <array>
+#include <chrono>
+#include <set>
 #include "fuya/stage.hpp"
 #include <windows.h>
 #include <functional>
 #include <optional>
 
+struct ImFont;
 namespace studio {
 using fuya::Color;
 using fuya::Canvas;
 using fuya::Align;
 using fuya::Viewport;
-inline constexpr float W=1520,H=940;
+inline constexpr float W=1680,H=1000;
 struct Box {
     float x,y,w,h;
     bool hit(Vec2 v) const {return v.x>=x && v.y>=y && v.x<x+w && v.y<y+h;}
@@ -25,20 +30,90 @@ enum class Op {
 };
 enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Amount, Period, Title, Goal, Lives, Back, Zoom, CenterX, CenterY};
 enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Overlay, ResetScore, Stars, Hud, Follow, Cinematic};
-enum Dock { Scenes, Prefabs, Resources, Timeline, Materials, Monitor };
+enum Dock { Scenes, Prefabs, Resources, Timeline, Materials, Monitor, Tree, Properties, SceneView, GameView, Console, PanelCount };
+inline constexpr const char* panels[]{
+    "关卡", "预制体   Prefabs", "项目   Project", "动画   Timeline",
+    "材质   Materials", "性能   Profiler", "层级树", "检查器   Inspector",
+    "场景   Scene", "游戏   Game", "控制台   Console"
+};
+struct LogEntry { std::string time,text;int level{},count{1}; };
+struct Sample {
+    float frame{},logic{},views{},render{},resident{},contacts{},particles{};
+    int steps{},triangles{};
+    float script{},physics{};
+    int calls{},scripts{};
+    std::size_t luaBytes{};
+};
+using Clock=std::chrono::steady_clock;
+inline float ms(Clock::time_point start){return std::chrono::duration<float,std::milli>(Clock::now()-start).count();}
 enum Setting { Mass, DragFriction, Elasticity, Angular, Power, Radius, Impulse, Threshold, Roughness, Emission,
                Frequency, Life, Spread, WorldGravity, Ammo, Burst, ParticleTint };
-struct Hit {Box box;Op op;int arg;};
+
 struct ScriptWindow;
 struct App {
     Session s;
-    Stage stage;
+    Stage stage,editStage;
     Canvas c;
     fs::path home,projects;
     HWND window{};
-    Viewport view;
-    std::vector<Hit> hot;
-    Vec2 mouse{-10,-10},start{},base{},clickAt{};
+    LibraryState library;
+    fs::path workspace;
+    void* graphics{};
+    bool uiReady{},first{true},openPanel[PanelCount]{};
+    int setup{-1},focusPanel{-1},layoutTask{},selectedLayout{},focusFrames{};
+    unsigned dockRoot{};
+    float scale{1};
+    ImFont* bold{};
+    Box sceneArea{},gameArea{},playButton{},lastDrop{};
+    Vec2 mouse{-10,-10},start{},base{},clickAt{},grab{},sizeBase{};
+    int draggingId{},activeView{};
+    bool gameHeld{},gameInput{},focusLost{},cameraFrame{},gameVisible{},showGrid{},wantCommand{};
+    bool record{},collect{true},pinLog{true},wrapLog{true},showLog[3]{true,true,true};
+    int logChoice{-1},logSerial{},logLast{},sampleSel{-1};
+    std::string logQuery,treeQuery,commands;
+    std::deque<LogEntry> messages;
+    std::deque<Sample> samples;
+    Sample current{};
+    Clock::time_point sampleTime{Clock::now()};
+    bool mergeLog{true};
+    std::map<int,Box> treeRows;
+    std::set<int> collapsed,extras;
+    unsigned previewRev{~0u};
+    std::array<void*,256> thumbs{};
+    std::array<void*,5> balls{};
+    std::string cachedLayout;
+    struct PreviewCache {
+        Scene design;
+        unsigned revision{};
+        void* device{};
+        void* texture{};
+        int w{},h{};
+        unsigned tw{},th{};
+        float zoom{},x{},y{};
+        bool debug{};
+    };
+    std::array<PreviewCache,2> cachedViews;
+    float sceneFit{1};
+    void initUI();
+    void shutdownUI();
+    void syncDevice();
+    void shortcuts();
+    void revealPanel(int panel);
+    void mainMenu();
+    void workspaceUI();
+    void dockLayout(int preset);
+    void saveLayout(const fs::path&);
+    bool loadLayout(const fs::path&);
+    void views(bool game);
+    void createMenu();
+    void sceneList();
+    void animation();
+    void profiler();
+    void console();
+    void log(std::string text,int level=0);
+    void sample();
+    void* thumbnail(int index);
+    void* swatch(int index);
     int layerScroll{},assetScroll{},assetIndex{-1},fps{},frames{};
     unsigned loaded{~0u};
     bool grid{},drag{},resize{},moved{},quit{},automated{},stale{true};
@@ -55,13 +130,7 @@ struct App {
     unsigned sampleIndex{};
     std::wstring feedback;
     bool shaderError{};
-    void panelTabs();
-    void mixer();
-    void palette();
-    void metrics();
-    void gizmo(const Entity& e,Box box,float scale);
     void setView(float z,Vec2 at);
-    void sceneTools();
     void chooseAction(int list);
     void instrument(Op,int);
     void beginAdjust(int field);
@@ -83,28 +152,15 @@ struct App {
     void play(bool restart=false);
     void edit(int field);
     void changeSwitch(int field);
-    void click(Vec2,bool twice);
-    void move(Vec2);
-    void wheel(int);
-    void key(unsigned v,bool down,bool repeat);
     void tick();
     void paint(const fs::path& shot={});
-    void header();
     void hierarchy();
-    void inspector();
-    void resources();
-    void dock();
     void jumpList(int field);
     void stopPreview();
     void seek(float x);
     void sceneChanged();
-    void viewport();
-    void status();
     Box surface() const;
     Vec2 logical(Vec2 p) const;
-    void button(Box,std::wstring_view,Op,int arg=0,bool strong=false,bool active=false,float size=15);
-    void text(std::wstring_view,Box,float,Color,Align a=Align::Left,bool bold=false);
-    void zone(Box box,Op op,int arg=0) { hot.push_back({box,op,arg}); }
     void openScript(int i);
     bool closeScript();
     bool scriptKeys(MSG&);
