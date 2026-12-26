@@ -10,6 +10,17 @@
 #include <string>
 
 namespace fuya {
+namespace studio { struct Project; struct Space; }
+
+// GPU queue intervals, in milliseconds. A negative duration denotes no
+// measurement, never a zero-duration draw. Results arrive asynchronously.
+enum class GpuStatus { Disabled, Pending, Valid, Disjoint, Busy, Unsupported, Software };
+struct GpuTiming {
+    std::uint64_t frame{};
+    float totalMs{-1}, viewMs{-1}, spatialMs{-1}, uiMs{-1};
+    unsigned triangles{},draws{},passes{};
+    GpuStatus status{GpuStatus::Disabled};
+};
 
 struct Color {
     float r, g, b, a = 1.f; // Straight (unpremultiplied) channels in [0, 1].
@@ -43,6 +54,10 @@ public:
     bool begin(Color clear);
     void end(bool vsync);
     bool software() const;
+    void profileGpu(bool enable);
+    GpuTiming gpuTiming() const;
+    std::span<const GpuTiming> resolvedTimings() const;
+    void spatial(const studio::Project&, const studio::Space&, float time, int selected=0);
 
     // Optional D3D11 editor interop. All native handles are borrowed for one frame.
     // Layers remain available until resized or the device is replaced.

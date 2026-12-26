@@ -10,14 +10,18 @@
 #include <string_view>
 
 namespace studio {
+void focusGraphNode(int id);
 namespace {
 namespace ui = ImGui;
 constexpr ImU32 blue=IM_COL32(84,156,255,255), mint=IM_COL32(84,216,187,255);
 constexpr ImU32 ink=IM_COL32(219,227,239,255), muted=IM_COL32(148,163,184,255);
 constexpr ImU32 line=IM_COL32(53,63,78,255), canvas=IM_COL32(19,23,30,255);
-constexpr ImU32 accents[]{blue,IM_COL32(180,156,255,255),mint,blue,IM_COL32(242,177,100,255),IM_COL32(96,195,246,255)};
-enum Category { All, Images, Sounds, Scripts, Surfaces, Templates };
-constexpr const char* groups[]{"全部资源","图片","音频","脚本","材质","预制体"};
+constexpr ImU32 accents[]{blue,IM_COL32(180,156,255,255),mint,blue,IM_COL32(242,177,100,255),IM_COL32(96,195,246,255),IM_COL32(108,215,252,255)};
+enum Category { All, Images, Sounds, Scripts, Surfaces, Templates, Meshes, CategoryCount };
+constexpr int category(Kind kind){return kind==Kind::Mesh?Meshes:1+int(kind);}
+constexpr bool fileType(int type){return (type>=Images&&type<=Scripts)||type==Meshes;}
+constexpr const char* groups[]{"全部资源","图片","音频","脚本","材质","预制体","模型"};
+static_assert(std::size(groups)==CategoryCount&&std::size(accents)==CategoryCount);
 constexpr const char* materials[]{"纯色","拉丝合金","等离子","反应堆","能量玻璃"};
 struct Entry {
     int type{}, id{};
@@ -27,8 +31,13 @@ struct Command {
     std::optional<Op> operation;
     int arg{};
     int scene{};
+    int object{};
+    int graphNode{};
     void run(App& app) const {
         if(scene)app.go(Op::SceneSelect,scene);
+        if(scene&&app.s.project.sceneId!=scene)return;
+        if(object)app.select3D(object);
+        if(graphNode){focusGraphNode(graphNode);app.revealPanel(GraphView);}
         if(operation)app.go(*operation,arg);
     }
 };
@@ -78,6 +87,75 @@ WavePreview waveform(const std::string& data) {
     return wave;
 }
 
+// AssetRevision invalidates both the statistics and thumbnail. Cache compact
+// scanline spans only, so even a large mesh takes bounded memory between frames.
+struct MeshPreview {
+    static constexpr int side=56;
+    struct Span {int first,last,y;ImU32 tint;};
+    std::vector<Span> pixels;
+    int faces{};
+    bool ready{};
+
+    void bake(const Asset& file){
+        ready=true;
+        std::vector<Vertex3D> vertices;
+        std::string error;
+        if(!parseObj(file.data,vertices,error))return;
+        faces=int(vertices.size()/3);
+        std::array<ImU32,side*side> colors{};
+        std::array<float,side*side> depth;
+        depth.fill(-100);
+        auto project=[](V3 p){
+            const float x=.8f*p.x+.6f*p.z;
+            const float z=.6f*p.x-.8f*p.z;
+            return V3{(.5f+.62f*x)*side,(.5f+.62f*(.4f*z-.9165f*p.y))*side,.9165f*z+.4f*p.y};
+        };
+        auto cross=[](V3 a,V3 b){return a.x*b.y-a.y*b.x;};
+        // Bound the offline work even for thousands of overlapping faces.
+        int stride=std::max(1,(faces+8191)/8192);
+        for(int i=0;i<faces;i+=stride){
+            const auto* triangle=vertices.data()+3*i;
+            auto a=project(triangle[0].pos),b=project(triangle[1].pos),c=project(triangle[2].pos);
+            V3 u=b-a,v=c-a,n=triangle->normal;
+            const float area=cross(u,v);
+            if(std::abs(area)<1e-6f)continue;
+            const int l=std::max(0,int(std::min({a.x,b.x,c.x}))),t=std::max(0,int(std::min({a.y,b.y,c.y})));
+            const int r=std::min(side-1,int(std::max({a.x,b.x,c.x}))),h=std::min(side-1,int(std::max({a.y,b.y,c.y})));
+            const float light=std::clamp(.5f+.5f*(.82f*n.y-.47f*n.x-.31f*n.z),0.f,1.f);
+            const int level=int(std::round(10*light));
+            const auto tint=IM_COL32(45+14*level,91+14*level,127+12*level,255);
+            for(int y=t;y<=h;++y)for(int x=l;x<=r;++x){
+                auto p=V3{x+.5f,y+.5f,0}-a;
+                float f=cross(p,v)/area,g=cross(u,p)/area;
+                if(f<0||g<0||f+g>1)continue;
+                float z=a.z+u.z*f+v.z*g;
+                int at=y*side+x;
+                if(z>depth[at]){depth[at]=z;colors[at]=tint;}
+            }
+        }
+        for(int y=0;y<side;++y)for(int x=0;x<side;){
+            const int first=x;
+            ImU32 tint=colors[y*side+x++];
+            while(x<side&&colors[y*side+x]==tint)++x;
+            if(tint)pixels.push_back({first,x,y,tint});
+        }
+    }
+    void draw(ImDrawList* list,ImVec2 center,float size)const{
+        auto x0=center.x-size*.5f,y0=center.y-size*.5f,k=size/side;
+        for(auto& span:pixels){
+            const auto x=std::round(x0+k*span.first),y=std::round(y0+k*span.y);
+            const auto right=std::round(x0+k*span.last),bottom=std::round(y0+k*(span.y+1));
+            if(right>x&&bottom>y)list->AddRectFilled({x,y},{right,bottom},span.tint);
+        }
+    }
+};
+std::vector<MeshPreview> meshes;
+const MeshPreview& thumbnail(App& app,int index){
+    auto& cached=meshes[index];
+    if(!cached.ready)cached.bake(app.s.project.assets[index]);
+    return cached;
+}
+
 void sync(App& app) {
     auto& st=app.library;
     if(st.document!=app.s.document){
@@ -87,16 +165,17 @@ void sync(App& app) {
     auto& assets=app.s.project.assets;
     if(st.revision!=app.s.assetRevision){
         st.waves.assign(assets.size(),{});
+        meshes.assign(assets.size(),{});
         for(size_t i=0;i<assets.size();++i)
             if(assets[i].kind==Kind::Audio)st.waves[i]=waveform(assets[i].data);
         st.revision=app.s.assetRevision;
-        if(st.type>=Images&&st.type<=Scripts)st.index=-1;
+        if(fileType(st.type))st.index=-1;
         st.lastAsset=-1;
     }
     if(st.lastAsset!=app.assetIndex){
         st.lastAsset=app.assetIndex;
         if(app.assetIndex>=0&&app.assetIndex<int(assets.size())){
-            st.type=int(assets[app.assetIndex].kind)+1;
+            st.type=category(assets[app.assetIndex].kind);
             st.index=app.assetIndex;
         }
     }
@@ -148,6 +227,8 @@ std::string describe(App& app,const Entry& item) {
         auto& w=app.library.waves[item.id];
         return std::format("WAV   {:.1f} kHz   ·   {:.2f} s   ·   {}",float(w.hz)/1000,w.seconds,length);
     }
+    if(item.type==Meshes)
+        return std::format("OBJ   {} 三角面   ·   {}",thumbnail(app,item.id).faces,length);
     return "Lua   ·   "+length;
 }
 
@@ -175,6 +256,7 @@ void codeGlyph(ImDrawList* draw,ImVec2 c,float size) {
 void preview(App& app,const Entry& item,ImDrawList* draw,ImVec2 c,ImVec2 area) {
     if(area.x<5||area.y<5)return;
     const float size=std::min(area.x,area.y);
+    if(item.type==Meshes){thumbnail(app,item.id).draw(draw,c,size);return;}
     if(item.type==Scripts){codeGlyph(draw,c,size);return;}
     if(item.type==Sounds){
         auto& peaks=app.library.waves[item.id].peaks;
@@ -218,6 +300,22 @@ void locate(App& app,const Entry& entry,Command& command) {
     if(!ui::BeginMenu("查找引用"))return;
     int count{};
     for(const auto* sc:app.s.orderedScenes()){
+        if(entry.type==Meshes)for(const auto& o:sc->space.objects){
+            if(o.mesh!=entry.name)continue;
+            ui::PushID(++count);
+            const auto text=sc->sceneName+"  /  "+o.name;
+            if(ui::MenuItem(text.c_str(),nullptr,false,!app.s.running))
+                command={std::nullopt,0,sc->sceneId,o.id};
+            ui::PopID();
+        }
+        if(entry.type==Sounds)for(const auto& n:sc->graph.nodes){
+            if(n.op!=GraphOp::Sound||n.text!=entry.name)continue;
+            ui::PushID(++count);
+            const auto text=sc->sceneName+"  /  逻辑图  #"+std::to_string(n.id);
+            if(ui::MenuItem(text.c_str(),nullptr,false,!app.s.running))
+                command={std::nullopt,0,sc->sceneId,0,n.id};
+            ui::PopID();
+        }
         for(const auto& e:sc->entities){
             if(!bound(&e,entry))continue;
             ui::PushID(++count);
@@ -251,8 +349,12 @@ void context(App& app,const Entry& entry,Command& command) {
             if(ui::MenuItem("试听"))command={Op::PickAsset,entry.id};
             if(ui::MenuItem("停止试听",nullptr,false,free))app.stage.stop();
         }
-        if(ui::MenuItem("绑定资源",nullptr,false,free&&(e||entry.type==Images)))command={Op::Bind,entry.id};
-        if(ui::MenuItem("解除绑定",nullptr,false,free&&linked))command={Op::Unbind,entry.type-1};
+        if(entry.type==Meshes){
+            if(ui::MenuItem("实例化模型",nullptr,false,free&&app.s.project.space.enabled))command={Op::Bind,entry.id};
+        }else{
+            if(ui::MenuItem("绑定资源",nullptr,false,free&&(e||entry.type==Images)))command={Op::Bind,entry.id};
+            if(ui::MenuItem("解除绑定",nullptr,false,free&&linked))command={Op::Unbind,entry.type-1};
+        }
         if(ui::MenuItem("复制资源名"))ui::SetClipboardText(entry.name.c_str());
         if(ui::MenuItem("打开工程目录"))command={Op::Folder};
     }
@@ -285,7 +387,7 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
     const bool doubleClick=hovered&&ui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
     if(activate||doubleClick||ui::IsItemClicked()||ui::IsItemClicked(ImGuiMouseButton_Right)){
         st.type=item.type;st.index=item.id;
-        if(item.type<=Scripts)st.lastAsset=app.assetIndex=item.id;
+        if(fileType(item.type))st.lastAsset=app.assetIndex=item.id;
     }
     if(ui::IsItemVisible()){
         const bool selected=st.type==item.type&&st.index==item.id;
@@ -328,7 +430,7 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
         if(activate&&!app.s.running&&e)command={Op::Paint,item.id};
     }else if(doubleClick){
         if(item.type==Scripts)command={Op::EditScript,item.id};
-        if(item.type==Images&&!app.s.running)command={Op::Bind,item.id};
+        if(!app.s.running&&(item.type==Images||(item.type==Meshes&&app.s.project.space.enabled)))command={Op::Bind,item.id};
         if(item.type==Templates&&!app.s.running)command={Op::PlacePrefab,item.id};
     }else if(activate&&item.type==Sounds)command={Op::PickAsset,item.id};
 
@@ -341,8 +443,15 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
             if(auto srv=app.thumbnail(item.id))
                 ui::Image(ImTextureRef(reinterpret_cast<ImTextureID>(srv)),{dimensionsPx.x*k,dimensionsPx.y*k});
         }
-        constexpr const char* tips[]{"","双击绑定图片","点击试听","双击编辑脚本","点击应用材质","双击放置实例"};
-        if(!app.s.running)ui::TextDisabled("%s   ·   可拖入场景",tips[item.type]);
+        constexpr const char* tips[]{"","双击绑定图片","点击试听","双击编辑脚本","点击应用材质","双击放置实例","双击实例化模型"};
+        static_assert(std::size(tips)==CategoryCount);
+        if(item.type==Meshes){
+            auto p0=ui::GetCursorScreenPos();
+            ui::Dummy({136,136});
+            thumbnail(app,item.id).draw(ui::GetWindowDrawList(),{p0.x+68,p0.y+68},136);
+        }
+        if(item.type==Meshes&&!app.s.project.space.enabled)ui::TextDisabled("请先切换到 3D 场景");
+        else if(!app.s.running)ui::TextDisabled("%s   ·   可拖入场景",tips[item.type]);
         if(attached)ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"已应用到 %s",e->name.c_str());
         ui::EndTooltip();
     }
@@ -377,9 +486,9 @@ void grid(App& app,const std::vector<Entry>& items,bool rows,Command& command,fl
     ui::PopStyleVar();
 }
 
-void folders(LibraryState& st,const std::array<int,6>& counts) {
-    const float h=std::max(ui::GetFontSize()+3,std::min(28.f,(ui::GetContentRegionAvail().y-8)/6));
-    for(int i=0;i<6;++i){
+void folders(LibraryState& st,const std::array<int,CategoryCount>& counts,int groupCount) {
+    const float h=std::max(ui::GetFontSize()+3,std::min(28.f,(ui::GetContentRegionAvail().y-8)/groupCount));
+    for(int i=0;i<groupCount;++i){
         const auto p=ui::GetCursorScreenPos();
         const float w=std::max(1.f,ui::GetContentRegionAvail().x-8);
         ui::PushID(i);
@@ -419,17 +528,17 @@ std::vector<Entry> collect(App& app) {
     auto& p=app.s.project;
     std::vector<Entry> all;
     all.reserve(p.assets.size()+p.prefabs.size()+5);
-    for(int i=0;i<int(p.assets.size());++i)all.push_back({1+int(p.assets[i].kind),i,p.assets[i].name});
+    for(int i=0;i<int(p.assets.size());++i)all.push_back({category(p.assets[i].kind),i,p.assets[i].name});
     for(int i=0;i<5;++i)all.push_back({Surfaces,i,materials[i]});
     for(const auto& e:p.prefabs)all.push_back({Templates,e.id,e.name});
     return all;
 }
-void toolbar(App& app,Command& command,bool sidebar) {
+void toolbar(App& app,Command& command,bool sidebar,int groupCount) {
     auto& st=app.library;
     const float width=ui::GetContentRegionAvail().x;
     ui::BeginDisabled(app.s.running);
     if(ui::Button("+ 导入"))command={Op::Import};
-    ui::SetItemTooltip("导入 PNG、PCM WAV 或 Lua 文件");
+    ui::SetItemTooltip("导入 PNG、PCM WAV、Lua 或 OBJ 文件");
     if(width>515){
         ui::SameLine();
         ui::BeginDisabled(!app.s.selected());
@@ -441,7 +550,7 @@ void toolbar(App& app,Command& command,bool sidebar) {
     if(!sidebar&&width>270){
         ui::SameLine();
         ui::SetNextItemWidth(111);
-        ui::Combo("##group",&st.folder,groups,6);
+        ui::Combo("##group",&st.folder,groups,groupCount);
     }
     if(width>640){
         ui::SameLine();
@@ -458,7 +567,7 @@ void toolbar(App& app,Command& command,bool sidebar) {
     modeSwitch(st.rows);
     if(width<=270){
         ui::SetNextItemWidth(-1);
-        ui::Combo("##compact",&st.folder,groups,6);
+        ui::Combo("##compact",&st.folder,groups,groupCount);
     }
 }
 
@@ -494,6 +603,10 @@ void details(App& app,const std::vector<Entry>& all,Command& command) {
         }else if(item.type==Surfaces){
             ui::BeginDisabled(!e);
             if(ui::Button("应用材质"))command={Op::Paint,item.id};
+            ui::EndDisabled();
+        }else if(item.type==Meshes){
+            ui::BeginDisabled(!app.s.project.space.enabled);
+            if(ui::Button("实例化模型"))command={Op::Bind,item.id};
             ui::EndDisabled();
         }else if(bound(e,item)){
             if(ui::Button("解除绑定"))command={Op::Unbind,item.type-1};
@@ -550,17 +663,21 @@ void drawLibrary(App& app) {
     ui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{6,5});
     const auto size=ui::GetContentRegionAvail();
     const float font=ui::GetFontSize();
-    const bool sidebar=size.x>=590&&size.y>=6*(font+4)+ui::GetFrameHeight()+10;
-    toolbar(app,command,sidebar);
+    const auto& assets=app.s.project.assets;
+    const bool show3D=app.s.project.space.enabled||std::any_of(assets.begin(),assets.end(),[](const auto& a){return a.kind==Kind::Mesh;});
+    const int groupCount=show3D?CategoryCount:Meshes;
+    if(st.folder>=groupCount)st.folder=All;
+    const bool sidebar=size.x>=590&&size.y>=groupCount*(font+4)+ui::GetFrameHeight()+10;
+    toolbar(app,command,sidebar,groupCount);
     auto all=collect(app);
     if(sidebar){
-        std::array<int,6> counts{};
+        std::array<int,CategoryCount> counts{};
         counts[0]=int(all.size());
         for(auto& item:all)++counts[item.type];
         const float sideWidth=std::max(132.f,font*8.6f);
         ui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{3,1});
         if(ui::BeginChild("##folders",{sideWidth,0})){
-            folders(st,counts);
+            folders(st,counts,groupCount);
             const auto p=ui::GetWindowPos();
             float x=p.x+ui::GetWindowWidth()-2;
             ui::GetWindowDrawList()->AddLine({x,p.y},{x,p.y+ui::GetWindowHeight()},line);

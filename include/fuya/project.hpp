@@ -1,5 +1,7 @@
 #pragma once
 #include "fuya/core.hpp"
+#include "fuya/graph.hpp"
+#include "fuya/space.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,7 +16,7 @@ namespace fs = std::filesystem;
 enum class Shape { Box, Ball, Star, Ship, Label, Sprite, Gem, Spikes, Panel, Button };
 enum class Motion { None, Bob, Spin, Pulse, Slide, Keys };
 struct Keyframe { float t{},dx{},dy{},angle{},scale{1}; bool operator==(const Keyframe&) const=default; };
-enum class Kind { Image, Audio, Lua };
+enum class Kind { Image, Audio, Lua, Mesh };
 
 struct Asset {
     std::string name; // UTF-8 leaf filename, unique in this project
@@ -73,6 +75,8 @@ struct Scene {
     int goal{}, lives{3};
     bool stars{}, hud{};
     std::vector<Entity> entities;
+    Space space;
+    Graph graph;
 };
 
 // The active scene is editable in place. No inactive scene shares mutable
@@ -275,6 +279,13 @@ struct World {
     int shots{}, detonations{};
     float shake{}, cooldown{}, finishDelay{};
     std::vector<std::string> sounds; // current tick only
+    Space space;
+    GraphState graph;
+    V3 velocity{};
+    int ground{}, gems{}, lastGate{};
+    float coyote{}, jumpQueue{}, finishClock{}, messageClock{}, roll{};
+    std::string hint;
+    bool jumpHeld{}, success{};
     std::vector<ScriptMessage> console; // active scene only, bounded per tick
 };
 // CPU costs cover the most recent tick (including all fixed substeps).

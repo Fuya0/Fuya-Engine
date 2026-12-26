@@ -1,6 +1,7 @@
 #pragma once
 #include "session.hpp"
 #include "library.hpp"
+#include "extensions.hpp"
 #include <array>
 #include <chrono>
 #include <set>
@@ -26,20 +27,21 @@ enum class Op {
     RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next,
     Tab,SceneSelect,AddScene,SceneRename,SceneCopy,Entry,SceneRemove,Destination,PlayHere,Camera,
     MakePrefab,PlacePrefab,SyncPrefab,RevertPrefab,Detach,RemovePrefab,MotionType,Preview,Rewind,Seek,Classic,KeyValue,Reactor,
-    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay
+    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay,NewSpace,Island
 };
 enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Amount, Period, Title, Goal, Lives, Back, Zoom, CenterX, CenterY};
 enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Overlay, ResetScore, Stars, Hud, Follow, Cinematic};
-enum Dock { Scenes, Prefabs, Resources, Timeline, Materials, Monitor, Tree, Properties, SceneView, GameView, Console, PanelCount };
+enum Dock { Scenes, Prefabs, Resources, Timeline, Materials, Monitor, Tree, Properties, SceneView, GameView, Console, GraphView, Catalog, Plugins, PanelCount };
 inline constexpr const char* panels[]{
     "关卡", "预制体   Prefabs", "项目   Project", "动画   Timeline",
     "材质   Materials", "性能   Profiler", "层级树", "检查器   Inspector",
-    "场景   Scene", "游戏   Game", "控制台   Console"
+    "场景   Scene", "游戏   Game", "控制台   Console", "逻辑图   Graph", "资源库   Assets", "插件   Plugins"
 };
 struct LogEntry { std::string time,text;int level{},count{1}; };
 struct Sample {
     float frame{},logic{},views{},render{},resident{},contacts{},particles{};
     int steps{},triangles{};
+    fuya::GpuTiming gpu{};
     float script{},physics{};
     int calls{},scripts{};
     std::size_t luaBytes{};
@@ -57,6 +59,26 @@ struct App {
     fs::path home,projects;
     HWND window{};
     LibraryState library;
+    ToolsState tools;
+    bool graphFocused{};
+    int object3D{},drag3D{},axis3D{},lastScene3D{-1};
+    Camera3D orbit;
+    V3 origin3D{},map3D{};
+    float orbitYaw{},orbitPitch{},range3D{};
+    std::string asset3D;
+    void graphPanel();
+    void pluginsPanel();
+    void catalogPanel();
+    void refreshTools();
+    void spaceView();
+    void spaceTree();
+    void spaceInspector();
+    void spaceAdd(int index);
+    void spaceOp(Op op);
+    void select3D(int id);
+    void resetOrbit();
+    void spaceTools();
+    void smoke3D(const fs::path& dir);
     fs::path workspace;
     void* graphics{};
     bool uiReady{},first{true},openPanel[PanelCount]{};

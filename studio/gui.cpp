@@ -89,14 +89,14 @@ void App::initUI(){
     uiReady=true;
     std::fill_n(openPanel,PanelCount,true);
     s.logSink=[this](const std::wstring& msg,bool error){log(utf8(msg),error?2:msg.starts_with(L"[警告] ")?1:0);};
-    log("Fuya Engine 0.6    ·    Studio 已启动");
+    log("Fuya Engine 0.7    ·    Studio 已启动");
     if(!automated)loadLayout(workspace/"layout.ini");
 }
 void App::saveLayout(const fs::path& path) {
     size_t n{};auto* data=ui::SaveIniSettingsToMemory(&n);
     auto temp=path;temp+=L".tmp";
     std::ofstream out(temp,std::ios::binary);
-    out<<"FUYA6 "<<selectedLayout<<" ";
+    out<<"FUYA7 "<<selectedLayout<<" ";
     for(bool open:openPanel)out<<int(open);
     out<<"\n";out.write(data,std::streamsize(n));out.close();
     if(!out||!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING))
@@ -108,8 +108,8 @@ bool App::loadLayout(const fs::path& path){
     if(!file||file.tellg()>1024*1024)return false;
     file.seekg(0);
     std::string magic,flags;int preset;
-    if(!(file>>magic>>preset>>flags)||magic!="FUYA6"||flags.size()!=PanelCount||
-       flags.find_first_not_of("01")!=flags.npos||preset<0||preset>2)return false;
+    if(!(file>>magic>>preset>>flags)||magic!="FUYA7"||flags.size()!=PanelCount||
+       flags.find_first_not_of("01")!=flags.npos||preset<0||preset>3)return false;
     std::string ini((std::istreambuf_iterator<char>(file)),{});
     if(ini.find("[Docking][Data]")==ini.npos||ini.find("DockSpace")==ini.npos)return false;
     ui::ClearIniSettings();
@@ -130,20 +130,28 @@ void App::dockLayout(int preset){
         ui::DockBuilderSplitNode(node,dir,ratio,&dest,&node);
     };
     auto put=[](unsigned id,std::initializer_list<int> list){for(int i:list)ui::DockBuilderDockWindow(panels[i],id);};
-    if(preset==2){
+    if(preset==3){
+        split(center,ImGuiDir_Right,.23f,right);split(center,ImGuiDir_Down,.52f,bottom);
+        split(center,ImGuiDir_Left,.22f,left);
+        put(center,{SceneView,GameView});put(left,{Tree,Scenes,Plugins});
+        put(bottom,{GraphView,Resources,Catalog,Console,Timeline,Materials,Prefabs});put(right,{Properties,Monitor});
+    }else if(preset==2){
         split(center,ImGuiDir_Down,.34f,bottom);split(bottom,ImGuiDir_Right,.56f,info);
         split(center,ImGuiDir_Left,.22f,left);
-        put(center,{GameView,SceneView});put(left,{Tree,Properties,Scenes});
-        put(bottom,{Console,Resources,Prefabs,Materials,Timeline});put(info,{Monitor});
+        put(center,{GameView,SceneView});put(left,{Tree,Properties,Scenes,Plugins});
+        put(bottom,{Console,Resources,GraphView,Catalog,Prefabs,Materials,Timeline});put(info,{Monitor});
     } else {
         split(center,ImGuiDir_Right,std::clamp(354*scale/size.x,.19f,.28f),right);
         split(center,ImGuiDir_Down,std::clamp(269*scale/size.y,.24f,.33f),bottom);
         split(center,ImGuiDir_Left,std::clamp(249*scale/(size.x-345*scale),.16f,.26f),left);
         if(preset==1)split(center,ImGuiDir_Right,.5f,game);
         split(bottom,ImGuiDir_Right,std::clamp(415*scale/(size.x-345*scale),.29f,.42f),info);
-        put(left,{Tree,Scenes});put(right,{Properties});
+        put(left,{Tree,Scenes});put(right,{Properties,Plugins});
         put(center,{SceneView});put(game?game:center,{GameView});
-        put(bottom,{Resources,Materials,Prefabs,Timeline});put(info,{Monitor,Console});
+        if(s.project.space.enabled){
+            put(bottom,{Resources,Catalog,GraphView,Timeline,Materials,Prefabs});
+        }else put(bottom,{Resources,Materials,Prefabs,Timeline,Catalog,GraphView});
+        put(info,{Monitor,Console});
     }
     ui::DockBuilderFinish(dockRoot);setup=-1;
     revealPanel(s.running||preset==2?GameView:SceneView);
@@ -171,7 +179,7 @@ void App::shortcuts(){
         if(press(ImGuiKey_Y))go(Op::Redo);
         if(press(ImGuiKey_N))go(Op::New);
         if(press(ImGuiKey_O))go(Op::Open);
-        if(press(ImGuiKey_D))go(Op::Duplicate);
+        if(!graphFocused&&press(ImGuiKey_D))go(Op::Duplicate);
         if(press(ImGuiKey_L)&&io.KeyShift)setup=0;
         return;
     }
@@ -180,6 +188,7 @@ void App::shortcuts(){
         if(press(ImGuiKey_R))go(Op::Replay);
         return;
     }
+    if(graphFocused)return;
     if(press(ImGuiKey_W))go(Op::Tool,0);
     if(press(ImGuiKey_E))go(Op::Tool,1);
     if(press(ImGuiKey_R))go(Op::Tool,2);
@@ -197,6 +206,7 @@ void App::shortcuts(){
 }
 
 void App::createMenu(){
+    if(s.project.space.enabled){spaceTools();return;}
     const char* devices[]{"静态地台","合金梁","弹射器","反应堆","玻璃支柱","火花源"};
     ui::BeginDisabled(s.running);
     ui::TextDisabled("物理与特效");
@@ -230,7 +240,8 @@ void App::mainMenu(){
         if(ui::MenuItem(name,key))go(op,arg);
     };
     if(menu("文件")){
-        item("新建空白项目",Op::New,"Ctrl+N");item("打开项目",Op::Open,"Ctrl+O");
+        item("新建空白 3D 项目",Op::NewSpace);item("新建云端回路  /  3D",Op::Island);ui::Separator();
+        item("新建空白 2D 项目",Op::New,"Ctrl+N");item("打开项目",Op::Open,"Ctrl+O");
         item("保存项目",Op::Save,"Ctrl+S");item("打开目录",Op::Folder);ui::Separator();
         item("新建弹射示例",Op::Reactor);item("新建多场景示例",Op::Example);item("新建单场景示例",Op::Classic);
         ui::Separator();item("导出游戏",Op::Export,"Ctrl+B");
@@ -247,7 +258,7 @@ void App::mainMenu(){
     if(menu("创建")){createMenu();ui::EndPopup();}
     ui::SameLine(0,2);
     if(menu("窗口")){
-        for(int i:{SceneView,GameView,Tree,Properties,Scenes,Resources,Materials,Prefabs,Timeline,Console,Monitor})
+        for(int i:{SceneView,GameView,Tree,Properties,Scenes,Resources,Materials,Prefabs,Timeline,Console,Monitor,GraphView,Catalog,Plugins})
             if(ui::MenuItem(panels[i],nullptr,openPanel[i]))revealPanel(i);
         ui::Separator();
         if(ui::MenuItem("命令搜索","Ctrl+K"))wantCommand=true;
@@ -295,7 +306,7 @@ void App::mainMenu(){
     auto workspaceAt=ui::GetCursorScreenPos();
     if(menu("   工作区    ")){
         int i=0;
-        for(auto name:{"默认布局","双视图布局","运行诊断布局"}){
+        for(auto name:{"默认布局","双视图布局","运行诊断布局","逻辑开发布局"}){
             if(ui::MenuItem(name,nullptr,i==selectedLayout))setup=i;
             ++i;
         }
@@ -326,7 +337,7 @@ void App::mainMenu(){
         for(int i=0;i<PanelCount;++i)if(match(i==Scenes?"关卡   Scenes":i==Tree?"层级树   Hierarchy":panels[i]))revealPanel(i);
         for(auto [name,op]:{std::pair{"保存项目   Ctrl+S",Op::Save},{"从入口运行 / 停止    F5",Op::Play},
             {"运行本关    F6",Op::PlayHere},{"导出 EXE    Ctrl+B",Op::Export},{"新建项目   Ctrl+N",Op::New},
-            {"打开项目   Ctrl+O",Op::Open},{"导入资源",Op::Import},{"碰撞调试   F8",Op::OverlayPhysics}})
+            {"新建 3D 项目",Op::NewSpace},{"新建云端回路",Op::Island},{"打开项目   Ctrl+O",Op::Open},{"导入资源",Op::Import},{"碰撞调试   F8",Op::OverlayPhysics}})
             if(match(name))go(op);
         if(match("双视图布局"))setup=1;
         if(match("恢复默认布局"))setup=0;
@@ -336,23 +347,24 @@ void App::mainMenu(){
 }
 
 void App::workspaceUI(){
+    graphFocused=false;
     mainMenu();
     auto* vp=ui::GetMainViewport();
     const float top=52*scale,foot=27*scale;
     strip("###fuya-dock",vp,top,vp->Size.y-top-foot,0x0d1015);
-    dockRoot=ui::GetID("FuyaDock06");
+    dockRoot=ui::GetID("FuyaDock07");
     bool resetting=setup>=0||!ui::DockBuilderGetNode(dockRoot);
     if(resetting)dockLayout(std::max(0,setup));
     ui::DockSpace(dockRoot,{0,0});
     ui::End();
 
     gameVisible=false;
-    for(int id:{Tree,Scenes,SceneView,GameView,Properties,Resources,Materials,Prefabs,Timeline,Monitor,Console}) {
+    for(int id:{Tree,Scenes,SceneView,GameView,Properties,Resources,Materials,Prefabs,Timeline,Monitor,Console,GraphView,Catalog,Plugins}) {
         if(!openPanel[id])continue;
         bool viewPanel=id==SceneView||id==GameView;
         if(viewPanel)ui::PushStyleVar(ImGuiStyleVar_WindowPadding,{0,0});
         ui::SetNextWindowSize({(viewPanel?780.f:425.f)*scale,470*scale},ImGuiCond_FirstUseEver);
-        if(resetting&&(id==Tree||id==Monitor||id==(selectedLayout==2?Console:Resources)))ui::SetNextWindowFocus();
+        if(resetting&&(id==Tree||(selectedLayout==3?id==Properties:id==Monitor)||id==(selectedLayout==2?Console:selectedLayout==3?GraphView:Resources)))ui::SetNextWindowFocus();
         if(id==focusPanel&&focusFrames>0){ui::SetNextWindowFocus();--focusFrames;}
         bool visible=ui::Begin(panels[id],&openPanel[id],viewPanel?
             ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse:0);
@@ -373,6 +385,9 @@ void App::workspaceUI(){
             case Timeline:animation();break;
             case Monitor:profiler();break;
             case Console:console();break;
+            case GraphView:graphPanel();break;
+            case Catalog:catalogPanel();break;
+            case Plugins:pluginsPanel();break;
             }
         }
         ui::End();
@@ -391,8 +406,8 @@ void App::workspaceUI(){
     ui::SetCursorPos({vp->Size.x-548*scale,4*scale});
     ui::TextColored(s.running?aqua:azure,"%s",s.running?s.paused?"暂停":"运行":"编辑");
     ui::SameLine(0,18*scale);
-    ui::TextDisabled("%s%s     %s     Win64      /      FUYA   0.6.0",fps?std::format("{} FPS     ",fps).c_str():"",
-        s.running?"120 Hz":"2D",c.software()?"WARP":"D3D11");
+    ui::TextDisabled("%s%s     %s     Win64      /      FUYA   0.7.0",fps?std::format("{} FPS     ",fps).c_str():"",
+        s.running?"120 Hz":s.project.space.enabled?"3D":"2D",c.software()?"WARP":"D3D11");
     if(!s.exported.empty()){
         ui::SameLine(0,15*scale);ui::TextColored(aqua,"打开产物");
         if(ui::IsItemClicked())go(Op::BuildFolder);

@@ -613,6 +613,7 @@ void livePanel(App& a){
 } // namespace
 
 void drawInspector(App& a){
+    if(a.s.project.space.enabled&&(a.s.running||a.object3D||!a.s.selected())){a.spaceInspector();return;}
     auto& s=a.s;
     ui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(6,5));
     ui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(6,4));

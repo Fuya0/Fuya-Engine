@@ -56,7 +56,7 @@ try {
         if ($LASTEXITCODE) { throw 'Regression tests failed' }
     }
     if(-not $CoreOnly){
-        & $cmake --install $build --config Release --prefix (Join-Path $work 'bin-0.6')
+        & $cmake --install $build --config Release --prefix (Join-Path $work 'bin-0.7')
         if ($LASTEXITCODE){ throw 'Packaging failed' }
     }
 } finally {

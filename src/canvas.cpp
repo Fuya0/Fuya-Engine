@@ -1,4 +1,7 @@
 #include "fuya/canvas.hpp"
+#include "fuya/project.hpp"
+#include <DirectXMath.h>
+#include <cstring>
 
 #include <windows.h>
 #include <d2d1_2.h>
@@ -330,6 +333,8 @@ public:
 };
 
 #include "materials.inl"
+#include "gpu_query.inl"
+#include "spatial.inl"
 
 struct Halo {
     unsigned rgb{};
@@ -357,6 +362,8 @@ struct Surface {
     };
     std::map<unsigned,Layer> layers;
     ComPtr<ID3D11RenderTargetView> screen;
+    GpuQueries counters;
+    SpatialPass spatial;
     Materials materials;
     Textures textures;
     Paths paths;
@@ -525,7 +532,8 @@ void Surface::capture(std::wstring_view path) {
 struct Canvas::Impl {
     HWND window{};
     UINT width{}, height{};
-    bool drawing{};
+    bool drawing{}, profile{};
+    std::uint64_t serial{};
     unsigned clips{};
     std::vector<D2D1_MATRIX_3X2_F> transforms;
     std::unique_ptr<Surface> surface;
@@ -585,7 +593,9 @@ bool Canvas::begin(Color clear) {
         state.rebuild();
     }
     auto* dc = state.surface->painter.Get();
-    state.surface->materials.begin();
+    auto& f=*state.surface;
+    f.counters.begin(f.device.Get(),f.immediate.Get(),++state.serial,state.profile,f.software);
+    f.materials.begin();
     dc->BeginDraw();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->Clear(rgba(clear));
@@ -600,6 +610,7 @@ void Canvas::end(bool vsync) {
     impl_->drawing = false;
     try {
         check(frame.painter->EndDraw(), "Direct2D EndDraw");
+        frame.counters.end(frame.immediate.Get());
         if (frame.lost) impl_->surface.reset();
         else frame.present(vsync);
     } catch (const GraphicsError& error) {
@@ -791,6 +802,31 @@ bool Canvas::material(float x,float y,float w,float h,unsigned shader,unsigned r
     }
 }
 
+void Canvas::profileGpu(bool enable) {impl_->profile=enable;}
+
+GpuTiming Canvas::gpuTiming() const {
+    return impl_->surface ? impl_->surface->counters.current() : GpuTiming{};
+}
+
+std::span<const GpuTiming> Canvas::resolvedTimings() const {
+    if(!impl_->surface)return {};
+    return impl_->surface->counters.results();
+}
+
+void Canvas::spatial(const studio::Project& project,const studio::Space& space,float time,int selected) {
+    auto& f=impl_->frame();
+    if(f.lost||project.width<=0||project.height<=0)return;
+    try {
+        auto* bitmap=f.spatial.render(f.device.Get(),f.immediate.Get(),f.painter.Get(),f.counters,
+                                      project,space,time,selected,f.software);
+        const auto box=D2D1::RectF(0,0,float(project.width),float(project.height));
+        f.painter->DrawBitmap(bitmap,&box,1.f,D2D1_INTERPOLATION_MODE_LINEAR,nullptr,nullptr);
+    } catch(const GraphicsError& error) {
+        if(deviceLost(error.code))f.lost=true;
+        else throw;
+    }
+}
+
 void* Canvas::device() const {
     return impl_->surface ? impl_->surface->device.Get() : nullptr;
 }
@@ -843,7 +879,9 @@ void Canvas::overlay(const std::function<void()>& draw) {
     }
     ID3D11RenderTargetView* target=f.screen.Get();
     f.immediate->OMSetRenderTargets(1,&target,nullptr);
+    f.counters.ui(f.immediate.Get(),true);
     draw();
+    f.counters.ui(f.immediate.Get(),false);
     f.immediate->OMSetRenderTargets(0,nullptr,nullptr);
     f.painter->BeginDraw();
 }

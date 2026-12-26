@@ -60,6 +60,7 @@ void dropAsset(App& a,int i,int target,Vec2 point){
 }
 
 void App::hierarchy(){
+    if(s.project.space.enabled){spaceTree();return;}
     auto& p=s.project;
     float available=ui::GetContentRegionAvail().x;
     ui::SetNextItemWidth(std::max(68.f,available-41*scale));
@@ -213,6 +214,7 @@ void* App::swatch(int surfaceId) {
 }
 
 void App::views(bool game){
+    if(!game&&s.project.space.enabled&&(!s.selected()||object3D||s.running)){spaceView();return;}
     auto& p=s.project;
     auto* d=ui::GetWindowDrawList();
     auto width=ui::GetContentRegionAvail().x;
@@ -227,11 +229,15 @@ void App::views(bool game){
         return click;
     };
     if(!game){
-        const char* tools[]{"移动","旋转","缩放","平移"};
+        if(p.space.enabled){
+            if(ui::Button("返回 3D"))select3D(0);
+            ui::SameLine();
+        }
+        const char* toolNames[]{"移动","旋转","缩放","平移"};
         const char* keys[]{"W","E","R","Q"};
         for(int i=0;i<4;++i){
             if(i)ui::SameLine(0,3*scale);
-            if(toggle(width<430*scale?keys[i]:tools[i],tool==i,keys[i]))tool=i;
+            if(toggle(width<430*scale?keys[i]:toolNames[i],tool==i,keys[i]))tool=i;
         }
         ui::SameLine(0,10*scale);
         if(toggle("网格",grid,"切换 16 像素网格与吸附"))grid=!grid;
@@ -258,7 +264,7 @@ void App::views(bool game){
             go(s.running?Op::Pause:Op::PlayHere);
         ui::SameLine();
         if(toggle(slow?"0.25x":"1.0x",slow,"切换四分之一速度"))go(Op::Slow);
-        if(width>322*scale){ui::SameLine();if(toggle("碰撞",debugPhysics,"F8"))go(Op::OverlayPhysics);}
+        if(!p.space.enabled&&width>322*scale){ui::SameLine();if(toggle("碰撞",debugPhysics,"F8"))go(Op::OverlayPhysics);}
         if(s.running&&width>406*scale){ui::SameLine();if(ui::Button("重试"))go(Op::Replay);}
         if(width>490*scale){
             ui::SameLine();auto* sc=s.running?p.scene(s.game.world().sceneId):&p;
@@ -415,6 +421,12 @@ void App::views(bool game){
             stage.draw(c,p,&w,w.time,debugPhysics);
         } else if(game) {
             World initial;initial.entities=p.entities;initial.sceneId=p.sceneId;initial.lives=p.lives;
+            if(p.space.enabled){
+                initial.space=p.space;
+                if(initial.space.camera.follow)for(auto& o:p.space.objects)if(o.visible&&o.role==Role3D::Player){
+                    initial.space.camera.target=initial.space.camera.target+o.pos;break;
+                }
+            }
             for(auto& e:p.entities)if(e.launcher)initial.anchor={e.x,e.y};
             stage.draw(c,p,&initial,.25f,debugPhysics);
         } else if(preview||record||previewAt>0){

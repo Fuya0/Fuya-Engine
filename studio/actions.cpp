@@ -135,6 +135,9 @@ void App::seek(float x) {
     stale=true;
 }
 void App::sceneChanged() {
+    if(lastScene3D!=s.project.sceneId||!s.project.space.find(object3D)||s.selection)object3D=0;
+    drag3D=0;
+    if(s.project.space.enabled&&lastScene3D!=s.project.sceneId)resetOrbit();
     layerScroll=0;stopPreview();drag=false;extras.clear();collapsed.clear();treeQuery.clear();record=false;
     pan={};viewZoom=1;tool=axis=0;feedback.clear();
     auto scenes=s.orderedScenes();
@@ -175,6 +178,7 @@ void App::play(bool restart) {
         particleLog={};contactLog={};sampleIndex=0;
         s.play(playHere);
         if(s.running){revealPanel(GameView);gameInput=true;}else revealPanel(Console);
+        if(s.running&&s.project.space.enabled)s.say(L"WASD 移动  ·  空格跳跃    P 暂停    Esc 停止");
         if(s.running&&s.project.industrial)s.say(L"拖住蓝色能量球向左下方拉，松手发射    ·    空格回收    ·    P 暂停    ·    F8 物理调试");
     }
 }
@@ -190,10 +194,13 @@ void App::go(Op op,int n) {
         s.say(L"停止试玩后可修改场景。双击 Lua 脚本可在试玩中热更新。",true);return;
     }
     auto& p=s.project;auto e=s.selected();
+    if(!s.running&&p.space.enabled&&object3D&&(op==Op::Duplicate||op==Op::Delete||op==Op::Up||
+        op==Op::Down||op==Op::Center||(op==Op::Edit&&n==Name))){spaceOp(op);return;}
+    if(op==Op::Select||op==Op::Create||op==Op::PlacePrefab)object3D=0;
     switch(op) {
-    case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
+    case Op::NewSpace:case Op::Island:case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
         if(!canLeave()) break;
-        const std::wstring prefix=op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":op==Op::Reactor?L"裂核行动":L"星潮信使";
+        const std::wstring prefix=op==Op::NewSpace?L"我的3D游戏":op==Op::Island?L"云端回路":op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":op==Op::Reactor?L"裂核行动":L"星潮信使";
         int seq=1;
         while(fs::exists(projects/(prefix+std::to_wstring(seq)))) ++seq;
         auto name=automated ? std::optional<std::wstring>{L"拾星"} : prompt(window,L"新建项目  ·  游戏名称",prefix+std::to_wstring(seq));
@@ -201,7 +208,7 @@ void App::go(Op op,int n) {
         if(!validName(*name)) {s.say(L"请输入可用的 Windows 文件夹名，最多 60 个字符",true);break;}
         const auto dir=projects/ *name;
         auto file=dir/(*name+L".fuya");
-        if(op==Op::Reactor?s.demolition(file):op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic)) {
+        if((op==Op::Island||op==Op::NewSpace)?s.skyway(file,op==Op::NewSpace):op==Op::Reactor?s.demolition(file):op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic)) {
             defaults();
         }
         break;
@@ -319,7 +326,10 @@ void App::go(Op op,int n) {
     }
     case Op::PickAsset:case Op::Bind:if(n>=0&&n<int(p.assets.size())) {
         assetIndex=n;
-        if(!s.running&&op==Op::Bind) s.bind(p.assets[n].name);
+        if(!s.running&&op==Op::Bind){
+            if(p.space.enabled&&p.assets[n].kind==Kind::Mesh){asset3D=p.assets[n].name;spaceAdd(8);}
+            else s.bind(p.assets[n].name);
+        }
         if(p.assets[n].kind==Kind::Audio) stage.play(p.assets[n].name);
     }break;
     case Op::Unbind:if(e){s.mark();(n==0?e->image:n==1?e->sound:e->script).clear();}break;

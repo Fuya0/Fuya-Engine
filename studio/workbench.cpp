@@ -46,6 +46,7 @@ bool App::hasLauncher() const {
 }
 
 void App::defaults() {
+    object3D=0;lastScene3D=-1;asset3D.clear();refreshTools();
     auto& p=s.project;
     tab=Resources;library={};extras.clear();
     inspectorPage=p.industrial?1:0;cameraTab=false;
@@ -53,6 +54,8 @@ void App::defaults() {
     debugPhysics=slow=false;
     if(p.industrial)for(auto& item:p.entities)if(item.explosive){s.selection=item.id;break;}
     sceneChanged();
+    if(p.space.enabled&&!s.selection)for(auto& o:p.space.objects)
+        if(o.visible&&o.role==Role3D::Player){select3D(o.id);break;}
 }
 
 void App::setView(float z,Vec2 at) {

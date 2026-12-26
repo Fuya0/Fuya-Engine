@@ -60,7 +60,7 @@ fs::path choose(HWND owner,bool project,const fs::path& start) {
     OPENFILENAMEW dlg{sizeof(OPENFILENAMEW)};
     dlg.hwndOwner=owner;
     dlg.lpstrFilter=project ? L"Fuya 项目 (*.fuya)\0*.fuya\0\0":
-        L"图片、声音和脚本\0*.png;*.wav;*.lua\0PNG 图片\0*.png\0WAV 声音\0*.wav\0Lua 脚本\0*.lua\0\0";
+        L"全部支持的资源\0*.png;*.wav;*.lua;*.obj\0PNG 图片\0*.png\0WAV 声音\0*.wav\0Lua 脚本\0*.lua\0OBJ 三维网格\0*.obj\0\0";
     dlg.lpstrInitialDir=start.c_str();dlg.lpstrFile=name.data();dlg.nMaxFile=DWORD(name.size());
     dlg.lpstrTitle=project?L"打开 Fuya 项目":L"导入到当前项目";
     dlg.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
@@ -76,12 +76,15 @@ void help(HWND owner) {
         L"层级    拖到另一个对象下创建父子关系，拖回场景名解除。Ctrl+点击可多选移动。\n"
         L"场景    W 移动，E 旋转，R 缩放，Q 平移，F 聚焦。滚轮缩放，中键平移。\n"
         L"检查器    添加、删除和编辑组件。选择场景名可调整相机、重力与胜负跳转。\n"
-        L"项目    从文件夹拖入 PNG、WAV 或 Lua。将素材拖至场景对象，双击脚本编辑。\n\n"
+        L"项目    可导入 PNG、WAV、Lua 和 OBJ。双击模型在 3D 场景实例化。资源库可查引用。\n"
+        L"逻辑图    右键新建，拖动右侧端口连线，Alt+单击端口断开。双击编辑，试算可预览执行。\n"
+        L"插件    启用或停用扩展命令，只加载来源可信的插件。\n\n"
+        L"云端回路    F5 运行，WASD 移动，空格跳跃。集齐水晶后进入传送门。\n"
         L"裂核行动    F5 运行，向左下拉动蓝球发射。第二关再向下拉一些。\n"
         L"F6 运行当前关    F8 碰撞调试    P 暂停    F10 单步    R 重试    Esc 停止\n"
-        L"控制台    查看脚本输出、警告与错误。性能面板可冻结采样并导出 CSV。\n\n"
+        L"控制台    查看脚本输出、警告与错误。性能面板可查看 GPU 耗时，冻结采样并导出 CSV。\n\n"
         L"Ctrl+N 新建    Ctrl+O 打开    Ctrl+S 保存    Ctrl+Z / Y 撤销与重做    Ctrl+B 导出",
-        L"Fuya Engine   /   0.6   快速入门",MB_OK|MB_ICONINFORMATION);
+        L"Fuya Engine   /   0.7   快速入门",MB_OK|MB_ICONINFORMATION);
 }
 
 struct ScriptWindow {

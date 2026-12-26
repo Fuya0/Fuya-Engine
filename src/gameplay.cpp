@@ -1,3 +1,4 @@
+#include "space_game.hpp"
 #include "fuya/project.hpp"
 #include "fuya/rigid.hpp"
 
@@ -552,6 +553,17 @@ struct Game::Impl {
         auto& world = ctx.world;
         const auto& old = source.ctx.world;
         world.time = old.time;
+        world.graph=old.graph;world.jumpHeld=old.jumpHeld;
+        if(world.space.enabled&&old.space.enabled){
+            world.ground=old.ground;world.gems=old.gems;world.velocity=old.velocity;world.coyote=old.coyote;
+            world.finishClock=old.finishClock;world.success=old.success;world.lastGate=old.lastGate;
+            world.jumpQueue=old.jumpQueue;world.space.camera.target=old.space.camera.target;
+            world.space.sparks=old.space.sparks;world.space.unlocked=old.space.unlocked;
+            for(auto& o:world.space.objects)if(auto* prev=old.space.find(o.id);prev&&o.role==prev->role){
+                if(o.role==Role3D::Player||o.role==Role3D::Mover)o.pos=prev->pos;
+                if(o.role==Role3D::Pickup)o.visible=prev->visible;
+            }
+        }
         world.totalTime = old.totalTime;
         world.totalScore = old.totalScore;
         world.hovered = old.hovered;
@@ -612,6 +624,16 @@ struct Game::Impl {
             challenge |= e.explosive || e.launcher;
         }
         timed |= challenge;
+        ctx.world.space=scene.space;
+        if(scene.space.enabled){
+            auto& m=ctx.world.space;
+            m.unlocked=scene.goal==0;
+            for(auto& o:m.objects)if(o.visible&&o.role==Role3D::Player){
+                timed=true;
+                if(m.camera.follow)m.camera.target=m.camera.target+o.pos;
+                break;
+            }
+        }
         rigid::initialize(ctx.physics, ctx.world);
         if (old) inherit(*old);
         error=hierarchyOrder(scene.entities,hierarchy);
@@ -671,10 +693,10 @@ struct Game::Impl {
         auto& world = ctx.world;
         if (obstacle.pickup) {
             obstacle.visible = false;
-            ctx.add(1);
+            if(!fireGraph(world,*ctx.scene,GraphEvent::Pickup))ctx.add(1);
             ctx.play(obstacle.sound);
         } else if (obstacle.hazard && immunity <= 0 && initialLives > 0) {
-            world.lives = std::max(0, world.lives - 1);
+            if(!fireGraph(world,*ctx.scene,GraphEvent::Danger))world.lives = std::max(0, world.lives - 1);
             immunity = 1;
             ctx.play(obstacle.sound);
         }
@@ -691,6 +713,11 @@ struct Game::Impl {
         ctx.dt = seconds;
         ctx.budget = sceneInstructions;
         rememberParents();
+        if(world.time==0)fireGraph(world,*ctx.scene,GraphEvent::Enter);
+        if(!world.space.enabled){
+            if(pad.action&&!world.jumpHeld)fireGraph(world,*ctx.scene,GraphEvent::Jump);
+            world.jumpHeld=pad.action;
+        }
         world.time += seconds;
         if (timed) world.totalTime += seconds;
         immunity = std::max(0., immunity - seconds);
@@ -702,6 +729,12 @@ struct Game::Impl {
         }
 
         followParents();
+        if(world.space.enabled){
+            auto begin=std::chrono::steady_clock::now();
+            advanceSpace(world,*ctx.scene,pad,seconds);
+            tickCost.physicsMs+=std::chrono::duration<float,std::milli>(std::chrono::steady_clock::now()-begin).count();
+            return true;
+        }
         std::set<Contact> now;
         bool outOfShots = false;
         if (physical || !ctx.physics.pending.empty() || !ctx.physics.fuses.empty() ||
@@ -756,7 +789,12 @@ struct Game::Impl {
         if (world.phase == Phase::Playing) {
             if (initialLives > 0 && world.lives <= 0) world.phase = Phase::Lost;
             else if (goal > 0 && world.score >= goal) {
-                if (!challenge) world.phase = Phase::Won;
+                if (!challenge){
+                    if(!world.lastGate){
+                        world.lastGate=1;
+                        if(!fireGraph(world,*ctx.scene,GraphEvent::Portal))world.phase=Phase::Won;
+                    }
+                }
                 else {
                     // Let fragments, shockwaves and secondary detonations play
                     // before a win screen replaces the current world.
@@ -842,6 +880,10 @@ struct Game::Impl {
                             [&](const Entity& e) { return missing(e.target); })) {
                 error = scene->sceneName + ": invalid scene, zoom or destination";
                 return {};
+            }
+            if(!validateGraph(scene->graph,error))return {};
+            for(auto& name:graphSounds(scene->graph))if(!data->asset(name)){
+                error=scene->sceneName+" • 找不到声音 "+name;return {};
             }
             std::vector<ParentLink> order;
             error=hierarchyOrder(scene->entities,order);

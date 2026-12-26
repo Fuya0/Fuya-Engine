@@ -248,6 +248,7 @@ void Session::bind(std::string_view name) {
     if(running) return;
     const auto a=project.asset(name);
     if(!a) return;
+    if(a->kind==Kind::Mesh){say(L"在 3D 场景中添加或拖入模型",true);return;}
     if(!selected()&&a->kind==Kind::Image) create(Shape::Sprite);
     auto e=selected();
     if(!e){say(L"先选择一个场景对象，再绑定资源",true);return;}
@@ -262,8 +263,13 @@ bool Session::removeResource(std::size_t i) {
     const auto name=project.assets[i].name;
     auto uses=[&](const auto& list){return std::any_of(list.begin(),list.end(),[&](const Entity& e){
         return e.script==name||e.image==name||e.sound==name;});};
-    if(uses(project.entities)||uses(project.prefabs)||std::any_of(project.scenes.begin(),project.scenes.end(),
-       [&](const auto& scene){return uses(scene.entities);}))
+    auto linked=[&](const Scene& scene){
+        for(auto& o:scene.space.objects)if(o.mesh==name)return true;
+        for(auto& sound:graphSounds(scene.graph))if(sound==name)return true;
+        return uses(scene.entities);
+    };
+    if(linked(project)||uses(project.prefabs)||std::any_of(project.scenes.begin(),project.scenes.end(),
+       linked))
         return say(L"此资源在场景或预制体中仍有引用，请先解除绑定",true);
     project.assets.erase(project.assets.begin()+i);
     // Restoring old objects must never resurrect a dangling asset reference.
@@ -379,7 +385,7 @@ bool Session::build(const fs::path& player) {
     watch();
     std::string err;
     const auto* first=project.scene(project.entry);
-    if(!first||first->entities.empty()) return say(L"请在入口场景添加对象",true);
+    if(!first||(first->entities.empty()&&(!first->space.enabled||first->space.objects.empty()))) return say(L"请在入口场景添加对象",true);
     Game probe;
     if(!probe.start(project,err)) return say(wide(err),true);
     if(!save()) return false;
@@ -406,7 +412,7 @@ void Session::relayConsole() {
     for(const auto& event:game.world().console){
         if(consoleLines_>=64){
             if(consoleLines_==64){
-                logSink(L"[警告] Lua 输出过于频繁，已暂时省略后续消息",false);
+                logSink(L"[警告] 运行输出过于频繁，已暂时省略后续消息",false);
                 ++consoleLines_;
             }
             break;
@@ -414,7 +420,8 @@ void Session::relayConsole() {
         ++consoleLines_;
         auto line=wide(event.text);
         if(line.empty())line=L"无法显示非 UTF-8 消息";
-        logSink((event.warning?L"[警告] [Lua] ":L"[Lua] ")+line,false);
+        if(line.starts_with(L"[Graph] "))logSink(line,false);
+        else logSink((event.warning?L"[警告] [Lua] ":L"[Lua] ")+line,false);
     }
 }
 bool Session::step(const Pad& input) {
@@ -477,6 +484,7 @@ bool Session::addScene(std::string name,bool copy) {
     if(project.scene(id)) {id=1;while(project.scene(id))++id;}
     mark();
     Scene fresh;
+    fresh.space.enabled=project.space.enabled;
     if(copy) fresh=static_cast<const Scene&>(project);
     fresh.sceneId=id;fresh.sceneName=std::move(name);
     project.scenes.push_back(std::move(fresh));

@@ -257,5 +257,6 @@ void App::smoke(const fs::path& dir) {
     press(Op::Stop);press(Op::Export);
     require(!s.exported.empty()&&fs::exists(s.exported),"export reactor");
     fs::copy_file(s.exported,dir/L"Reactor.exe",fs::copy_options::overwrite_existing);
+    smoke3D(dir);
 }
 } // namespace studio

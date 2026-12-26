@@ -1,4 +1,5 @@
 #include "fuya/stage.hpp"
+#include "../tests/sky_route.hpp"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -27,19 +28,21 @@ std::wstring wide(std::string_view source) {
 }
 
 struct Options {
-    bool smoke{},flow{},reactor{};
+    bool smoke{},flow{},reactor{},sky{},blank3D{};
     Options() {
         int count{};
         auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!args) return;
         for (int i=1;i<count;++i) {
             const std::wstring_view arg=args[i];
+            blank3D |= arg==L"--smoke-blank3d";
+            sky |= arg==L"--smoke-sky";
             flow |= arg==L"--smoke-flow";
             reactor |= arg==L"--smoke-reactor";
             smoke |= arg==L"--smoke";
         }
         LocalFree(args);
-        smoke |= flow||reactor;
+        smoke |= blank3D||sky||flow||reactor;
     }
 };
 
@@ -265,6 +268,7 @@ struct BlastCheck {
 int run(HINSTANCE instance, const Options& options) {
     const bool smoke=options.smoke;
     FlowCheck flow;
+    sky_qa::Route route;
     BlastCheck blast;
     Project project;
     std::string error;
@@ -315,6 +319,14 @@ int run(HINSTANCE instance, const Options& options) {
             clock.reset();
             last = Timer::now();
         }
+        if(options.sky){
+            Pad p=route.next(game.world());
+            auto key=[&](int vk,bool down){
+                if(window.held[vk]!=down)SendMessageW(window.handle,down?WM_KEYDOWN:WM_KEYUP,vk,0);
+            };
+            key(VK_LEFT,p.left);key(VK_RIGHT,p.right);key(VK_UP,p.up);key(VK_SPACE,p.action);
+        }
+        if(options.blank3D&&frame==20)SendMessageW(window.handle,WM_KEYDOWN,VK_UP,0);
         if (options.flow) flow.before(window,game.world());
         if (options.reactor) blast.before(window,game.world());
         const auto now = Timer::now();
@@ -349,7 +361,24 @@ int run(HINSTANCE instance, const Options& options) {
         if (window.paused && game.world().phase == Phase::Playing) pausedCard(canvas, w, h);
         canvas.unclip();
         bool complete=false;
-        if (options.flow) complete=flow.capture(canvas,game.world());
+        if(options.blank3D){
+            if(++frame>380)throw std::runtime_error("Blank 3D project did not finish");
+            if(game.world().phase!=Phase::Playing){
+                if(game.world().phase!=Phase::Won||game.world().score!=3)throw std::runtime_error("Blank 3D score");
+                fs::create_directories(".codex/qa");
+                canvas.savePng(L".codex/qa/player.png");
+                complete=true;
+            }
+        }else if(options.sky){
+            if(route.frame==19&&route.scene==game.world().sceneId){
+                fs::create_directories(".codex/qa");
+                canvas.savePng(L".codex/qa/sky"+std::to_wstring(route.scene)+L".png");
+                if(route.scene==5){
+                    if(game.world().totalScore!=9)throw std::runtime_error("Skyway incorrect score");
+                    complete=true;
+                }
+            }
+        }else if (options.flow) complete=flow.capture(canvas,game.world());
         else if(options.reactor)complete=blast.capture(canvas,game.world());
         else if (smoke && ++frame == 60) {
             complete=true;

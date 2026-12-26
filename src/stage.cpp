@@ -1505,7 +1505,8 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     const Vec2 half{p.width*.5f,p.height*.5f};
     const Vec2 center=world?cameraCenter(scene,p.width,p.height,entities):half;
     const float zoom=world?scene.zoom:1;
-    if (scene.industrial) impl_->foundry.draw(canvas,p,time,center-half);
+    if(scene.space.enabled) canvas.spatial(p,world&&world->space.enabled?world->space:scene.space,time);
+    else if (scene.industrial) impl_->foundry.draw(canvas,p,time,center-half);
     else if (scene.stars && scene.cinematic) impl_->cosmos.draw(canvas,p,scene,time,center-half);
     else if(scene.stars) impl_->sky.draw(canvas,p,scene.background,time);
     else canvas.rect(0,0,float(p.width),float(p.height),rgb(scene.background));
@@ -1543,7 +1544,27 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
         if(debug)debugShapes(canvas,entities,world);
     }
     if(cinematic) fx.alert(canvas,float(p.width),float(p.height));
-    if(scene.hud&&scene.industrial)rangeHud(canvas,p,scene,world);
+    if(scene.hud&&scene.space.enabled){
+        auto& c=canvas;
+        float k=std::min(p.width/960.f,p.height/540.f);
+        Local frame(c,0,0,0,k,k);
+        float width=p.width/k,height=p.height/k;
+        auto ink=rgb(0x0a2137,.86f),accent=rgb(0x85fff0);
+        c.rect(20,18,196,44,ink,12);
+        c.rect(32,31,4,18,accent,2);
+        c.text(wide(scene.sceneName),44,18,165,44,18,rgb(0xfcfcff),Align::Left,true);
+        const auto score=world?world->score:0;
+        c.rect(width-162,18,142,44,ink,12);
+        {Local icon(c,width-136,40,0,.27f,.27f);gem(c,rgb(0xffbf39),time*60);}
+        c.text(std::to_wstring(score)+L"   /   "+std::to_wstring(scene.goal),width-116,18,90,44,20,
+            score>=scene.goal?accent:rgb(0xffe7ab),Align::Center,true);
+        bool hint=world&&world->messageClock>0;
+        std::wstring tip=hint?wide(world->hint):score>=scene.goal?L"星门已开启    ·    进入光环":
+            L"W A S D   移动       /       空格   跳跃";
+        if(world&&world->finishClock>0)tip=world->success?L"穿越星门":L"偏离航道";
+        c.rect(width*.5f-166,height-55,332,36,ink,18);
+        c.text(tip,width*.5f-158,height-55,316,36,15,hint?accent:rgb(0xf0fbff),Align::Center,true);
+    }else if(scene.hud&&scene.industrial)rangeHud(canvas,p,scene,world);
     else if(world&&scene.hud)hud(canvas,p,scene,*world);
     drawLayer(true);
     if(!world) return;

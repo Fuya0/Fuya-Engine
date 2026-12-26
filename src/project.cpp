@@ -19,7 +19,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 4;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 5;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -90,7 +90,8 @@ Kind fileKind(const fs::path& name) {
     if (!_wcsicmp(ext.c_str(), L".png")) return Kind::Image;
     if (!_wcsicmp(ext.c_str(), L".wav")) return Kind::Audio;
     if (!_wcsicmp(ext.c_str(), L".lua")) return Kind::Lua;
-    throw std::runtime_error("资源仅支持 PNG、PCM WAV 和 UTF-8 Lua");
+    if (!_wcsicmp(ext.c_str(), L".obj")) return Kind::Mesh;
+    throw std::runtime_error("资源支持 PNG、PCM WAV、OBJ 和 UTF-8 Lua");
 }
 
 fs::path location(const fs::path& path, const wchar_t* extension) {
@@ -237,14 +238,17 @@ void checkWav(View data) {
     require(audio > 0, "WAV 没有音频数据");
 }
 
-std::size_t limitFor(Kind kind) { return kind == Kind::Lua ? MiB : maxClip; }
+std::size_t limitFor(Kind kind) { return kind == Kind::Lua ? MiB : kind == Kind::Mesh ? 8*MiB : maxClip; }
 
 void checkAsset(const Asset& a) {
     try {
         require(a.data.size() <= limitFor(a.kind), "资源超过大小限制");
         if (a.kind == Kind::Image) checkPng(a.data);
         else if (a.kind == Kind::Audio) checkWav(a.data);
-        else checkText(a.data, MiB);
+        else if(a.kind==Kind::Mesh){
+            std::vector<Vertex3D> vertices;std::string error;
+            if(!parseObj(a.data,vertices,error))throw std::runtime_error(error);
+        }else checkText(a.data, MiB);
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(a.name + " — " + error.what());
     }
@@ -340,6 +344,34 @@ void validate(const Project& p) {
             if(e.launcher)++launchers;
         }
         require(count<=256 && launchers<=1,"每个场景最多 256 个刚体、一个弹射器");
+        std::string reason;
+        if(!validateGraph(s.graph,reason))throw std::runtime_error(s.sceneName+" • "+reason);
+        for(auto& key:graphSounds(s.graph)){
+            auto* clip=p.asset(key);
+            require(clip&&clip->kind==Kind::Audio,"逻辑图引用的音效不存在 "+key);
+        }
+        const auto& m=s.space;const auto& c=m.camera;
+        auto vectorOK=[](V3 v){return finiteValue(v.x)&&finiteValue(v.y)&&finiteValue(v.z);};
+        require(m.objects.size()<=1024&&m.theme>=0&&m.theme<=2&&vectorOK(m.sun)&&
+            m.light>=0&&m.light<=6&&m.gravity>=1&&m.gravity<=120&&m.speed>=.1f&&m.speed<=50&&
+            m.jump>=0&&m.jump<=50&&finiteValue(m.fall),"3D 场景参数无效");
+        require(vectorOK(c.target)&&finiteValue(c.yaw)&&std::abs(c.pitch)<=89&&c.distance>=.5f&&
+            c.distance<=500&&c.fov>=15&&c.fov<=110,"透视相机参数无效");
+        std::set<int> objectIds;
+        int players=0;
+        for(auto& o:m.objects){
+            require(validId(o.id)&&objectIds.insert(o.id).second&&checkText(o.name)>0,"3D 对象标识无效或重复");
+            require(o.shape>=Mesh3D::Box&&o.shape<=Mesh3D::Pilot&&o.role>=Role3D::Decor&&o.role<=Role3D::Spring&&
+                o.color<=0xffffff&&o.glow>=0&&o.glow<=10&&o.roughness>=0&&o.roughness<=1,"3D 材质或类型无效");
+            require(vectorOK(o.pos)&&vectorOK(o.rotation)&&vectorOK(o.travel)&&o.period>=.1f&&o.period<=120,"3D 变换或周期无效");
+            for(float f:{o.size.x,o.size.y,o.size.z})require(f>=.01f&&f<=1000,"网格尺寸无效");
+            if(o.shape==Mesh3D::Model){
+                auto* asset=p.asset(o.mesh);
+                require(asset&&asset->kind==Kind::Mesh,"找不到 OBJ 模型 "+o.mesh);
+            }else require(o.mesh.empty(),"基础网格不能引用 OBJ");
+            if(o.role==Role3D::Player&&o.visible)++players;
+        }
+        require(players<=1,"每个 3D 场景只能启用一个玩家");
         checkLink(s.onWin);
         checkLink(s.onLose);
         require(s.entities.size() <= maxEntities && s.entities.size() <= left, "场景或项目的实体过多");
@@ -442,6 +474,18 @@ void writeScene(Writer& out, const Scene& s) {
     out.real(s.zoom); out.real(s.camX); out.real(s.camY); out.word(s.follow); out.word(s.cinematic);
     out.word(s.industrial);out.real(s.acceleration);out.word(s.ammo);
     writeEntities(out, s.entities);
+    out.blob(encodeGraph(s.graph));
+    const auto& m=s.space;const auto& c=m.camera;
+    auto vec=[&](V3 v){out.real(v.x);out.real(v.y);out.real(v.z);};
+    out.word(m.enabled);out.word(m.theme);vec(c.target);out.real(c.yaw);out.real(c.pitch);
+    out.real(c.distance);out.real(c.fov);out.word(c.follow);vec(m.sun);
+    out.real(m.light);out.real(m.gravity);out.real(m.speed);out.real(m.jump);out.real(m.fall);
+    out.word(unsigned(m.objects.size()));
+    for(auto& o:m.objects){
+        out.word(o.id);out.blob(o.name);out.word(unsigned(o.shape));out.word(unsigned(o.role));
+        vec(o.pos);vec(o.size);vec(o.rotation);out.word(o.color);out.real(o.glow);out.real(o.roughness);
+        out.word(o.visible);out.blob(o.mesh);vec(o.travel);out.real(o.period);
+    }
 }
 
 std::string encode(const Project& p) {
@@ -508,6 +552,21 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
     s.zoom = in.real(); s.camX = in.real(); s.camY = in.real(); s.follow = in.flag(); s.cinematic = in.flag();
     if(format>=3){s.industrial=in.flag();s.acceleration=in.real();s.ammo=in.integer();}
     readEntities(in, s.entities, std::min(left, maxEntities),format);
+    if(format>=5){
+        std::string reason;
+        if(!decodeGraph(in.blob(65536),s.graph,reason))throw std::runtime_error(reason);
+        auto& m=s.space;auto& c=m.camera;
+        auto vec=[&](){return V3{in.real(),in.real(),in.real()};};
+        m.enabled=in.flag();m.theme=in.integer();c.target=vec();c.yaw=in.real();c.pitch=in.real();
+        c.distance=in.real();c.fov=in.real();c.follow=in.flag();m.sun=vec();
+        m.light=in.real();m.gravity=in.real();m.speed=in.real();m.jump=in.real();m.fall=in.real();
+        m.objects.resize(in.count(1024));
+        for(auto& o:m.objects){
+            o.id=in.integer();o.name=in.text();o.shape=static_cast<Mesh3D>(in.count(7));o.role=static_cast<Role3D>(in.count(7));
+            o.pos=vec();o.size=vec();o.rotation=vec();o.color=in.word();o.glow=in.real();o.roughness=in.real();
+            o.visible=in.flag();o.mesh=in.text();o.travel=vec();o.period=in.real();
+        }
+    }
     left -= static_cast<unsigned>(s.entities.size());
 }
 
@@ -536,7 +595,7 @@ Project decode(View bytes, unsigned packVersion = 0) {
     }
     p.assets.resize(in.count(maxFiles));
     for (auto& a : p.assets) {
-        a.name = in.text(); a.kind = static_cast<Kind>(in.count(static_cast<unsigned>(Kind::Lua)));
+        a.name = in.text(); a.kind = static_cast<Kind>(in.count(static_cast<unsigned>(format>=5?Kind::Mesh:Kind::Lua)));
     }
     in.end();
     validate(p); // Validate all leaf names and references before touching assets/.
