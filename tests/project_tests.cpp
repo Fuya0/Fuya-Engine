@@ -115,7 +115,7 @@ void legacy(const fs::path& root) {
           p.entities.size() == 1 && p.entities[0].shape == Shape::Gem && p.entities[0].pickup &&
           p.entities[0].angle == -22 && p.entities[0].motion == Motion::None && !p.entities[0].ui,
           "read 0.3 document with sensible defaults");
-    check(saveProject(p, path, error) && read(path).at(4)==7, "upgrade 0.3 on save");
+    check(saveProject(p, path, error) && read(path).at(4)==8, "upgrade 0.3 on save");
     Project restored;
     check(loadProject(restored, path, error) && restored.find(42) &&
           restored.find(42)->name == "gem" && restored.goal == 2, "reopen upgraded document");
@@ -132,7 +132,7 @@ void legacy(const fs::path& root) {
     write(v2,doc);
     check(loadProject(restored,v2,error)&&restored.sceneId==4&&restored.cinematic&&
           !restored.industrial&&restored.acceleration==760&&restored.ammo==0,"read 0.4 scene");
-    check(saveProject(restored,v2,error)&&read(v2).at(4)==7,"upgrade 0.4");
+    check(saveProject(restored,v2,error)&&read(v2).at(4)==8,"upgrade 0.4");
     // Reuse the hand-authored 0.4 header and a 0.3 gem record, then
     // append the enum/float fields added by 0.4 and 0.5.
     doc[4]=3;
@@ -152,13 +152,13 @@ void legacy(const fs::path& root) {
     check(loadProject(restored,v3,error)&&restored.entities.size()==1&&restored.find(42)&&
           restored.find(42)->parent==0&&restored.find(42)->rigid==Rigid::Dynamic&&
           restored.find(42)->surface==Surface::Plasma&&restored.ammo==9,"read 0.5 physics scene");
-    check(saveProject(restored,v3,error)&&read(v3).at(4)==7,"upgrade 0.5");
+    check(saveProject(restored,v3,error)&&read(v3).at(4)==8,"upgrade 0.5");
     // v4 adds a root parent ID after the entity's emitter record.
     doc[4]=4;number(0);
     const auto v4=root/"legacy06.fuya";write(v4,doc);
     check(loadProject(restored,v4,error)&&restored.find(42)&&!restored.find(42)->parent&&
           !restored.space.enabled&&restored.graph.nodes.empty(),"read 0.6 hierarchy");
-    check(saveProject(restored,v4,error)&&read(v4).at(4)==7&&loadProject(restored,v4,error),"upgrade 0.6");
+    check(saveProject(restored,v4,error)&&read(v4).at(4)==8&&loadProject(restored,v4,error),"upgrade 0.6");
     doc=old;
 
     // Exercise replacement of a previous export without running legacy code.

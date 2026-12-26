@@ -45,7 +45,13 @@ float3 tangentNormal(float3 p,float2 uv,float3 n,float3 t){
 }
 float3 lightSum(float3 p,float3 n,float3 v,float3 albedo,float metal,float nv,float3 f0,float a2,float k){
     float3 total=0;
-    [loop] for(int i=0;i<int(scene.x);++i){
+    // Outside the grid and for small scenes use the original full list.
+    uint4 indices=uint4(0x76543210u,0xfedcba98u,uint(scene.x),0);
+    float2 cell=(p.xz-contactOrigin.xy+104.)*.25;
+    [branch] if(VALLEY&&scene.x>=4&&all(cell>=0)&&all(cell<64))
+        indices=lightTiles.Load(int3(cell,0));
+    [loop] for(uint j=0;j<indices.z;++j){
+        uint i=((j<8?indices.x:indices.y)>>(4*(j%8)))&15;
         PointLight lamp=lights[i];
         float3 delta=lamp.centrePower.xyz-p;
         float d2=dot(delta,delta),x=d2*lamp.rgbInvRange2.w;
@@ -68,12 +74,13 @@ float3 lightSum(float3 p,float3 n,float3 v,float3 albedo,float metal,float nv,fl
     }
     return total;
 }
-float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough){
+float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest){
     float3 pos=p.world;
     if(mat==13&&dot(n,v)<0)n=-n; // two-sided cloth and imported open surfaces
-    float metal=saturate(p.material.x);
+    float metal=mat==18?0.:saturate(p.material.x);
     float ao=1;
     float3 edgeLight=0;
+    float contact=0;
     float3 accent=palette(float3(.403,.774,1),float3(.898,.65,.99),float3(.35,.82,1));
     float3 sunColor=palette(float3(1,.885,.672),float3(1,.532,.245),float3(.675,.778,1.16));
     [branch] if(mat==10||mat==11||mat==12){
@@ -137,7 +144,7 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         // Lit grass and leaves.
         n=normalize(n+float3(0,.83,0));
         base*=.87+.27*q.y;
-        edgeLight=base*(.06+.12*max(0.,dot(-n,SUN)));
+        edgeLight=base*(.06+.12*max(0.,dot(-n,SUN)))*(THEME>1.5?.32:1.);
     }
     float3 albedo=toLinear(saturate(base));
     float3 emissive=(albedo+base*.211)*max(0.,emission);
@@ -146,7 +153,10 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         // Hand-painted rock weight plus automatic steep-face coverage. The
         // irregular stone edge breaks up the grid at the width of a footstep.
         float2 atlas=pos.xz*.246;
-        float fine=noise(pos.xz*16.2);
+        // Fade sub-pixel gravel to the mean. Noise otherwise shimmers as
+        // the camera follows the hero on a shallow slope.
+        float fidelity=1.-smoothstep(.048,.21,max(fwidth(pos.x),fwidth(pos.z)));
+        float fine=lerp(.5,noise(pos.xz*14.7),fidelity);
         float low=noise(pos.xz*.317);
         float wash=noise(pos.xz*1.953);
         float ramp=smoothstep(.62,.965,n.y);
@@ -156,20 +166,24 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         float3 rock=float3(.475,.336,.209);
         if(flags&1)grass=albedoTex.Sample(tile,atlas).rgb;
         if(flags&2)rock=normalTex.Sample(tile,atlas*1.28).rgb;
-        grass*=lerp(float3(.692,.817,.875),float3(1.19,1.077,.754),low);
+        float meadow=smoothstep(.18,.794,.77*low+.23*wash);
+        grass*=lerp(float3(.31,.617,.811),float3(1.39,1.053,.533),meadow);
         float detail=.789+.25*fine+.14*wash;
         float crack=smoothstep(.83,.958,fine*.69+wash*.31);
         albedo=lerp(grass,rock*(.928+.128*low-.19*crack),rockWeight)*detail;
         rough=.89-.15*rockWeight;
         ao=1.-.11*rockWeight-.12*(1-ramp);
-        float bump=.013*(fine-.5)+.04*(wash-.5);
+        float2 uvGround=(pos.xz-contactOrigin.xy)*contactOrigin.z;
+        float2 border=abs(uvGround-.5);
+        contact=contactAO.SampleLevel(tile,uvGround,0).r*(1.-smoothstep(.39,.492,max(border.x,border.y)));
+        float bump=.008*(fine-.5)+.042*(wash-.5);
         float3 x=ddx(pos),y=ddy(pos),d1=cross(y,n),d2=cross(n,x);
         float det=dot(x,d1);
         n=normalize(n-sign(det)*(ddx(bump)*d1+ddy(bump)*d2)/max(.00001,abs(det)));
     }else if(flags!=0){
         if(flags&1){
             float4 texel=albedoTex.Sample(tile,uv);
-            clip(texel.a-alphaCutoff);
+            if(alphaTest)clip(texel.a-alphaCutoff);
             albedo*=texel.rgb;
         }
         if(flags&2)n=tangentNormal(pos,uv,n,normalTex.Sample(tile,uv).xyz*2.-1.);
@@ -199,6 +213,13 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
     float3 spec=D*G*F/max(.00001,4*nl*nv);
     float3 diffuse=(1.-F)*(1.-metal)*albedo*.318309886;
     float3 direct=(diffuse+spec)*nl*shadow*sunColor*sunLight.w*2.44;
+    if(VALLEY){
+        // The shadow of moving cloud banks is anchored to world coordinates,
+        // with a cool lunar key for the final pass through the valley.
+        float wave=noise((pos.xz-pos.y*SUN.xz)*.047+float2(.021,-.014)*TIME);
+        direct*=lerp(.44,1.15,smoothstep(.19,.685,wave));
+        direct*=palette(float3(1.08,1,.91),float3(1.09,.927,.768),float3(.15,.284,.635));
+    }
     if(scene.x>0)direct+=lightSum(pos,n,v,albedo,metal,nv,f0,a2,k);
     float3 ambSky=palette(float3(.385,.587,.767),float3(.469,.427,.694),float3(.152,.266,.49));
     float3 bounce=palette(float3(.338,.264,.211),float3(.343,.192,.166),float3(.109,.115,.243));
@@ -209,11 +230,23 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
     float rim=pow(1.-nv,3.);
     float3 glow=emissive+edgeLight;
     if(mat==12){glow*=.8;indirect*=.91;}
-    float3 color=film(direct+indirect+.217*rim*accent+glow);
+    if(VALLEY){
+        indirect*=palette(float3(.492,.725,.89),float3(.69,.65,.92),float3(.52,.64,.948));
+        // Thin sky-colour contour on the character only, so grazing ground
+        // angles don't brighten the whole trail.
+        rim*=mat==13?1.21:(mat==18?.02:.368);
+    }
+    float3 color=film(direct*(1.-.72*contact)+indirect*(1.-contact)+.217*rim*accent+glow);
     color=lerp(color,float3(1,.89,.743),saturate(p.material.y)*.91);
     if(p.params.z>.5)color=lerp(color,float3(1,.719,.2),.207+rim*.79);
     float fog=1.-exp2(-max(0.,dist-rightRay.w)*.0177);
-    if(VALLEY)fog=1.-exp2(-max(0.,dist-rightRay.w)*.0114);
+    if(VALLEY){
+        float layer=1.-smoothstep(-1.,12.,pos.y-EYE.y);
+        fog=1.-exp2(-max(0.,dist-rightRay.w)*(.0076+layer*.0064));
+        float3 lum=dot(color,float3(.2126,.7152,.0722)).xxx;
+        color=lerp(lum,color,1.09);
+        color=saturate((color-.424)*1.13+.418);
+    }
     if(mat==14)fog=max(fog,saturate(.25+dist*.007));
     float3 hazeColor=lerp(haze(),sunColor,.14*saturate(dot(SUN,-v)));
     color=lerp(color,hazeColor,saturate(fog));

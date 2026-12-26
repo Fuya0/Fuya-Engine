@@ -174,10 +174,14 @@
             unsigned seed=unsigned(u)*148775477u^unsigned(v)*473998393u^31491419u;
             random(seed);
             // Large areas should remain meadow, with richer ribbons of plants.
-            int count=3+int(10.f*random(seed));
+            float drift=.5f+.5f*std::sin(1.27f*u+.556f*v+1.35f*std::sin(v*.73f));
+            int count=4+int((7.f+10.f*drift)*random(seed));
             float trim=std::clamp((25-dist)*.21f,0.f,1.f);
-            if(dist>14)count=(count+1)/2;
+            // A soft secondary band keeps close detail from popping at the LOD boundary.
+            float dense=std::clamp((18-dist)*.237f,0.f,1.f);
             for(int i=0;i<count;++i){
+                bool extra=i>=(count+1)/2;
+                if(extra&&dense<=0)break;
                 float x=(u+random(seed))*tile,z=(v+random(seed))*tile;
                 if(std::max(std::abs(x),std::abs(z))>=half-.26f)continue;
                 int ix=int((x+half)/field.step()+.5f),iz=int((z+half)/field.step()+.5f);
@@ -188,14 +192,14 @@
                 auto side=field.height(x+.22f,z),farY=field.height(x,z+.22f);
                 if(std::abs(side-height)+std::abs(farY-height)>.164f)continue;
                 V3 p{x,height-.025f,z};
-                float size=(.109f+.317f*random(seed))*trim*(1.f-mask*1.8f);
+                float size=(.126f+.32f*random(seed))*trim*(extra?dense:1.f)*(1.f-mask*1.8f);
                 float phase=.73f*x+.414f*z;
                 float tilt=9*std::sin(phase+time*2.257f);
                 float yaw=random(seed)*360;
                 float h=.5f+.29f*std::cos(phase)+.42f*(random(seed)-.5f);
-                unsigned leaf=h<.32f?0x46834b:h<.64f?0x7ba943:0xb7cc5c;
+                unsigned leaf=h<.32f?0x2b795f:h<.67f?0x78a546:0xb8cf57;
                 part(blade,p,{size*1.62f,size,size*1.47f},leaf,0,.92f,15,{tilt,yaw,5});
-                if(i==2&&dist<18&&size>.19f){
+                if((i==2||(i==4&&drift>.65f))&&dist<18&&size>.19f){
                     float k=.82f*size;
                     auto c=p+V3{.06f*k,k,0};
                     unsigned bloom=h<.35f?0x848efe:h<.68f?0xfff3db:0xffbe41;

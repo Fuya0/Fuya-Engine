@@ -29,14 +29,16 @@ std::wstring wide(std::string_view source) {
 }
 
 struct Options {
-    bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{},valley{};
+    bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{},valley{},dawn{},resume{};
     Options() {
         int count{};
         auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!args) return;
         for (int i=1;i<count;++i) {
             const std::wstring_view arg=args[i];
-            valley |= arg==L"--smoke-valley";
+            dawn |= arg==L"--smoke-dawn";
+            resume |= arg==L"--smoke-resume";
+            valley |= dawn||arg==L"--smoke-valley";
             ruins |= valley||arg==L"--smoke-ruins";
             arena |= arg==L"--smoke-arena";
             blank3D |= arg==L"--smoke-blank3d";
@@ -46,7 +48,7 @@ struct Options {
             smoke |= arg==L"--smoke";
         }
         LocalFree(args);
-        smoke |= ruins||arena||blank3D||sky||flow||reactor;
+        smoke |= resume||ruins||arena||blank3D||sky||flow||reactor;
     }
 };
 
@@ -79,6 +81,8 @@ struct Window {
                   down(VK_SPACE) || down(VK_RETURN), down(VK_LBUTTON), world.x, world.y};
         state.attack=down('J');state.sprint=down(VK_SHIFT);state.dodge=down('K');
         state.leftCam=down('Q');state.rightCam=down('E');state.interact=down('F');
+        state.gear=down('I');state.choice=down('G');state.storm=down('1');state.ward=down('2');
+        state.save=down(VK_F2);state.load=down(VK_F3);state.resume=down('C');
         state.lookX=look.x;state.lookY=look.y;look={};
         pressed.fill(false);
         return state;
@@ -287,16 +291,21 @@ int run(HINSTANCE instance, const Options& options) {
     const bool smoke=options.smoke;
     FlowCheck flow;
     sky_qa::Route route;
-    ruins_qa::Route expedition;
+    ruins_qa::Route expedition;expedition.story=options.dawn;
+    bool bossShot=false;
     BlastCheck blast;
     Project project;
     std::string error;
-    if (!embeddedProject(project, error) || project.width <= 0 || project.height <= 0) {
+    if (!embeddedProject(project, error,true) || project.width <= 0 || project.height <= 0) {
         throw std::runtime_error(error.empty() ? "Missing or invalid embedded game project" : error);
     }
 
     Game game;
     if (!game.start(project, error)) throw std::runtime_error(error);
+    wchar_t filename[32768]{};
+    GetModuleFileNameW(nullptr,filename,32768);
+    auto path=fs::path(filename);
+    game.saveFolder(path.parent_path()/".codex"/"saves"/path.stem());
     Window window;
     window.create(instance, project, smoke);
     RECT client{};
@@ -338,6 +347,8 @@ int run(HINSTANCE instance, const Options& options) {
             clock.reset();
             last = Timer::now();
         }
+        if(options.resume&&frame==7)SendMessageW(window.handle,WM_KEYDOWN,'C',0);
+        if(options.resume&&frame==8)SendMessageW(window.handle,WM_KEYUP,'C',0);
         if(options.sky||options.ruins||options.arena){
             Pad p;
             if(options.sky)p=route.next(game.world());
@@ -347,6 +358,7 @@ int run(HINSTANCE instance, const Options& options) {
                 if(window.held[vk]!=down)SendMessageW(window.handle,down?WM_KEYDOWN:WM_KEYUP,vk,0);
             };
             key(VK_LEFT,p.left);key(VK_RIGHT,p.right);key(VK_UP,p.up);key(VK_DOWN,p.down);key(VK_SPACE,p.action);key('J',p.attack);
+            key('F',p.interact);key('1',p.storm);key('2',p.ward);
         }
         if(options.blank3D&&frame==20)SendMessageW(window.handle,WM_KEYDOWN,VK_UP,0);
         if (options.flow) flow.before(window,game.world());
@@ -392,18 +404,33 @@ int run(HINSTANCE instance, const Options& options) {
         if (window.paused && game.world().phase == Phase::Playing) pausedCard(canvas, w, h);
         canvas.unclip();
         bool complete=false;
-        if(options.ruins){
+        if(options.resume){
+            if(++frame==35){
+                auto& wld=game.world();
+                if(wld.sceneId!=6||wld.expedition.kills!=1||wld.journal.gear!=15||wld.totalScore!=6)
+                    throw std::runtime_error("Saved journey did not survive process exit");
+                canvas.savePng(L".codex/qa/resume10.png");complete=true;
+            }
+        }else if(options.ruins){
+            auto& result=game.world();
+            if(options.dawn&&expedition.scene==result.sceneId){
+                if(result.sceneId==2&&expedition.frame==133)canvas.savePng(L".codex/qa/field10.png");
+                if(result.sceneId==3&&expedition.frame==114)canvas.savePng(L".codex/qa/sunset10.png");
+                if(result.sceneId==6&&!bossShot&&result.journal.windup>0){
+                    canvas.savePng(L".codex/qa/boss10.png");bossShot=true;
+                }
+            }
             if(expedition.frame==24&&expedition.scene==game.world().sceneId){
                 fs::create_directories(".codex/qa");
-                canvas.savePng((options.valley?L".codex/qa/vale":L".codex/qa/ruins")+std::to_wstring(expedition.scene)+L".png");
+                canvas.savePng((options.dawn?L".codex/qa/dawn":options.valley?L".codex/qa/vale":L".codex/qa/ruins")+std::to_wstring(expedition.scene)+L".png");
                 if(expedition.scene==4){
-                    if(game.world().totalScore!=6||expedition.defeated!=(options.valley?9:7)||!expedition.fight)
+                    if(game.world().totalScore!=6||expedition.defeated!=(options.dawn?10:options.valley?9:7)||(options.dawn&&!bossShot)||!expedition.fight)
                         throw std::runtime_error("Ruins final score or combat mismatch");
                     complete=true;
                 }
             }
             if(!expedition.fight&&game.world().expedition.hitMarker>0){
-                canvas.savePng(options.valley?L".codex/qa/fight9.png":L".codex/qa/fight8.png");expedition.fight=true;
+                canvas.savePng(options.dawn?L".codex/qa/fight10.png":options.valley?L".codex/qa/fight9.png":L".codex/qa/fight8.png");expedition.fight=true;
             }
         }else if(options.arena){
             if(++frame>550)throw std::runtime_error("Adventure from scratch timed out");

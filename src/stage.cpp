@@ -1398,6 +1398,7 @@ struct Texture {
 } // namespace
 
 struct Stage::Impl {
+    SceneStream stream;
     Sky sky;
     Cosmos cosmos;
     Foundry foundry;
@@ -1442,7 +1443,8 @@ struct Stage::Impl {
         if (SUCCEEDED(voice->SubmitSourceBuffer(&buffer))) voice->Start();
     }
 
-    void entity(Canvas& c, const Entity& e, const Scene& scene, const World* world, float time) const {
+    void entity(Canvas& c, const Entity& e, const Scene& scene, const World* world, float time,
+                const Project& visuals) const {
         if (!e.visible || !(e.w > 0 && e.h > 0)) return;
         if (e.shape==Shape::Label || e.shape==Shape::Panel || e.shape==Shape::Button) {
             widget(c,e,scene,world,time);
@@ -1458,13 +1460,16 @@ struct Stage::Impl {
         Local frame(c,e.x,e.y,e.angle,e.w * .01f,e.h * .01f);
         if (e.shape == Shape::Sprite) {
             auto it = images.find(e.image);
-            if (it == images.end() || it->second.bytes.empty()) {
+            const auto* image=visuals.asset(e.image);
+            const std::string_view pixels=image ? std::string_view(image->data)
+                : it==images.end() ? std::string_view{} : std::string_view(it->second.bytes);
+            if (it == images.end() || pixels.empty()) {
                 c.outline(-49,-49,98,98,rgb(0xff6794),2);
                 c.line(-49,-49,49,49,rgb(0xff6794),2);
                 c.line(-49,49,49,-49,rgb(0xff6794),2);
             } else {
                 const auto& img = it->second;
-                c.sprite(ImageView{img.id,img.bytes},-50,-50,100,100,e.color);
+                c.sprite(ImageView{img.id,pixels},-50,-50,100,100,e.color);
             }
         } else {
             if (scene.cinematic && scene.stars && e.shape==Shape::Ship) plume(c,rgb(e.color),time);
@@ -1479,6 +1484,13 @@ Stage::~Stage() = default;
 void Stage::load(const Project& project) {
     stop();
     impl_->feedback.reset();
+    impl_->stream.reset(project);
+    // A timeline preview can use a scene-only document without any assets.
+    // Retain its authored sprite fallbacks, but never duplicate 3D maps.
+    auto sprite=[](const Scene& scene,const std::string& name) {
+        return std::any_of(scene.entities.begin(),scene.entities.end(),
+            [&](const Entity& e){return e.image==name;});
+    };
     auto old = std::move(impl_->images);
     impl_->images.clear();
     impl_->audio.clear();
@@ -1488,13 +1500,18 @@ void Stage::load(const Project& project) {
             if (it != old.end() && it->second.bytes == asset.data) {
                 impl_->images.emplace(asset.name, std::move(it->second));
             } else {
-                impl_->images.emplace(asset.name, Texture{nextId(),asset.data});
+                bool fallback=!asset.data.empty() && (sprite(project,asset.name) ||
+                    std::any_of(project.scenes.begin(),project.scenes.end(),
+                        [&](const Scene& scene){return sprite(scene,asset.name);}));
+                impl_->images.emplace(asset.name, Texture{nextId(),fallback?asset.data:std::string{}});
             }
         } else if (asset.kind == Kind::Audio) {
             impl_->audio.emplace(asset.name,decode(asset.data));
         }
     }
 }
+
+StreamProfile Stage::streaming() const { return impl_->stream.profile(); }
 
 #include "expedition_hud.inl"
 
@@ -1507,7 +1524,8 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     const Vec2 half{p.width*.5f,p.height*.5f};
     const Vec2 center=world?cameraCenter(scene,p.width,p.height,entities):half;
     const float zoom=world?scene.zoom:1;
-    if(scene.space.enabled) canvas.spatial(p,world&&world->space.enabled?world->space:scene.space,time);
+    const Project& visuals=world ? impl_->stream.bind(p,scene) : p;
+    if(scene.space.enabled) canvas.spatial(visuals,world&&world->space.enabled?world->space:scene.space,time);
     else if (scene.industrial) impl_->foundry.draw(canvas,p,time,center-half);
     else if (scene.stars && scene.cinematic) impl_->cosmos.draw(canvas,p,scene,time,center-half);
     else if(scene.stars) impl_->sky.draw(canvas,p,scene.background,time);
@@ -1520,8 +1538,8 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     auto drawLayer=[&](bool ui) {
         for (const auto& e:entities) {
             if (!e.visible || screenSpace(e)!=ui) continue;
-            if(e.motion==Motion::None) impl_->entity(canvas,e,scene,world,time);
-            else impl_->entity(canvas,pose(e,time),scene,world,time);
+            if(e.motion==Motion::None) impl_->entity(canvas,e,scene,world,time,visuals);
+            else impl_->entity(canvas,pose(e,time),scene,world,time,visuals);
         }
     };
     // Only world entities inherit the camera. The editing canvas stays at
@@ -1571,6 +1589,14 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     else if(world&&scene.hud)hud(canvas,p,scene,*world);
     drawLayer(true);
     if(!world) return;
+    if(!world->expedition.player&&world->journal.available&&scene.sceneId==p.entry){
+        canvas.rect(p.width-232.f,p.height-58.f,209,37,rgb(0x0b1927,.92f),8);
+        canvas.text(L"C    继续上次旅程",p.width-229.f,p.height-58.f,203,37,15,rgb(0x7eecd3),Align::Center,true);
+    }
+    if(!world->expedition.player&&world->journal.noticeTime>0){
+        canvas.rect(p.width-265.f,18,246,37,rgb(0x0b1927,.92f),8);
+        canvas.text(wide(world->journal.notice),p.width-262.f,18,240,37,14,rgb(0xffcf78),Align::Center,true);
+    }
     if(world->phase!=Phase::Playing) result(canvas,p,world->phase);
     else if(!p.scenes.empty() && time<.25f) {
         const float fade=saturate(1-4*time);

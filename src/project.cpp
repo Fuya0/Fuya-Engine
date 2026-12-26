@@ -20,7 +20,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 7;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 8;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -170,7 +170,7 @@ private:
     bool owned_{};
 };
 
-void checkPng(const std::string& data) {
+void checkPng(const std::string& data, Asset* prepared, std::size_t* remaining) {
     require(data.size() >= 45 && data.starts_with(View("\x89PNG\r\n\x1a\n", 8)) &&
             data.ends_with(View("\0\0\0\0IEND\xae\x42\x60\x82", 12)), "PNG 文件头或结束块无效");
     struct ComScope {
@@ -193,6 +193,19 @@ void checkPng(const std::string& data) {
             "PNG 解码失败");
     require(w && h && w <= 4096 && h <= 4096, "PNG 宽高必须在 1 至 4096 像素之间");
     ComPtr<IWICBitmapSource> bitmap;
+    const std::size_t size=std::size_t(w)*h*4;
+    if (prepared && remaining && size<=*remaining) {
+        auto image=std::make_shared<ImagePixels>();
+        image->width=w;
+        image->height=h;
+        image->rgba.resize(size);
+        require(SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppRGBA,frame.Get(),&bitmap)) &&
+                SUCCEEDED(bitmap->CopyPixels(nullptr,w*4,static_cast<UINT>(size),image->rgba.data())),
+                "PNG 像素数据损坏");
+        *remaining-=size;
+        prepared->decoded=std::move(image);
+        return;
+    }
     require(SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, frame.Get(), &bitmap)),
             "无法转换 PNG 像素");
     std::vector<BYTE> rows(w * 4 * 16);
@@ -241,17 +254,21 @@ void checkWav(View data) {
 
 std::size_t limitFor(Kind kind) { return kind == Kind::Lua ? MiB : maxClip; }
 
-void checkAsset(const Asset& a) {
+void checkAsset(const Asset& a, Asset* prepared=nullptr, std::size_t* remaining=nullptr) {
     try {
         require(a.data.size() <= limitFor(a.kind), "资源超过大小限制");
-        if (a.kind == Kind::Image) checkPng(a.data);
+        if (a.kind == Kind::Image) checkPng(a.data,prepared,remaining);
         else if (a.kind == Kind::Audio) checkWav(a.data);
         else if(a.kind==Kind::Mesh){
             std::vector<Vertex3D> vertices;std::string error;
             if(gltfName(a.name)){
                 GltfModel model;
                 if(!parseGltf(a.data,model,error))throw std::runtime_error(error);
-            }else if(!parseObj(a.data,vertices,error))throw std::runtime_error(error);
+                if (prepared) prepared->parsedGltf=std::make_shared<GltfModel>(std::move(model));
+            } else {
+                if(!parseObj(a.data,vertices,error))throw std::runtime_error(error);
+                if (prepared) prepared->parsedObj=std::make_shared<std::vector<Vertex3D>>(std::move(vertices));
+            }
         }else checkText(a.data, MiB);
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(a.name + " — " + error.what());
@@ -349,6 +366,21 @@ void validate(const Project& p) {
         }
         require(count<=256 && launchers<=1,"每个场景最多 256 个刚体、一个弹射器");
         std::string reason;
+        auto& story=s.story;
+        require(story.nodes.size()<=64&&(!story.entry||story.find(story.entry)),"剧情入口无效或任务超过64个");
+        require(!story.automaticCycle(),"剧情自动条件循环，请加入对话或选择节点");
+        if(story.boss){
+            auto* boss=s.space.find(story.boss);
+            require(boss&&boss->role==Role3D::Enemy,"剧情的首领必须指向本关敌人");
+        }
+        for(auto& q:story.nodes){
+            require(validId(q.id)&&story.find(q.id)==&q&&std::abs(q.x)<=10000&&std::abs(q.y)<=10000,
+                    "剧情节点标识重复或坐标超界");
+            require(unsigned(q.trigger)<=unsigned(Trigger::Cast)&&unsigned(q.prize)<=unsigned(Prize::Heal)&&
+                    q.count>=0&&q.count<=1000000&&(!q.next||story.find(q.next))&&(!q.alt||story.find(q.alt)),
+                    "任务条件、奖励或连线无效");
+            checkText(q.speaker,64);checkText(q.text,360);
+        }
         if(!validateGraph(s.graph,reason))throw std::runtime_error(s.sceneName+" • "+reason);
         for(auto& key:graphSounds(s.graph)){
             auto* clip=p.asset(key);
@@ -531,6 +563,11 @@ void writeScene(Writer& out, const Scene& s) {
     out.word(t.n);out.real(t.span);out.blob(t.grass);out.blob(t.rock);
     for(float h:t.heights)out.real(h);
     if(t.n)out.blob(View(reinterpret_cast<const char*>(t.paint.data()),t.paint.size()));
+    out.word(s.story.entry);out.word(s.story.boss);out.word(unsigned(s.story.nodes.size()));
+    for(auto& q:s.story.nodes){
+        out.word(q.id);out.real(q.x);out.real(q.y);out.word(unsigned(q.trigger));out.word(q.count);
+        out.blob(q.speaker);out.blob(q.text);out.word(unsigned(q.prize));out.word(q.next);out.word(q.alt);
+    }
 }
 
 std::string encode(const Project& p) {
@@ -637,6 +674,13 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
             }
         }
     }
+    if(format>=8){
+        s.story.entry=in.integer();s.story.boss=in.integer();s.story.nodes.resize(in.count(64));
+        for(auto& q:s.story.nodes){
+            q.id=in.integer();q.x=in.real();q.y=in.real();q.trigger=Trigger(in.count(7));q.count=in.count(1000000);
+            q.speaker=in.blob(64);q.text=in.blob(360);q.prize=Prize(in.count(5));q.next=in.integer();q.alt=in.integer();
+        }
+    }
     left -= static_cast<unsigned>(s.entities.size());
 }
 
@@ -701,11 +745,24 @@ struct Mapping {
     ~Mapping() { if (handle) FreeLibrary(handle); }
 };
 
-Project unpack(View bytes) {
+Project unpack(View bytes, bool fromExecutable=false) {
     Reader in{bytes};
     const auto format = in.header("FYPK");
     auto next = decode(in.blob(maxDocument), format);
-    fillAssets(next, [&](const Asset&, std::size_t limit) { return std::string(in.blob(limit)); });
+    // The running module remains mapped for the lifetime of the process. A
+    // temporary data-file mapping (e.g. export overwrite check) must never escape.
+    std::size_t remaining=maxAssets;
+    for (auto& a:next.assets) {
+        const auto blob=in.blob(std::min(remaining,limitFor(a.kind)));
+        remaining-=blob.size();
+        if (fromExecutable && (a.kind==Kind::Image || a.kind==Kind::Mesh)) {
+            require(!blob.empty(),"内嵌图片或模型为空");
+            a.mapped=blob; // Validate and decode on the first scene that uses it.
+        } else {
+            a.data.assign(blob);
+            checkAsset(a);
+        }
+    }
     in.end();
     return next;
 }
@@ -732,6 +789,16 @@ void addResource(const fs::path& file, std::string& pack) {
     require(check.handle && resource(check.handle) == pack, "写入后校验内嵌资源失败");
 }
 } // namespace
+
+// The stream owns this copy. Neither the mutable editor document nor the
+// executable's immutable asset directory is changed by background preparation.
+void prepareStreamAsset(Asset& asset, std::size_t& remaining) {
+    if (!asset.mapped.empty()) {
+        asset.data.assign(asset.mapped);
+        asset.mapped={};
+    }
+    checkAsset(asset,&asset,&remaining);
+}
 
 bool importAsset(Project& p, const fs::path& source, std::string& error) {
     return attempt(error, [&] {
@@ -818,9 +885,9 @@ bool exportGame(const Project& p, const fs::path& player, const fs::path& output
     });
 }
 
-bool embeddedProject(Project& p, std::string& error) {
+bool embeddedProject(Project& p, std::string& error, bool streamVisuals) {
     return attempt(error, [&] {
-        p = unpack(resource(GetModuleHandleW(nullptr)));
+        p = unpack(resource(GetModuleHandleW(nullptr)),streamVisuals);
     });
 }
 

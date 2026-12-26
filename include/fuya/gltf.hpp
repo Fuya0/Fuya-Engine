@@ -57,4 +57,5 @@ void gltfSkin(const GltfModel&,std::vector<GltfSkinVertex>&);
 bool gltfPalette(const GltfModel&,const GltfBlend&,std::vector<GltfBone>&);
 void sampleGltf(const GltfModel&,const GltfBlend&,std::vector<GltfVertex>&);
 std::string heroGlb(bool enemy);
+std::string bossGlb();
 }

@@ -509,6 +509,13 @@ void App::profiler() {
         ui::AlignTextToFramePadding();
         ui::TextDisabled("%zu / %zu 帧",samples.size(),historyLimit);
     }
+    if(s.running&&s.game.world().space.enabled){
+        auto flow=stage.streaming();
+        ui::TextColored({.41f,.85f,.81f,1},"关卡 %d   /   驻留 %u    %.1f MiB    预读 %d   %s",flow.scene,flow.residentCount,
+            double(flow.residentBytes)/1048576.,flow.next,flow.pending?"加载中":"就绪");
+        ui::SetItemTooltip("下关预读 %.1f MiB    已解码 %.1f MiB    复用 %u    释放 %u",
+            double(flow.readyBytes)/1048576.,double(flow.decodedBytes)/1048576.,flow.reused,flow.evicted);
+    }
     if(samples.empty())ui::TextDisabled("%s",collect?"等待第一帧":"采样已暂停");
     else{
         const Summary stat(samples);

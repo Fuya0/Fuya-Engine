@@ -42,7 +42,10 @@ std::string tile(int id){
                 int row=y/32,sx=(x+row*19)%64;
                 float k=std::min({sx,63-sx,y%32,31-y%32})<1?-.13f:0.f;
                 c=V3{191,164,125}*(1+k+.12f*(h(sx>x%64?0:1,row)-.5f))+V3{1,1,.9f}*(m*.47f);
-            }else if(id==2)c=V3{45,84,87}+V3{199,119,20}*band+V3{1,1,1}*(.33f*m);
+            }else if(id==7)c=V3{178,116,50}+V3{1,.8f,.5f}*(grain*37+.7f*m);
+            else if(id==8)c=V3{53,72,110}+V3{1,1,1}*(grain*17+(x%32==0||y%32==0?22.f:0.f)+.36f*m);
+            else if(id==9)c=V3{94,127,144}+V3{1,1,1}*(grain*25+.5f*m);
+            else if(id==2)c=V3{45,84,87}+V3{199,119,20}*band+V3{1,1,1}*(.33f*m);
             else if(id==3)c={128+104*(height(float(x-1),float(y))-height(float(x+1),float(y))),
                             128+104*(height(float(x),float(y+1))-height(float(x),float(y-1))),236};
             else if(id==4)c={0,189-125*band,68+179*band};

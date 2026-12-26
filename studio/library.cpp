@@ -8,6 +8,10 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <cwchar>
+#include <commdlg.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <string_view>
 
 namespace studio {
@@ -47,6 +51,8 @@ bool matches(std::string_view name,const std::string& pattern) {
     return pattern.empty() || std::search(name.begin(),name.end(),pattern.begin(),pattern.end(),
         [&](char a,char b){return lower(a)==lower(b);})!=name.end();
 }
+
+#include "material_studio.inl"
 
 // The importer has validated chunk lengths and the PCM format. Skip ancillary
 // chunks rather than assuming a 44-byte header. Limit work on very long clips.
@@ -364,6 +370,13 @@ void context(App& app,const Entry& entry,Command& command) {
             if(ui::MenuItem("试听"))command={Op::PickAsset,entry.id};
             if(ui::MenuItem("停止试听",nullptr,false,free))app.stage.stop();
         }
+        if(entry.type==Images&&app.s.project.space.adventure){
+            if(ui::BeginMenu("绑定到 3D 材质",free&&paintTarget(app))){
+                for(int i=0;i<5;++i)if(ui::MenuItem(mapTitles[i]))assignTexture(app,i,entry.name);
+                ui::EndMenu();
+            }
+            if(ui::MenuItem("制作贴图"))app.revealPanel(Materials);
+        }
         if(entry.type==Meshes){
             if(ui::MenuItem("实例化模型",nullptr,false,free&&app.s.project.space.enabled))command={Op::Bind,entry.id};
         }else{
@@ -445,7 +458,8 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
         if(activate&&!app.s.running&&e)command={Op::Paint,item.id};
     }else if(doubleClick){
         if(item.type==Scripts)command={Op::EditScript,item.id};
-        if(!app.s.running&&(item.type==Images||(item.type==Meshes&&app.s.project.space.enabled)))command={Op::Bind,item.id};
+        if(!app.s.running&&item.type==Images&&paintTarget(app))assignTexture(app,0,item.name);
+        else if(!app.s.running&&(item.type==Images||(item.type==Meshes&&app.s.project.space.enabled)))command={Op::Bind,item.id};
         if(item.type==Templates&&!app.s.running)command={Op::PlacePrefab,item.id};
     }else if(activate&&item.type==Sounds)command={Op::PickAsset,item.id};
 
@@ -552,9 +566,13 @@ void toolbar(App& app,Command& command,bool sidebar,int groupCount) {
     auto& st=app.library;
     const float width=ui::GetContentRegionAvail().x;
     ui::BeginDisabled(app.s.running);
-    if(ui::Button("+ 导入"))command={Op::Import};
-    ui::SetItemTooltip("导入 PNG、PCM WAV、Lua、OBJ 或自包含 glTF/GLB");
-    if(width>515){
+    if(ui::Button("+ 导入"))importMany(app);
+    ui::SetItemTooltip("Ctrl 或 Shift 多选    /    PNG、PCM WAV、Lua、OBJ 或自包含 glTF/GLB");
+    if(width>401&&app.s.project.space.adventure){
+        ui::SameLine();
+        if(ui::Button("制作贴图"))app.revealPanel(Materials);
+        ui::SetItemTooltip("生成可平铺的基色、法线和遮蔽 / 粗糙度 / 金属度贴图");
+    }else if(width>515){
         ui::SameLine();
         ui::BeginDisabled(!app.s.selected());
         if(ui::Button("+ Lua"))command={Op::NewScript};
@@ -623,6 +641,8 @@ void details(App& app,const std::vector<Entry>& all,Command& command) {
             ui::BeginDisabled(!app.s.project.space.enabled);
             if(ui::Button("实例化模型"))command={Op::Bind,item.id};
             ui::EndDisabled();
+        }else if(item.type==Images&&paintTarget(app)){
+            if(ui::Button("应用基色"))assignTexture(app,0,item.name);
         }else if(bound(e,item)){
             if(ui::Button("解除绑定"))command={Op::Unbind,item.type-1};
         }else{
@@ -765,6 +785,7 @@ void drawPrefabs(App& app) {
 
 void drawMaterials(App& app) {
     sync(app);
+    if(app.s.project.space.adventure){materialStudio(app);return;}
     Command command;
     const auto size=ui::GetContentRegionAvail();
     std::vector<Entry> gallery;

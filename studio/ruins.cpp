@@ -157,9 +157,10 @@ struct Valley {
     }
 };
 #include "highlands.inl"
+#include "dawn.inl"
 }
 
-bool Session::ruins(const fs::path& path,bool blank,bool highlands){
+bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn){
     if(fs::exists(path))return say(L"项目已存在，请选择其他名称",true);
     Project p;p.title=blank?utf8(path.stem().wstring()):"风塔遗迹";p.sceneName=blank?"冒险场景":"序章";
     p.assets.push_back({"ranger.glb",Kind::Mesh,heroGlb(false)});
@@ -167,11 +168,13 @@ bool Session::ruins(const fs::path& path,bool blank,bool highlands){
     int index=0;
     for(auto* sound:{"slash.wav","impact.wav","hurt.wav","dash.wav","shatter.wav","crystal.wav","portal.wav","jump.wav"})
         p.assets.push_back({sound,Kind::Audio,foley(index++)});
-    if(highlands){
+    if(highlands||dawn){
         p.title="长风谷";
         p.assets.push_back({"spruce.obj",Kind::Mesh,mountainMesh(true)});
         p.assets.push_back({"crag.obj",Kind::Mesh,mountainMesh(false)});
         for(int k=0;k<7;++k)p.assets.push_back({mapNames[k],Kind::Image,tile(k)});
+        if(dawn)dawnGame(p);
+        else{
         Highlands(p,1).card(1);
         for(int id=2;id<=6;++id){
             auto& zone=p.scenes.emplace_back();zone.sceneId=id;
@@ -184,6 +187,7 @@ bool Session::ruins(const fs::path& path,bool blank,bool highlands){
             }
         }
         p.activate(2);
+        }
     }else if(blank){Valley{p}.initialize();}
     else{
         Valley{p}.card(1);

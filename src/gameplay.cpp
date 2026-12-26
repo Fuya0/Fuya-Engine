@@ -4,6 +4,13 @@
 #include "fuya/rigid.hpp"
 
 #include <lua.hpp>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <sstream>
+#include <iomanip>
+#include <fstream>
 
 #include <algorithm>
 #include <chrono>
@@ -654,6 +661,16 @@ struct Game::Impl {
         if (carry) {
             ctx.previousScore = ctx.world.totalScore = carry->totalScore;
             ctx.world.totalTime = carry->totalTime;
+            auto& j=ctx.world.journal;
+            auto& prev=carry->journal;
+            bool failed=carry->phase==Phase::Lost;
+            j.gear=j.initialGear=failed?prev.initialGear:prev.gear;
+            j.equipped=j.initialEquipment=failed?prev.initialEquipment:prev.equipped;
+            j.choice=j.initialChoice=failed?prev.initialChoice:prev.choice;
+            j.completed=j.initialCount=failed?prev.initialCount:prev.completed;
+            j.retry=failed||(!ctx.world.expedition.player&&prev.retry);
+            j.saving=!prev.retry&&!failed&&scene.story.entry&&ctx.world.expedition.player;
+            j.available=prev.available;
         }
         for (const auto& a : ctx.project->assets)
             if (a.kind == Kind::Audio) ctx.audio.push_back(a.name);
@@ -725,6 +742,8 @@ struct Game::Impl {
             world.jumpHeld=pad.action;
         }
         world.time += seconds;
+        if(!world.expedition.player&&world.journal.noticeTime>0)
+            world.journal.noticeTime=std::max(0.f,world.journal.noticeTime-seconds);
         if (timed) world.totalTime += seconds;
         immunity = std::max(0., immunity - seconds);
         for (std::size_t i = 0; i < entities.size(); ++i) {
@@ -855,6 +874,7 @@ struct Game::Impl {
         // not copies of decoded or packed textures and sound files.
         auto data = std::make_shared<Project>();
         static_cast<Scene&>(*data) = project;
+        data->title=project.title;
         data->entry = project.entry;
         data->width = project.width;
         data->height = project.height;
@@ -888,6 +908,9 @@ struct Game::Impl {
                             [&](const Entity& e) { return missing(e.target); })) {
                 error = scene->sceneName + ": invalid scene, zoom or destination";
                 return {};
+            }
+            if(scene->story.nodes.size()>64||scene->story.automaticCycle()){
+                error=scene->sceneName+" • 剧情节点超限或自动条件循环";return {};
             }
             if(!validateGraph(scene->graph,error))return {};
             for(auto& name:graphSounds(scene->graph))if(!data->asset(name)){
@@ -969,6 +992,14 @@ struct Game::Impl {
         if (!live->previous) return false;
         auto previous = std::move(live->previous);
         previous->inherit(*live);
+        if(previous->dynamics&&saved.expedition.player){
+            auto& w=previous->ctx.world;
+            w.space=previous->ctx.scene->space;w.expedition={};
+            std::string error;
+            if(!prepareExpedition(w,*previous->ctx.scene,*previous->dynamics,&saved,error)){
+                live->diagnostic=error;return false;
+            }
+        }
         previous->tickCost = live->tickCost;
         previous->diagnostic = live->diagnostic;
         previous->ctx.world.sounds = saved.sounds;
@@ -981,6 +1012,8 @@ struct Game::Impl {
         return false;
     }
 };
+
+#include "checkpoint.inl"
 
 Game::Game() : impl_(std::make_unique<Impl>()) {}
 Game::~Game() = default;
@@ -997,6 +1030,7 @@ bool Game::start(const Project& project, std::string& error, bool fromCurrent) {
     auto next = Impl::stage(project, fromCurrent ? project.sceneId : project.entry, nullptr, error);
     if (!next) { impl_->diagnostic = error; return false; }
     impl_ = std::move(next);
+    if(!saves_.empty())saveFolder(saves_);
     return true;
 }
 
@@ -1016,9 +1050,29 @@ void Game::tick(float seconds, const Pad& pad) {
     impl_->ctx.world.console.clear();
     if (!impl_->active || world().phase != Phase::Playing || !std::isfinite(seconds) || seconds <= 0)
         return;
+    if(!saves_.empty()){
+        bool pressed=pad.save||pad.load||pad.resume;
+        if(pressed&&!fileKey_){
+            fileKey_=true;
+            if(pad.save)updateSave(false);
+            else{
+                std::string error;
+                if(!loadSlot(saves_/(pad.resume?"journey.sav":"manual.sav"),error)){
+                    auto& j=impl_->ctx.world.journal;j.notice=error;j.noticeTime=2.3f;
+                }
+            }
+            return;
+        }
+        fileKey_=pressed;
+        if(world().journal.saving)updateSave(true);
+    }
     if (const auto* button = impl_->button(pad)) {
         impl_->ctx.play(button->sound);
         Impl::transfer(impl_, button->target, button->resetRun);
+        if(!saves_.empty()){
+            std::error_code ec;
+            impl_->ctx.world.journal.available=fs::is_regular_file(saves_/"journey.sav",ec);
+        }
         return;
     }
     auto input = pad;

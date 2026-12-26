@@ -89,7 +89,7 @@ void App::initUI(){
     uiReady=true;
     std::fill_n(openPanel,PanelCount,true);
     s.logSink=[this](const std::wstring& msg,bool error){log(utf8(msg),error?2:msg.starts_with(L"[警告] ")?1:0);};
-    log("Fuya Engine 0.9    ·    Studio 已启动");
+    log("Fuya Engine 1.0    ·    Studio 已启动");
     if(!automated)loadLayout(workspace/"layout.ini");
 }
 void App::saveLayout(const fs::path& path) {
@@ -240,7 +240,7 @@ void App::mainMenu(){
         if(ui::MenuItem(name,key))go(op,arg);
     };
     if(menu("文件")){
-        item("新建长风谷  /  3D",Op::Highlands);item("新建第三人称冒险",Op::EmptyQuest);item("新建风塔遗迹  /  3D",Op::Ruins);ui::Separator();
+        item("新建逐光之誓  /  剧情冒险",Op::Dawn);item("新建长风谷  /  3D",Op::Highlands);item("新建第三人称冒险",Op::EmptyQuest);item("新建风塔遗迹  /  3D",Op::Ruins);ui::Separator();
         item("新建空白 3D 项目",Op::NewSpace);item("新建云端回路  /  3D",Op::Island);ui::Separator();
         item("新建空白 2D 项目",Op::New,"Ctrl+N");item("打开项目",Op::Open,"Ctrl+O");
         item("保存项目",Op::Save,"Ctrl+S");item("打开目录",Op::Folder);ui::Separator();
@@ -338,7 +338,7 @@ void App::mainMenu(){
         for(int i=0;i<PanelCount;++i)if(match(i==Scenes?"关卡   Scenes":i==Tree?"层级树   Hierarchy":panels[i]))revealPanel(i);
         for(auto [name,op]:{std::pair{"保存项目   Ctrl+S",Op::Save},{"从入口运行 / 停止    F5",Op::Play},
             {"运行本关    F6",Op::PlayHere},{"导出 EXE    Ctrl+B",Op::Export},{"新建项目   Ctrl+N",Op::New},
-            {"新建长风谷",Op::Highlands},{"新建第三人称冒险",Op::EmptyQuest},{"新建风塔遗迹",Op::Ruins},{"新建 3D 项目",Op::NewSpace},{"新建云端回路",Op::Island},{"打开项目   Ctrl+O",Op::Open},{"导入资源",Op::Import},{"碰撞调试   F8",Op::OverlayPhysics}})
+            {"新建逐光之誓",Op::Dawn},{"新建长风谷",Op::Highlands},{"新建第三人称冒险",Op::EmptyQuest},{"新建风塔遗迹",Op::Ruins},{"新建 3D 项目",Op::NewSpace},{"新建云端回路",Op::Island},{"打开项目   Ctrl+O",Op::Open},{"导入资源",Op::Import},{"碰撞调试   F8",Op::OverlayPhysics}})
             if(match(name))go(op);
         if(match("双视图布局"))setup=1;
         if(match("恢复默认布局"))setup=0;
@@ -407,7 +407,7 @@ void App::workspaceUI(){
     ui::SetCursorPos({vp->Size.x-548*scale,4*scale});
     ui::TextColored(s.running?aqua:azure,"%s",s.running?s.paused?"暂停":"运行":"编辑");
     ui::SameLine(0,18*scale);
-    ui::TextDisabled("%s%s     %s     Win64      /      FUYA   0.9.0",fps?std::format("{} FPS     ",fps).c_str():"",
+    ui::TextDisabled("%s%s     %s     Win64      /      FUYA   1.0.0",fps?std::format("{} FPS     ",fps).c_str():"",
         s.running?"120 Hz":s.project.space.adventure?"3D RPG":s.project.space.enabled?"3D":"2D",c.software()?"WARP":"D3D11");
     if(!s.exported.empty()){
         ui::SameLine(0,15*scale);ui::TextColored(aqua,"打开产物");

@@ -76,6 +76,8 @@ void down(World& w,Dynamics& dyn,Actor& a,Object3D& obj){
 void harm(World& w,Dynamics& dyn,Actor& a,Object3D& obj,int power,V3 push){
     if(a.hp<=0||a.invulnerable>0||power<=0)return;
     bool player=a.id==w.expedition.player;
+    if(player&&w.journal.shield>0)return;
+    if(player&&(w.journal.equipped&2))power=std::max(1,power*65/100);
     if(!player){a.recentHit=.32f;a.think=0;}
     a.hp=std::max(0,a.hp-power);a.hit=.18f;
     // A committed counterattack cannot be staggered at the last moment.
@@ -103,6 +105,7 @@ Actor* nearest(World& w,Dynamics& dyn,const Object3D& hero,float radius){
     }
     return victim;
 }
+#include "quest.inl"
 void strike(World& w,Dynamics& dyn,Actor& a,Object3D& obj){
     auto& f=w.expedition;
     bool player=a.id==f.player;
@@ -112,7 +115,7 @@ void strike(World& w,Dynamics& dyn,Actor& a,Object3D& obj){
         auto delta=victim.pos-obj.pos;
         if(std::abs(delta.y)>1.8f||sq(delta)>obj.reach*obj.reach||dot(a.facing,unit(delta))<(player?-.08f:.25f))continue;
         if(dyn.clear(obj.pos,victim.pos)){
-            int power=player&&a.chain==3?obj.damage*2:obj.damage;
+            int power=(obj.damage+(player&&(w.journal.equipped&1)?16:0))*(player&&a.chain==3?2:1);
             harm(w,dyn,target,victim,power,unit(delta));
         }
     }
@@ -340,7 +343,11 @@ void collect(World& w,const Scene& s,const Object3D& hero,const Pad& p){
         }
     }
     f.interactHeld=p.interact;
-    bool ready=w.score>=s.goal&&(!m.clearEnemies||f.kills>=f.enemies);
+    if(s.story.entry||s.story.boss){
+        progress(w,s,hero,p);
+        if(f.checkpoint!=w.journal.lastCamp){w.journal.lastCamp=f.checkpoint;w.journal.saving=true;}
+    }
+    bool ready=!w.journal.node&&w.score>=s.goal&&(!m.clearEnemies||f.kills>=f.enemies);
     const bool justUnlocked=ready&&!m.unlocked;
     if(justUnlocked)note(w,"封印解除    前往星门",2.4f);
     m.unlocked=ready;
@@ -357,6 +364,11 @@ void collect(World& w,const Scene& s,const Object3D& hero,const Pad& p){
 bool prepareExpedition(World& w,const Scene& scene,Dynamics& dyn,const World* previous,std::string& error){
     auto& m=w.space;auto& f=w.expedition;
     f.heading=m.camera.yaw;f.pitch=m.camera.pitch;
+    w.journal.node=scene.story.entry;
+    if(previous){
+        w.journal=previous->journal;
+        if(w.journal.node&&!scene.story.find(w.journal.node))w.journal.node=scene.story.entry;
+    }
     int pilots=0;
     for(auto& o:m.objects)if(o.visible){
         if(o.role==R::Crate)++f.rigids;
@@ -374,11 +386,11 @@ bool prepareExpedition(World& w,const Scene& scene,Dynamics& dyn,const World* pr
         for(auto& actor:f.actors)for(auto& ref:old.actors)if(actor.id==ref.id){
             actor=ref;if(auto* o=previous->space.find(ref.id))*m.find(actor.id)=*o;break;
         }
-        for(auto& o:m.objects)if(o.role==R::Crate||o.role==R::Heal)if(auto* live=previous->space.find(o.id))o=*live;
+        for(auto& o:m.objects)if(o.role==R::Crate||o.role==R::Heal||o.role==R::Pickup)if(auto* live=previous->space.find(o.id))o=*live;
     }
     if(!dyn.build(m,error))return false;
     for(auto& actor:f.actors)if(!actor.hp)dyn.enable(actor.id,false);
-    m.unlocked=w.score>=scene.goal&&(!m.clearEnemies||f.kills==f.enemies);
+    m.unlocked=!w.journal.node&&w.score>=scene.goal&&(!m.clearEnemies||f.kills==f.enemies);
     w.lives=f.actors.front().hp;
     camera(w,scene,dyn,*m.find(f.player),0);return true;
 }
@@ -396,6 +408,10 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
     if(!f.player){dyn.step(m,dt);return;}
     if(f.freeze>0){decay(f.freeze,dt);return;}
     auto& hero=*m.find(f.player);auto& user=f.actors.front();
+    if((scene.story.entry||scene.story.boss||w.journal.gear)&&adventureInput(w,scene,dyn,hero,p,dt)){
+        if(!user.hp){w.lives=0;w.success=false;w.finishClock=1.04f;w.totalScore-=w.score;w.score=0;}
+        return;
+    }
     for(auto& a:f.actors){
         auto& o=*m.find(a.id);
         if(a.hp<=0){
@@ -410,7 +426,7 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
         else if(!o.brain.empty())decide(w,dyn,a,o,hero,dt);
         else enemyStep(w,dyn,a,o,hero,dt);
         if(a.swing){
-            float duration=player?(a.chain==3?.59f:.46f):1.06f;
+            float duration=player?(a.chain==3?.59f:.46f):a.id==scene.story.boss&&a.hp*2<=a.maxHp?.77f:1.06f;
             a.swing+=dt/duration;
             if(!a.struck&&a.swing>=.4f){a.struck=true;strike(w,dyn,a,o);}
             if(a.swing>=1)a.swing=0;

@@ -7,7 +7,7 @@
 
 namespace fuya::studio {
 namespace {
-// The two stock characters are ordinary skinned GLBs. No runtime geometry
+// The stock characters are ordinary skinned GLBs. No runtime geometry
 // code depends on their bone names or on the construction helpers below.
 using namespace DirectX;
 constexpr float tau=2*std::numbers::pi_v<float>;
@@ -172,6 +172,84 @@ struct Actor {
                 loft(hand,Gold,h-.072f,.12f,8,{{.66f,.036f,.033f},{.843f,.057f,.211f},{1.086f,.048f,.174f}});
                 shard(hand,Light,{h-.129f,.91f,.121f},{.026f,.101f,.076f});
             }
+        }
+    }
+    void eclipse(){
+        // The eclipse regalia fits the guard rig. The rear half of the
+        // silhouette stays on the spine so the striking arms remain free.
+        palette={{
+            {0x100e22,.19f,.46f,0},{0x301738,.37f,.48f,0},{0x353051,.61f,.32f,0},
+            {0xffb848,.76f,.27f,.065f},{0xf5d8a7,.51f,.32f,0},{0xec341a,.24f,.42f,.25f},
+            {0xff4809,.27f,.26f,.92f},{0x8c1237,.14f,.6f,0},{0xffdf6d,.26f,.27f,.97f}
+        }};
+        // A broken solar corona and an inset eclipse on the breastplate.
+        auto arc=[&](int mat,float y,float z,float inner,float outer,float from,float to,int steps){
+            auto vertex=[&](float t,float r){return V3{r*std::sin(t),y+r*std::cos(t),z};};
+            for(int i=0;i<steps;++i){
+                float a=from+(to-from)*i/steps,b=from+(to-from)*(i+1)/steps;
+                quad(Body,mat,vertex(a,outer),vertex(a,inner),vertex(b,inner),vertex(b,outer));
+            }
+        };
+        for(int i=-3;i<=3;++i){
+            float a=i*tau/16;
+            arc(Gold,1.581f,-.475f,.602f,.681f,a-.176f,a+.176f,6);
+            arc(Flash,1.581f,-.47f,.62f,.645f,a-.174f,a+.174f,6);
+        }
+        loft(Body,Ink,0,.376f,8,{{.94f,.085f,.054f},{1.186f,.244f,.118f},{1.425f,.187f,.042f}});
+        arc(Gold,1.204f,.496f,.159f,.187f,0,tau,24);
+        arc(Light,1.204f,.498f,.12f,.155f,0,tau,24);
+        shard(Body,Flash,{0,1.204f,.502f},{.042f,.109f,.025f});
+        band(Head,Gold,0,.119f,1.806f,.324f,.334f,.058f,10);
+        shard(Head,Gold,{0,1.893f,.385f},{.119f,.225f,.066f});
+        shard(Head,Light,{0,1.879f,.449f},{.058f,.121f,.037f});
+        for(float d:{-1.f,1.f}){
+            // Swept horns with a hot seam at the horn socket.
+            loft(Head,Gold,.239f*d,.147f,7,{{1.732f,.103f,.138f},
+                {1.88f,.139f,.12f,.103f*d},{1.962f,.104f,.093f,.179f*d}});
+            loft(Head,Ivory,.411f*d,.147f,7,{{1.936f,.098f,.084f},
+                {2.047f,.076f,.069f,.051f*d},{2.168f,0,0,-.004f*d,-.084f}});
+            band(Head,Light,.411f*d,.147f,1.946f,.107f,.095f,.039f);
+            shard(Head,Gold,{.155f*d,1.864f,.334f},{.072f,.155f,.051f},.028f*d);
+            shard(Head,Flash,{.141f*d,1.651f,.386f},{.087f,.026f,.032f},.078f*d);
+
+            int arm=d>0?ArmR:ArmL,hand=arm+1;
+            float x=bones[arm].pivot.x,h=bones[hand].pivot.x;
+            band(arm,Gold,x,0,1.376f,.335f,.367f,.085f);
+            loft(arm,Steel,x,0,8,{{1.389f,.35f,.367f},{1.546f,.291f,.321f,.075f*d},
+                {1.647f,.201f,.238f,.085f*d}});
+            shard(arm,Gold,{x+.18f*d,1.58f,.045f},{.157f,.272f,.212f},.224f*d,-.072f);
+            shard(arm,Light,{x+.12f*d,1.509f,.28f},{.094f,.119f,.063f},.115f*d);
+            shard(arm,Gold,{x,1.352f,.342f},{.138f,.185f,.048f});
+            shard(arm,Flash,{x,1.356f,.392f},{.057f,.095f,.028f});
+
+            // Ember fissures trace from each wrist into three gilded knuckles.
+            for(int k=-1;k<=1;++k){
+                float u=h+k*.13f;
+                shard(hand,Gold,{u,.621f,.381f},{.077f,.147f,.092f});
+                shard(hand,Light,{u,.645f,.462f},{.029f,.09f,.017f});
+            }
+            shard(hand,Gold,{h+d*.21f,.737f,.094f},{.123f,.187f,.189f},d*.057f,-.042f);
+            shard(hand,Light,{h+d*.309f,.751f,.117f},{.042f,.137f,.08f},d*.045f);
+            quad(Body,Light,{d*.134f,1.265f,.468f},{d*.175f,1.184f,.446f},
+                 {d*.34f,1.324f,.327f},{d*.33f,1.373f,.306f});
+
+            // Three blackened pinions define a compact, folded wing.
+            for(int i=0;i<3;++i){
+                float x0=d*(.51f+.13f*i),y0=1.398f-.116f*i;
+                shard(Body,Shade,{x0,y0,-.438f},{.198f,.596f,.141f},d*.332f,-.096f);
+                shard(Body,Gold,{x0+.087f*d,y0,-.36f},{.111f,.511f,.064f},d*.237f,-.098f);
+                shard(Body,Light,{x0+.095f*d,y0,-.296f},{.052f,.453f,.046f},d*.216f,-.104f);
+            }
+        }
+        // A pleated scarlet train shares the original two bending cloak joints.
+        auto train=[](float u,float t){
+            return V3{u*(.442f+.19f*t),1.388f-t*(1.167f-.193f*std::abs(u)),
+                -.438f-.173f*t+.04f*std::cos(u*3*tau)+.109f*u*u};
+        };
+        for(int i=0;i<12;++i)for(int j=0;j<5;++j){
+            float u=i/6.f-1,v=(i+1)/6.f-1,a=j*.2f,b=(j+1)*.2f;
+            int finish=i==0||i==11||j==4?Gold:i==5||i==6?Sash:Shade;
+            quad(Cape,finish,train(u,a),train(v,a),train(v,b),train(u,b));
         }
     }
     void sword(){
@@ -424,4 +502,9 @@ struct Writer {
 };
 }
 std::string heroGlb(bool enemy){return Writer{}.build(Actor(enemy));}
+std::string bossGlb(){
+    Actor king(true);
+    king.eclipse();
+    return Writer{}.build(king);
+}
 } // namespace fuya::studio

@@ -15,6 +15,7 @@ cbuffer Camera : register(b0) {
     float4 eyeTime, sunLight, rightRay, upRay, fwdTheme;
     float4 scene; // local light count, terrain mode, inverse shadow map size
     PointLight lights[16];
+    float4 contactOrigin;
 };
 cbuffer Surface : register(b1){
     uint flags;
@@ -23,6 +24,9 @@ cbuffer Surface : register(b1){
     float3 reserve;
 };
 Texture2D<float> occlusion : register(t0);
+Texture2D<float> contactAO : register(t7);
+Texture2D<uint4> lightTiles : register(t8);
+Texture2D<float> noiseField : register(t9);
 Texture2D<float4> albedoTex : register(t1);
 Texture2D<float4> normalTex : register(t2);
 Texture2D<float4> metalRoughTex : register(t3);
@@ -133,8 +137,9 @@ float hash(float2 p) {
 float noise(float2 p) {
     float2 i=floor(p), f=frac(p);
     f=f*f*(3.-2.*f);
-    return lerp(lerp(hash(i),hash(i+float2(1,0)),f.x),
-                lerp(hash(i+float2(0,1)),hash(i+1),f.x),f.y);
+    // Cubic weights on the original lattice, one bilinear fetch instead of
+    // four polynomial hashes at every octave. No implicit derivatives.
+    return noiseField.SampleLevel(tile,(i+f+.5)*(1./512.),0);
 }
 float cloud(float2 p){
     float v=.53*noise(p);
@@ -147,6 +152,7 @@ float3 palette(float3 day,float3 dusk,float3 night) {
     return THEME<.5?day:THEME<1.5?dusk:night;
 }
 float3 haze(){
+    if(VALLEY)return palette(float3(.65,.835,.914),float3(1,.621,.444),float3(.155,.289,.534));
     return palette(float3(.633,.851,.991),float3(1,.678,.56),float3(.228,.32,.56));
 }
 float4 skyPS(SkyVertex v):SV_TARGET{
@@ -175,8 +181,24 @@ float4 skyPS(SkyVertex v):SV_TARGET{
         c+=step(.989,star)*pow(saturate(1.-length(frac(sp)-.5)*2),2)*(.64+.36*sin(star*5050+TIME*1.3));
     }
     if(ADVENTURE){
-        float x=atan2(d.x,d.z);
-        float2 curve=float2(cos(x),sin(x));
+        float2 curve=d.zx*rsqrt(max(1e-8,dot(d.zx,d.zx)));
+        if(VALLEY&&THEME>1.5){
+            // Polar ribbons follow the world azimuth. Bending the phase rather
+            // than the screen UV keeps the aurora stable as the camera turns.
+            float2 dir=d.xz*rsqrt(max(.07,dot(d.xz,d.xz)));
+            float phase=TIME*.097;
+            float fold=noise(dir*7+phase)+.21*noise(dir*24-phase);
+            float h=d.y-.071-.147*fold;
+            float band=smoothstep(-.021,.008,h)*exp2(-12*abs(h));
+            float rays=.36+.57*noise(dir*134+phase)+.2*noise(dir*370-phase);
+            c*=float3(.55,.677,.79);
+            c+=lerp(float3(.017,.63,.489),float3(.18,.119,.612),saturate(h*9+.125))*band*rays;
+            float2 lunar=float2(dot(d,float3(.94868,0,-.31623)),d.y-.173);
+            float radius=length(lunar);
+            float disc=1.-smoothstep(.054,.057,radius);
+            float glow=exp2(-radius*15);
+            c+=float3(.478,.884,1.0)*(glow*.617+disc*(.918+.117*noise(lunar*76)))*saturate(d.z*2);
+        }
         float3 mistColor=palette(float3(.97,.94,.807),float3(1,.63,.401),float3(.27,.445,.772));
         float edgeFade=exp(-5*abs(d.y));
         c=lerp(c,mistColor,.55*edgeFade);
@@ -194,6 +216,8 @@ float4 skyPS(SkyVertex v):SV_TARGET{
         }
         float sunset=max(0.,dot(d,normalize(float3(-.53,.185,.87))));
         c+=white*pow(sunset,15.5)*.224;
+        if(VALLEY&&THEME>.5&&THEME<1.5)
+            c+=float3(1,.605,.227)*(.61*pow(sunset,85)+.47*smoothstep(.996,.9966,sunset));
         c=lerp(c,float3(.75,.898,.937),.09*edgeFade*(THEME>1.5?0:1));
     }
     c+=(hash(v.pos.xy)-.5)/255;
@@ -205,15 +229,20 @@ float visibility(float3 p,float3 n,float NoL){
     if(any(abs(q.xy)>.99)||q.z<=0||q.z>=1)return 1;
     float z=q.z-.00029-.00025*(1.-NoL);
     float s=.75*scene.z;
-    return .25*(occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(-s,s),z)
+    float shadow=.25*(occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(-s,s),z)
                +occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(s,s),z)
                +occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(-s,-s),z)
                +occlusion.SampleCmpLevelZero(shadowFilter,uv+float2(s,-s),z));
+    return lerp(shadow,1.,smoothstep(.835,.99,max(abs(q.x),abs(q.y))));
 }
 )sh"
 #include "pbr.inl"
 R"sh(
-float4 worldPS(Pixel p):SV_TARGET{
+float4 landscapePS(Pixel p):SV_TARGET{
+    float3 v=EYE-p.world;
+    return pbrShade(p,normalize(p.norm),normalize(v),length(v),1.,0.,18,0.,.88,false);
+}
+float4 shadeWorld(Pixel p,bool alphaTest){
     float3 n=normalize(p.norm);
     float3 V=normalize(EYE-p.world);
     float dist=length(EYE-p.world);
@@ -223,7 +252,7 @@ float4 worldPS(Pixel p):SV_TARGET{
     float emission=p.params.x,rough=p.params.y;
     float nl=saturate(dot(n,SUN)),nv=saturate(dot(n,V));
     if(flags!=0||scene.x>0||ADVENTURE||mat>=10||p.material.x>.0001||p.material.y>.0001)
-        return pbrShade(p,n,V,dist,base,q,mat,emission,rough);
+        return pbrShade(p,n,V,dist,base,q,mat,emission,rough,alphaTest);
     float lit=mat==5?1:visibility(p.world,n,nl);
     float fresnel=pow(1-nv,3);
     float3 extra=0;
@@ -291,6 +320,8 @@ float4 worldPS(Pixel p):SV_TARGET{
     c=lerp(c,haze(),fog);
     return float4(c,1);
 }
+float4 worldPS(Pixel p):SV_TARGET{return shadeWorld(p,true);}
+float4 solidPS(Pixel p):SV_TARGET{return shadeWorld(p,false);}
 float4 auraPS(Pixel p):SV_TARGET{
     float2 q=p.local.xy;
     float t=saturate(1-4*dot(q,q));
@@ -385,6 +416,7 @@ struct Camera {
     XMFLOAT4 eyeTime{},sunLight{},rightRay{},upRay{},forward{};
     XMFLOAT4 scene{};
     std::array<Lamp,16> lights{};
+    XMFLOAT4 contactOrigin{};
     XMMATRIX billboard{XMMatrixIdentity()};
 };
 constexpr unsigned cameraBytes=offsetof(Camera,billboard);
@@ -432,7 +464,12 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     float extent=std::clamp(1.8f*cam.distance,26.f,99.f);
     Camera data;
     XMStoreFloat4x4(&data.viewProj,view*proj);
-    XMStoreFloat4x4(&data.shadowVP,light*XMMatrixOrthographicLH(extent,extent,1.f,151.f));
+    auto orthographic=light*XMMatrixOrthographicLH(extent,extent,1.f,151.f);
+    // Lock a fixed point in world space to the shadow texel grid while moving.
+    auto origin=XMVectorScale(orthographic.r[3],shadowSize*.5f);
+    auto shift=XMVectorScale(XMVectorSubtract(XMVectorRound(origin),origin),2.f/shadowSize);
+    orthographic.r[3]=XMVectorAdd(orthographic.r[3],XMVectorSet(XMVectorGetX(shift),XMVectorGetY(shift),0,0));
+    XMStoreFloat4x4(&data.shadowVP,orthographic);
     data.eyeTime={eye.x,eye.y,eye.z,time};
     data.sunLight={sun.x,sun.y,sun.z,space.light};
     data.rightRay={right.x*cot*aspect,right.y*cot*aspect,right.z*cot*aspect,cam.distance+6};
@@ -469,7 +506,7 @@ struct MapPool {
             return true;
         });
     }
-    ID3D11ShaderResourceView* get(std::string key,const std::string& bytes,bool srgb){
+    ID3D11ShaderResourceView* get(std::string key,const std::string& bytes,bool srgb,const studio::ImagePixels* prepared=nullptr){
         if(bytes.empty())return nullptr;
         key.insert(key.begin(),srgb?'s':'l');
         auto& t=textures[key];
@@ -478,28 +515,37 @@ struct MapPool {
         if(t.bytes==bytes)return t.view.Get();
         used-=t.bytesOnGpu;
         t.view.Reset();t.bytesOnGpu=0;t.bytes=bytes;
-        if(!wic)check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
-               IID_PPV_ARGS(&wic)),"Create material image decoder");
-        ComPtr<IWICStream> stream;
-        ComPtr<IWICBitmapDecoder> decoder;
-        ComPtr<IWICBitmapFrameDecode> bitmap;
-        ComPtr<IWICFormatConverter> rgb;
-        check(wic->CreateStream(&stream),"Create material stream");
-        if(FAILED(stream->InitializeFromMemory((BYTE*)t.bytes.data(),DWORD(bytes.size())))||
-           FAILED(wic->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnLoad,&decoder))||
-           FAILED(decoder->GetFrame(0,&bitmap)))return nullptr;
         UINT w=0,h=0;
-        if(FAILED(bitmap->GetSize(&w,&h))||!w||!h||w>4096||h>4096)return nullptr;
+        std::vector<BYTE> scratch;
+        const BYTE* pixels=nullptr;
+        if(prepared&&prepared->width&&prepared->height&&prepared->width<=4096&&prepared->height<=4096&&
+           prepared->rgba.size()==size_t(prepared->width)*prepared->height*4){
+            w=prepared->width;h=prepared->height;
+            pixels=prepared->rgba.data();
+        }else{
+            if(!wic)check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
+                   IID_PPV_ARGS(&wic)),"Create material image decoder");
+            ComPtr<IWICStream> stream;
+            ComPtr<IWICBitmapDecoder> decoder;
+            ComPtr<IWICBitmapFrameDecode> bitmap;
+            ComPtr<IWICFormatConverter> rgb;
+            check(wic->CreateStream(&stream),"Create material stream");
+            if(FAILED(stream->InitializeFromMemory((BYTE*)t.bytes.data(),DWORD(bytes.size())))||
+               FAILED(wic->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnLoad,&decoder))||
+               FAILED(decoder->GetFrame(0,&bitmap)))return nullptr;
+            if(FAILED(bitmap->GetSize(&w,&h))||!w||!h||w>4096||h>4096)return nullptr;
+            check(wic->CreateFormatConverter(&rgb),"Create material converter");
+            if(FAILED(rgb->Initialize(bitmap.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,
+                      nullptr,0,WICBitmapPaletteTypeCustom)))return nullptr;
+            scratch.resize(w*h*4);
+            if(FAILED(rgb->CopyPixels(nullptr,w*4,UINT(scratch.size()),scratch.data())))return nullptr;
+            pixels=scratch.data();
+        }
         const size_t bytesNeeded=(size_t(w)*h*16+2)/3;
         if(used+bytesNeeded>size_t(384)*1024*1024){
             // May be a transient overlap between two projects.
             t.bytes.clear();return nullptr;
         }
-        check(wic->CreateFormatConverter(&rgb),"Create material converter");
-        if(FAILED(rgb->Initialize(bitmap.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,
-                  nullptr,0,WICBitmapPaletteTypeCustom)))return nullptr;
-        std::vector<BYTE> rgba(w*h*4);
-        if(FAILED(rgb->CopyPixels(nullptr,w*4,UINT(rgba.size()),rgba.data())))return nullptr;
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=w;desc.Height=h;desc.ArraySize=desc.SampleDesc.Count=1;
         desc.Format=srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -508,14 +554,14 @@ struct MapPool {
         ComPtr<ID3D11Texture2D> tex;
         check(device->CreateTexture2D(&desc,nullptr,&tex),"Create material texture");
         check(device->CreateShaderResourceView(tex.Get(),nullptr,&t.view),"Create material view");
-        commands->UpdateSubresource(tex.Get(),0,nullptr,rgba.data(),w*4,0);
+        commands->UpdateSubresource(tex.Get(),0,nullptr,pixels,w*4,0);
         commands->GenerateMips(t.view.Get());
         used+=bytesNeeded;t.bytesOnGpu=bytesNeeded;
         return t.view.Get();
     }
     ID3D11ShaderResourceView* projectMap(const studio::Project& p,const std::string& key,bool srgb){
         auto* a=key.empty()?nullptr:p.asset(key);
-        return a&&a->kind==studio::Kind::Image?get(key,a->data,srgb):nullptr;
+        return a&&a->kind==studio::Kind::Image?get(key,a->data,srgb,a->decoded.get()):nullptr;
     }
 };
 struct Surface {
@@ -544,11 +590,51 @@ bool painted(const Object3D& o){
     return !o.albedoMap.empty()||!o.normalMap.empty()||!o.metalRoughMap.empty()||
            !o.aoMap.empty()||!o.emissiveMap.empty();
 }
+// Conservative world-space boxes and Direct3D frusta. The perspective and
+// light cameras need independent culling: unseen objects can still cast shadows.
+struct Bounds {
+    V3 lo{1e30f,1e30f,1e30f},hi{-1e30f,-1e30f,-1e30f};
+    void include(V3 v){
+        lo={std::min(lo.x,v.x),std::min(lo.y,v.y),std::min(lo.z,v.z)};
+        hi={std::max(hi.x,v.x),std::max(hi.y,v.y),std::max(hi.z,v.z)};
+    }
+    Bounds transformed(FXMMATRIX m) const{
+        auto c=(lo+hi)*.5f,h=(hi-lo)*.5f;
+        auto centre=XMVector3Transform(XMVectorSet(c.x,c.y,c.z,1),m);
+        auto radius=XMVectorAdd(XMVectorScale(XMVectorAbs(m.r[0]),h.x),
+                    XMVectorAdd(XMVectorScale(XMVectorAbs(m.r[1]),h.y),XMVectorScale(XMVectorAbs(m.r[2]),h.z)));
+        XMFLOAT3 a,b;
+        XMStoreFloat3(&a,XMVectorSubtract(centre,radius));XMStoreFloat3(&b,XMVectorAdd(centre,radius));
+        return {{a.x,a.y,a.z},{b.x,b.y,b.z}};
+    }
+};
+struct Frustum {
+    XMFLOAT4 planes[6];
+    void set(const XMFLOAT4X4& m){
+        auto v=XMMatrixTranspose(XMLoadFloat4x4(&m));
+        for(int i=0;i<3;++i){
+            XMStoreFloat4(&planes[i*2],i==2?v.r[i]:XMVectorAdd(v.r[3],v.r[i]));
+            XMStoreFloat4(&planes[i*2+1],XMVectorSubtract(v.r[3],v.r[i]));
+        }
+    }
+    bool sees(const Bounds& box) const{
+        for(auto& q:planes){
+            float distance=q.w+q.x*(q.x<0?box.lo.x:box.hi.x)+q.y*(q.y<0?box.lo.y:box.hi.y)
+                              +q.z*(q.z<0?box.lo.z:box.hi.z);
+            if(distance<-.0001f)return false;
+        }
+        return true;
+    }
+};
 struct Mesh {
     ComPtr<ID3D11Buffer> geometry;
     unsigned vertices{},start{};
     bool skin{};
-    std::vector<Instance> batch;
+    Bounds bounds;
+    // One stream per mesh. The overlap is shared between the two draw ranges.
+    std::vector<Instance> shadows,batch,colors;
+    void clear(){shadows.clear();batch.clear();colors.clear();}
+    bool empty() const{return shadows.empty()&&batch.empty()&&colors.empty();}
     std::vector<Section> sections;
     void upload(ID3D11Device* device,const Triangles& sourceData){
         std::vector<GltfVertex> packed;
@@ -572,6 +658,10 @@ struct Mesh {
         desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
         D3D11_SUBRESOURCE_DATA init{sourceData.data(),0,0};
         check(device->CreateBuffer(&desc,&init,&geometry),"Upload 3D mesh");
+        if constexpr(std::is_same_v<Vertex,GltfVertex>){
+            bounds={};
+            for(auto& v:sourceData)bounds.include(v.pos);
+        }
         vertices=unsigned(sourceData.size());
         skin=sizeof(Vertex)==sizeof(studio::GltfSkinVertex);
     }
@@ -610,23 +700,31 @@ struct DrawList{
     std::map<std::string,Model> models;
     std::vector<Mesh*> batches;
     MapPool images;
+    // Shared grid vertices, 16x16-cell blocks. Contiguous blocks are merged
+    // into draw ranges separately for the sun and view, with no frame uploads.
+    struct Block { Bounds bounds; unsigned offset{},count{}; };
+    ComPtr<ID3D11Buffer> fieldIndices;
+    std::vector<Block> blocks;
     Mesh ground;
+    Frustum eyeFrustum,lightFrustum;
     studio::Terrain cached;
     std::vector<studio::GltfBone> stream,palette;
     // Repeated scenery with identical map bindings shares a single draw.
     using MaterialKey=std::tuple<std::uintptr_t,float,std::array<std::string,5>>;
     std::map<MaterialKey,Mesh> overrides;
     unsigned instances{},paletteBase{},skinned{};
-    void begin(ID3D11Device* device,ID3D11DeviceContext* commands){
+    void begin(ID3D11Device* device,ID3D11DeviceContext* commands,const Camera& camera){
+        eyeFrustum.set(camera.viewProj);
+        lightFrustum.set(camera.shadowVP);
         images.begin(device,commands);
         for(int i=0;i<int(primitives.size());i++){
             auto& m=primitives[i];
             if(!m.geometry&&i!=int(Mesh3D::Model))m.upload(device,shape(i));
-            m.batch.clear();
+            m.clear();
         }
         std::erase_if(models,[](const auto& pair){return !pair.second.used;});
-        for(auto& [_,m]:models){m.mesh.batch.clear();m.used=false;}
-        batches.clear();stream.clear();overrides.clear();ground.batch.clear();
+        for(auto& [_,m]:models){m.mesh.clear();m.used=false;}
+        batches.clear();stream.clear();overrides.clear();ground.clear();
         instances=skinned=paletteBase=0;
     }
     Mesh& lookup(ID3D11Device* device,const studio::Project& project,const Object3D& item,float time){
@@ -642,7 +740,7 @@ struct DrawList{
                 m.bytes=asset->data;
                 std::string error;
                 if(studio::gltfName(item.mesh)){
-                    if(studio::parseGltf(m.bytes,m.imported,error)){
+                    if(asset->parsedGltf?(m.imported=*asset->parsedGltf,true):studio::parseGltf(m.bytes,m.imported,error)){
                         if(!m.imported.clips.empty()||m.imported.joints){
                             std::vector<studio::GltfSkinVertex> bind;
                             studio::gltfSkin(m.imported,bind);
@@ -655,7 +753,8 @@ struct DrawList{
                     }
                 }else{
                     Triangles vertices;
-                    if(studio::parseObj(m.bytes,vertices,error))m.mesh.upload(device,vertices);
+                    if(asset->parsedObj)m.mesh.upload(device,*asset->parsedObj);
+                    else if(studio::parseObj(m.bytes,vertices,error))m.mesh.upload(device,vertices);
                 }
             }
             if(!m.used)m.ranges(images,item.mesh);
@@ -688,6 +787,7 @@ struct DrawList{
         auto& result=it->second;
         if(!added)return result;
         result.geometry=sourceMesh.geometry;result.vertices=sourceMesh.vertices;
+        result.bounds=sourceMesh.bounds;
         result.skin=sourceMesh.skin;result.sections=sourceMesh.sections;
         if(result.sections.empty())result.sections.emplace_back().count=result.vertices;
         for(auto& sec:result.sections)sec.overrides(images,p,item);
@@ -706,13 +806,30 @@ struct DrawList{
                 vert.pos=t.point(x,z);vert.normal=normal(cross(dz,dx));
                 vert.emission=t.paint[i]*(1.f/255); // custom terrain varying, never glow
             }
-            std::vector<GltfVertex> result;
-            result.reserve(6*(t.n-1)*(t.n-1));
-            for(int z=0;z<t.n-1;++z)for(int x=0;x<t.n-1;++x){
-                int i=z*t.n+x;
-                for(int k:{i,i+t.n,i+1,i+1,i+t.n,i+t.n+1})result.push_back(grid[k]);
+            ground.upload(d,grid);
+            blocks.clear();
+            std::vector<unsigned> indices;
+            indices.reserve(6*(t.n-1)*(t.n-1));
+            constexpr int tile=16;
+            for(int z=0;z<t.n-1;z+=tile)for(int x=0;x<t.n-1;x+=tile){
+                Block b;
+                b.offset=UINT(indices.size());
+                for(int v=z;v<std::min(t.n-1,z+tile);++v)for(int u=x;u<std::min(t.n-1,x+tile);++u){
+                    int i=v*t.n+u;
+                    for(int k:{i,i+t.n,i+1,i+1,i+t.n,i+t.n+1}){
+                        indices.push_back(k);
+                        b.bounds.include(grid[k].pos);
+                    }
+                }
+                b.count=UINT(indices.size())-b.offset;
+                blocks.push_back(b);
             }
-            ground.upload(d,result);
+            D3D11_BUFFER_DESC desc{};
+            desc.BindFlags=D3D11_BIND_INDEX_BUFFER;
+            desc.Usage=D3D11_USAGE_IMMUTABLE;
+            desc.ByteWidth=UINT(indices.size()*sizeof(unsigned));
+            D3D11_SUBRESOURCE_DATA init{indices.data(),0,0};
+            check(d->CreateBuffer(&desc,&init,fieldIndices.ReleaseAndGetAddressOf()),"Upload terrain indices");
         }
         Section material;
         material.count=ground.vertices;
@@ -723,7 +840,16 @@ struct DrawList{
     }
     void add(Mesh& mesh,FXMMATRIX world,unsigned rgb,float kind,float glow,float rough,float sel,float seed=0,float metallic=0,float flash=0,bool authored=false){
         if(!mesh.vertices||instances>=49152)return;
-        if(mesh.batch.empty())batches.push_back(&mesh);
+        // Animated vertices may leave their bind-pose bounds. Never cull
+        // those on the CPU without a bound for the current pose.
+        bool eye=true,light=true;
+        if(!mesh.skin){
+            Bounds bounds=mesh.bounds.transformed(world);
+            eye=eyeFrustum.sees(bounds);
+            light=&mesh!=&primitives[aura]&&lightFrustum.sees(bounds);
+            if(!eye&&!light)return;
+        }
+        if(mesh.empty())batches.push_back(&mesh);
         Instance a;
         auto t=XMMatrixTranspose(world);
         XMStoreFloat4(&a.x,t.r[0]);XMStoreFloat4(&a.y,t.r[1]);XMStoreFloat4(&a.z,t.r[2]);
@@ -731,7 +857,7 @@ struct DrawList{
         a.params={glow,rough,sel,seed};
         a.surface={metallic,flash,authored?1.f:0.f,mesh.skin?float(paletteBase):0.f};
         if(mesh.skin)++skinned;
-        mesh.batch.push_back(a);
+        (!light?mesh.colors:!eye?mesh.shadows:mesh.batch).push_back(a);
         ++instances;
     }
 };
@@ -936,7 +1062,7 @@ struct World {
         }
     }
     void build(ID3D11Device* device,ID3D11DeviceContext* dc,const studio::Project& project,int focused){
-        list.begin(device,dc);
+        list.begin(device,dc,data);
         for(const auto& o:space.objects)object(device,project,o,focused);
         list.terrain(device,project,space.terrain);
         selected=0;
@@ -988,7 +1114,8 @@ class Renderer {
     std::array<Target,2> targets_{};
     ComPtr<ID3D11DeviceContext> deferred_;
     ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_;
-    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_;
+    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_;
+    ComPtr<ID3D11ShaderResourceView> noiseField_;
     ComPtr<ID3D11InputLayout> layout_,skinLayout_;
     ComPtr<ID3D11Buffer> constants_,instances_,bones_,surface_;
     ComPtr<ID3D11ShaderResourceView> palette_;
@@ -1031,6 +1158,7 @@ class Renderer {
         ps("cutoutPS",cutoutPS_);
         vs("shadowVS",depthVS_);vs("skyVS",skyVS_);
         ps("worldPS",worldPS_);ps("skyPS",skyPS_);ps("auraPS",auraPS_);
+        ps("landscapePS",landscapePS_);ps("solidPS",solidPS_);
         static_assert(sizeof(studio::GltfSkinVertex)==80&&sizeof(studio::GltfBone)==128);
         static_assert(sizeof(Surface)==32);
         static_assert(sizeof(GltfVertex)==48&&offsetof(GltfVertex,color)==24&&offsetof(GltfVertex,metallic)==28);
@@ -1087,6 +1215,27 @@ class Renderer {
         sampler.MaxAnisotropy=4;
         check(d->CreateSamplerState(&sampler,&tile_),"Create material sampler");
 
+        // A periodic scalar lattice shared by weathering, moving clouds,
+        // foliage and the sky. Centre the non-repeating domain on the origin.
+        constexpr int n=512;
+        std::vector<BYTE> lattice(n*n);
+        auto frac=[](float value){return value-std::floor(value);};
+        for(int v=-n/2;v<n/2;++v)for(int u=-n/2;u<n/2;++u){
+            float x=frac(u*.1031f),y=frac(v*.103f),z=frac(u*.0973f);
+            float add=x*(y+33.33f)+y*(z+33.33f)+z*(x+33.33f);
+            float value=frac((x+add+y+add)*(z+add));
+            lattice[((v+n)%n)*n+(u+n)%n]=BYTE(value*255+.5f);
+        }
+        D3D11_TEXTURE2D_DESC noise{};
+        noise.Width=noise.Height=n;
+        noise.MipLevels=noise.ArraySize=noise.SampleDesc.Count=1;
+        noise.Format=DXGI_FORMAT_R8_UNORM;
+        noise.Usage=D3D11_USAGE_IMMUTABLE;
+        noise.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA noiseData{lattice.data(),n,0};
+        ComPtr<ID3D11Texture2D> scalar;
+        check(d->CreateTexture2D(&noise,&noiseData,&scalar),"Create noise lattice");
+        check(d->CreateShaderResourceView(scalar.Get(),nullptr,&noiseField_),"Create noise view");
         D3D11_RASTERIZER_DESC raster{};
         raster.FillMode=D3D11_FILL_SOLID;
         raster.CullMode=D3D11_CULL_NONE;
@@ -1106,6 +1255,88 @@ class Renderer {
         target.RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
         check(d->CreateBlendState(&blend,&addLight_),"Create aura blending");
         check(d->CreateDeferredContext(0,&deferred_),"Create 3D command context");
+    }
+    // A 256 m square in XZ, packed as 16 four-bit indices and a count.
+    // Conservative sphere-to-cell overlap preserves vertical light shafts.
+    ComPtr<ID3D11Texture2D> lightGrid_;
+    ComPtr<ID3D11ShaderResourceView> lightGridView_;
+    void binLights(ID3D11Device* device,const Camera& c){
+        if(c.scene.x<4||c.scene.y<.5f)return;
+        constexpr int side=64;
+        if(!lightGrid_){
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width=d.Height=side;
+            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+            d.Format=DXGI_FORMAT_R32G32B32A32_UINT;
+            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            check(device->CreateTexture2D(&d,nullptr,&lightGrid_),"Create light grid");
+            check(device->CreateShaderResourceView(lightGrid_.Get(),nullptr,&lightGridView_),"Create light grid view");
+        }
+        using Cell=std::array<unsigned,4>;
+        std::array<Cell,side*side> grid{};
+        float x0=c.contactOrigin.x-104,z0=c.contactOrigin.y-104;
+        for(unsigned i=0;i<unsigned(c.scene.x);++i){
+            const auto& lamp=c.lights[i];
+            float x=(lamp.centrePower.x-x0)*.25f,z=(lamp.centrePower.z-z0)*.25f;
+            float r=.25f/std::sqrt(lamp.rgbInvRange2.w)+.001f;
+            for(int v=std::max(0,int(z-r));v<std::min(side,int(z+r)+1);++v)
+            for(int u=std::max(0,int(x-r));u<std::min(side,int(x+r)+1);++u){
+                float dx=std::max(0.f,std::abs(u+.5f-x)-.5f),dz=std::max(0.f,std::abs(v+.5f-z)-.5f);
+                if(dx*dx+dz*dz>r*r)continue;
+                auto& cell=grid[v*side+u];
+                unsigned k=cell[2]++;
+                cell[k/8]|=i<<(4*(k%8));
+            }
+        }
+        deferred_->UpdateSubresource(lightGrid_.Get(),0,nullptr,grid.data(),sizeof(Cell)*side,0);
+        deferred_->PSSetShaderResources(8,1,lightGridView_.GetAddressOf());
+    }
+    // Small, camera-local ambient contact field for the ground. Rasterizing
+    // the footprints here keeps per-pixel cost independent of the object count.
+    ComPtr<ID3D11Texture2D> contacts_;
+    ComPtr<ID3D11ShaderResourceView> contactView_;
+    void updateContacts(ID3D11Device* device,const studio::Space& space,Camera& camera){
+        if(!space.terrain.valid())return;
+        constexpr int side=192;
+        constexpr float density=4;
+        if(!contacts_){
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width=d.Height=side;
+            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+            d.Format=DXGI_FORMAT_R8_UNORM;
+            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            check(device->CreateTexture2D(&d,nullptr,&contacts_),"Create contact field");
+            check(device->CreateShaderResourceView(contacts_.Get(),nullptr,&contactView_),"Create contact view");
+        }
+        auto origin=[=](float p){return (std::floor(p*density)-side/2)/density;};
+        float x0=origin(space.camera.target.x),z0=origin(space.camera.target.z);
+        camera.contactOrigin={x0,z0,density/side,0};
+        std::array<unsigned char,side*side> pixels{};
+        for(const auto& o:space.objects){
+            if(!o.visible)continue;
+            bool actor=o.role==Role3D::Player||o.role==Role3D::Enemy;
+            bool tree=o.role==Role3D::Wall&&o.shape==Mesh3D::Cylinder&&o.color==0x805136;
+            if(!actor&&o.role!=Role3D::Wall&&o.role!=Role3D::Crate&&o.role!=Role3D::Beacon)continue;
+            float x=(o.pos.x-x0)*density,z=(o.pos.z-z0)*density;
+            float rx=std::clamp(o.size.x*.583f+(tree?1.6f:.418f),.42f,4.4f)*density;
+            float rz=std::clamp(o.size.z*.583f+(tree?1.6f:.418f),.42f,4.4f)*density;
+            float bound=std::max(rx,rz);
+            if(x+bound<0||x-bound>side||z+bound<0||z-bound>side)continue;
+            float dy=o.pos.y-o.size.y*.5f-space.terrain.height(o.pos.x,o.pos.z);
+            float weight=(actor?202.f:tree?125.f:164.f)*std::clamp(1.04f-dy*.77f,0.f,1.f);
+            if(weight<1)continue;
+            float a=XMConvertToRadians(o.rotation.y),c=std::cos(a),s=std::sin(a);
+            for(int j=std::max(0,int(z-bound));j<std::min(side,int(z+bound)+1);++j)
+            for(int i=std::max(0,int(x-bound));i<std::min(side,int(x+bound)+1);++i){
+                float dx=i+.5f-x,dz=j+.5f-z;
+                float u=(dx*c-dz*s)/rx,v=(dx*s+dz*c)/rz;
+                float f=std::max(0.f,1.f-u*u-v*v);
+                auto& sample=pixels[j*side+i];
+                sample=std::max(sample,static_cast<unsigned char>(weight*f*f));
+            }
+        }
+        deferred_->UpdateSubresource(contacts_.Get(),0,nullptr,pixels.data(),side,0);
+        deferred_->PSSetShaderResources(7,1,contactView_.GetAddressOf());
     }
     void upload(ID3D11Device* d,const Camera& camera){
         auto* dc=deferred_.Get();
@@ -1148,9 +1379,12 @@ class Renderer {
         check(dc->Map(instances_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map),"Stream 3D instances");
         UINT offset=0;
         for(auto* m:list_.batches){
-            std::memcpy(static_cast<Instance*>(map.pData)+offset,m->batch.data(),m->batch.size()*sizeof(Instance));
             m->start=offset;
-            offset+=UINT(m->batch.size());
+            for(auto* range:{&m->shadows,&m->batch,&m->colors}){
+                if(range->empty())continue;
+                std::memcpy(static_cast<Instance*>(map.pData)+offset,range->data(),range->size()*sizeof(Instance));
+                offset+=UINT(range->size());
+            }
         }
         dc->Unmap(instances_.Get(),0);
     }
@@ -1173,6 +1407,8 @@ public:
         auto camera=cameraFor(space,time,w/h);
         World{list_,camera,space,time}.build(device,deferred_.Get(),project,selected);
         skinCount=list_.skinned;textureCount=0;lightCount=unsigned(camera.scene.x);
+        updateContacts(device,space,camera);
+        binLights(device,camera);
         upload(device,camera);
         auto* dc=deferred_.Get();
         dc->RSSetState(state_.Get());
@@ -1181,11 +1417,14 @@ public:
         dc->PSSetConstantBuffers(0,1,constants_.GetAddressOf());
         dc->PSSetConstantBuffers(1,1,surface_.GetAddressOf());
         dc->PSSetSamplers(1,1,tile_.GetAddressOf());
+        dc->PSSetShaderResources(9,1,noiseField_.GetAddressOf());
         UINT draws=0,triangles=0;
         auto* glow=&list_.primitives[aura];
         bool depthPass=true;
         auto draw=[&](Mesh* m){
-            if(m->batch.empty())return;
+            UINT instances=UINT(m->batch.size()+(depthPass?m->shadows.size():m->colors.size()));
+            if(!instances)return;
+            UINT first=m->start+(depthPass?0:UINT(m->shadows.size()));
             dc->IASetInputLayout(m->skin?skinLayout_.Get():layout_.Get());
             auto vs=m->skin?(depthPass?skinDepthVS_.Get():skinVS_.Get()):
                             (depthPass?depthVS_.Get():worldVS_.Get());
@@ -1197,14 +1436,33 @@ public:
             auto section=[&](const Section& s){
                 bool mask=(s.surface.flags&1)&&s.surface.alphaCutoff>0;
                 if(depthPass)dc->PSSetShader(mask?cutoutPS_.Get():nullptr,nullptr,0);
+                else dc->PSSetShader(m==&list_.ground?landscapePS_.Get():mask?worldPS_.Get():
+                                    m==glow?auraPS_.Get():solidPS_.Get(),nullptr,0);
                 if(!depthPass||mask){
                     dc->UpdateSubresource(surface_.Get(),0,nullptr,&s.surface,0,0);
                     dc->PSSetShaderResources(1,UINT(s.maps.size()),s.maps.data());
                 }
                 if(!depthPass&&s.surface.flags)++textureCount;
+                if(m==&list_.ground){
+                    dc->IASetIndexBuffer(list_.fieldIndices.Get(),DXGI_FORMAT_R32_UINT,0);
+                    auto& frustum=depthPass?list_.lightFrustum:list_.eyeFrustum;
+                    UINT start=0,span=0;
+                    auto emit=[&](){
+                        if(!span)return;
+                        dc->DrawIndexedInstanced(span,1,start,0,first);
+                        triangles+=span/3;++draws;span=0;
+                    };
+                    for(auto& b:list_.blocks){
+                        if(!frustum.sees(b.bounds)){emit();continue;}
+                        if(!span)start=b.offset;
+                        span+=b.count;
+                    }
+                    emit();
+                    return;
+                }
                 UINT count=s.count?s.count:m->vertices;
-                dc->DrawInstanced(count,UINT(m->batch.size()),s.first,m->start);
-                triangles+=(count/3)*UINT(m->batch.size());
+                dc->DrawInstanced(count,instances,s.first,first);
+                triangles+=(count/3)*instances;
                 ++draws;
             };
             if(m->sections.empty())section(Section{});
@@ -1214,7 +1472,7 @@ public:
         dc->RSSetViewports(1,&shadowPort);
         dc->ClearDepthStencilView(shadow_.Get(),D3D11_CLEAR_DEPTH,1,0);
         dc->OMSetRenderTargets(0,nullptr,shadow_.Get());
-        // Emit the same instance and palette streams in both passes.
+        // Both passes share the packed stream and joint palette.
         for(auto* m:list_.batches)if(m!=glow)draw(m);
 
         depthPass=false;
@@ -1223,7 +1481,6 @@ public:
         dc->ClearDepthStencilView(image.depth.Get(),D3D11_CLEAR_DEPTH,1,0);
         dc->OMSetRenderTargets(1,image.target.GetAddressOf(),image.depth.Get());
         dc->VSSetShader(worldVS_.Get(),nullptr,0);
-        dc->PSSetShader(worldPS_.Get(),nullptr,0);
         dc->PSSetSamplers(0,1,sampler_.GetAddressOf());
         dc->PSSetShaderResources(0,1,shadowView_.GetAddressOf());
         for(auto* m:list_.batches)if(m!=glow)draw(m);
@@ -1234,7 +1491,6 @@ public:
         dc->Draw(3,0);++draws;++triangles;
         dc->IASetInputLayout(layout_.Get());
         dc->VSSetShader(worldVS_.Get(),nullptr,0);
-        dc->PSSetShader(auraPS_.Get(),nullptr,0);
         dc->OMSetBlendState(addLight_.Get(),nullptr,0xffffffffu);
         draw(glow);
         dc->OMSetRenderTargets(0,nullptr,nullptr);

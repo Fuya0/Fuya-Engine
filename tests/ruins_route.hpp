@@ -9,14 +9,14 @@ struct Route {
     int scene{},frame{},target{},corner{},defeated{};
     Dynamics map;
     std::vector<V3> corners;
-    bool fight{},ready{};
+    bool fight{},ready{},story{};
     V3 lastPosition{};
     int dodgeSteps{},recoveries{};
     Pad next(const World& w){
         if(scene!=w.sceneId){
-            if(w.sceneId!=scene+1||w.sceneId>4)throw std::runtime_error("Unexpected ruins scene "+std::to_string(w.sceneId));
+            if(story?w.sceneId!=(scene==3?6:scene==6?4:scene+1):(w.sceneId!=scene+1||w.sceneId>4))throw std::runtime_error("Unexpected ruins scene "+std::to_string(w.sceneId));
             scene=w.sceneId;frame=target=dodgeSteps=recoveries=0;lastPosition={};
-            if(scene==2||scene==3){
+            if(scene==2||scene==3||scene==6){
                 std::string error;
                 if(!map.build(w.space,error))throw std::runtime_error(error);
             }
@@ -29,7 +29,13 @@ struct Route {
             " x="+std::to_string(w.space.find(f.player)->pos.x)+" z="+std::to_string(w.space.find(f.player)->pos.z)+
             " kills="+std::to_string(f.kills)+" seals="+std::to_string(w.score));
         if(frame<29)return p;
-        defeated=std::max(defeated,(scene==3?(wide?4:3):0)+f.kills);
+        if(story){
+            auto& j=w.journal;
+            p.interact=frame%12==1;
+            p.storm=(j.gear&4)&&frame%31==3;
+            p.ward=(j.gear&8)&&frame%61==7;
+        }
+        defeated=std::max(defeated,(scene==6?9:scene==3?(wide?4:3):0)+f.kills);
         if(w.finishClock>0)return p;
         auto pos=w.space.find(f.player)->pos;
         auto distance=[](V3 a,V3 b){return std::hypot(a.x-b.x,a.z-b.z);};

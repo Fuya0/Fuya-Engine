@@ -51,14 +51,14 @@ struct CanvasTransform {
     float zoom{1};
     bool fit{true};
 
-    void frame(const Graph& graph,ImVec2 area,float scale){
+    void frame(const auto& graph,ImVec2 area,float scale,float w=width,float h=height){
         if(graph.nodes.empty()){
-            zoom=scale;origin={(area.x-width*zoom)*.5f,(area.y-height*zoom)*.5f};return;
+            zoom=scale;origin={(area.x-w*zoom)*.5f,(area.y-h*zoom)*.5f};return;
         }
-        float lx=8192,ly=8192,hx=-8192,hy=-8192;
+        float lx=10000,ly=10000,hx=-10000,hy=-10000;
         for(auto& n:graph.nodes){
             lx=std::min(lx,n.x);ly=std::min(ly,n.y);
-            hx=std::max(hx,n.x+width);hy=std::max(hy,n.y+height);
+            hx=std::max(hx,n.x+w);hy=std::max(hy,n.y+h);
         }
         zoom=std::clamp(std::min((area.x-38*scale)/(hx-lx),(area.y-24*scale)/(hy-ly)),.18f*scale,1.2f*scale);
         origin={(area.x-(hx+lx)*zoom)*.5f,(area.y-(hy+ly)*zoom)*.5f};
@@ -228,6 +228,8 @@ void trial(Diagram& d,const Scene& scene){
 }
 } // namespace
 
+#include "story_graph.inl"
+
 // Called by the asset browser after switching to the referenced scene.
 void focusGraphNode(int id){focusRequested=id;}
 
@@ -238,8 +240,24 @@ void App::graphPanel(){
     static Diagram d;
     const Scene* scene=&s.project;
     if(s.running)if(auto* currentScene=s.project.scene(s.game.world().sceneId))scene=currentScene;
-    if(s.document!=d.document||scene->sceneId!=d.scene){
+    static bool hadStory{};
+    const bool hasStory=scene->space.adventure&&!scene->story.nodes.empty();
+    if(s.document!=d.document||scene->sceneId!=d.scene||hasStory!=hadStory){
         d=Diagram{};d.document=s.document;d.scene=scene->sceneId;
+        storyGraph=hadStory=hasStory;
+    }
+    if(focusRequested)storyGraph=false;
+    if(scene->space.adventure){
+        gui::PushStyleVar(ImGuiStyleVar_FramePadding,{7*scale,3*scale});
+        gui::SetNextItemWidth(110*scale);
+        if(gui::BeginCombo("##graphKind",storyGraph?"剧情任务":"事件逻辑")){
+            if(gui::Selectable("剧情任务",storyGraph))storyGraph=true;
+            if(gui::Selectable("事件逻辑",!storyGraph))storyGraph=false;
+            gui::EndCombo();
+        }
+        gui::PopStyleVar();
+        gui::SameLine();
+        if(storyGraph){d.release();storyPanel(*this,*scene);return;}
     }
     if(s.running){d.moving=d.wire=0;}
     if(!gui::IsMouseDown(0)&&!gui::IsMouseReleased(0)&&!gui::IsMouseDown(2))d.release();

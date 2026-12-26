@@ -402,6 +402,7 @@ bool Session::play(bool fromCurrent) {
     watch();
     std::string error;
     if(!game.start(project,error,fromCurrent)) return say(wide(error),true);
+    game.saveFolder(document.empty()?fs::path{}:document.parent_path()/".codex"/"saves"/document.stem());
     running=true;paused=false;
     consoleTicks_=consoleLines_=0;
     relayConsole();

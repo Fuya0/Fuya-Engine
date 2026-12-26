@@ -18,10 +18,21 @@ enum class Motion { None, Bob, Spin, Pulse, Slide, Keys };
 struct Keyframe { float t{},dx{},dy{},angle{},scale{1}; bool operator==(const Keyframe&) const=default; };
 enum class Kind { Image, Audio, Lua, Mesh };
 
+struct GltfModel;
+struct ImagePixels {
+    unsigned width{},height{};
+    std::vector<unsigned char> rgba;
+};
 struct Asset {
     std::string name; // UTF-8 leaf filename, unique in this project
     Kind kind{Kind::Image};
     std::string data; // Raw PNG, PCM WAV or UTF-8 Lua text
+    // Runtime-only. mapped refers to immutable bytes in the player executable,
+    // never to user-owned project files. Prepared data lives in the stream only.
+    std::string_view mapped{};
+    std::shared_ptr<const GltfModel> parsedGltf{};
+    std::shared_ptr<const std::vector<Vertex3D>> parsedObj{};
+    std::shared_ptr<const ImagePixels> decoded{};
 };
 enum class Rigid { Off, Static, Dynamic };
 enum class Surface { Flat, Alloy, Plasma, Reactor, Glass };
@@ -63,6 +74,46 @@ struct Entity {
     std::string shader;
     int parent{}; // Scene-local stable ID. Zero is the scene root. Poses stay in world space.
 };
+enum class Trigger {Talk,Collect,Defeat,Camp,Boss,Choice,Reach,Cast};
+enum class Prize {None,Blade,Armor,Storm,Ward,Heal};
+struct Quest {
+    int id{};
+    float x{},y{};
+    Trigger trigger{};
+    int count{1};
+    std::string speaker,text;
+    Prize prize{};
+    int next{},alt{};
+    bool operator==(const Quest&) const=default;
+};
+struct Story {
+    int entry{},boss{};
+    std::vector<Quest> nodes;
+    const Quest* find(int id) const {
+        for(auto& q:nodes)if(q.id==id)return &q;
+        return nullptr;
+    }
+    bool automaticCycle() const {
+        for(auto& start:nodes){
+            auto* q=&start;
+            for(size_t n=0;q&&q->trigger!=Trigger::Choice&&q->trigger!=Trigger::Talk;++n){
+                if(n>=nodes.size())return true;
+                q=find(q->next);
+            }
+        }
+        return false;
+    }
+    bool operator==(const Story&) const=default;
+};
+struct Journal {
+    int initialGear{},initialEquipment{},initialChoice{},initialCount{};
+    bool retry{};
+    int node{},gear{},equipped{},completed{},choice{},casts{},lastCamp{};
+    bool held{},stormHeld{},wardHeld{},gearHeld{},bag{},finished{},saving{},available{};
+    float storm{},ward{},shield{},wave{},windup{},blast{},recharge{3},noticeTime{};
+    V3 target{};
+    std::string notice;
+};
 struct Scene {
     bool operator==(const Scene&) const=default;
     int sceneId{1}, onWin{}, onLose{};
@@ -77,6 +128,7 @@ struct Scene {
     std::vector<Entity> entities;
     Space space;
     Graph graph;
+    Story story;
 };
 
 // The active scene is editable in place. No inactive scene shares mutable
@@ -261,6 +313,7 @@ struct Pad {
     float mx{}, my{};
     bool attack{}, dodge{}, sprint{}, leftCam{}, rightCam{}, interact{};
     float lookX{},lookY{};
+    bool choice{},storm{},ward{},gear{},save{},load{},resume{};
 };
 enum class Phase { Playing, Won, Lost };
 struct ScriptMessage {
@@ -303,6 +356,7 @@ struct World {
     Space space;
     GraphState graph;
     Expedition expedition;
+    Journal journal;
     V3 velocity{};
     int ground{}, gems{}, lastGate{};
     float coyote{}, jumpQueue{}, finishClock{}, messageClock{}, roll{};
@@ -323,12 +377,18 @@ public:
     bool start(const Project& project,std::string& error,bool fromCurrent=false);
     bool reload(const Project& project,std::string& error);
     void tick(float seconds,const Pad& pad);
+    void saveFolder(fs::path directory);
+    bool saveSlot(const fs::path& file,std::string& error) const;
+    bool loadSlot(const fs::path& file,std::string& error);
     const World& world() const;
     RuntimeProfile profile() const;
     std::string error() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    fs::path saves_;
+    bool fileKey_{};
+    void updateSave(bool automatic);
 };
 
 // Project .fuya document plus editable files under assets/.
@@ -336,5 +396,7 @@ bool saveProject(const Project&,const fs::path& document,std::string& error);
 bool loadProject(Project&,const fs::path& document,std::string& error);
 bool importAsset(Project&,const fs::path& source,std::string& error);
 bool exportGame(const Project&,const fs::path& player,const fs::path& output,std::string& error);
-bool embeddedProject(Project&,std::string& error);
+// Pass true in the player to defer visual assets to SceneStream. Project
+// tools keep the eager mode so a loaded document can be edited or re-exported.
+bool embeddedProject(Project&,std::string& error,bool streamVisuals=false);
 } // namespace fuya::studio

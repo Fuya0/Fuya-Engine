@@ -169,6 +169,24 @@ void App::smokeHighlands(const fs::path& dir){
     go(Op::Stop);go(Op::Export);
     check(!s.exported.empty()&&fs::exists(s.exported),"export valley");
     fs::copy_file(s.exported,dir/"Vale.exe",fs::copy_options::overwrite_existing);
+    auto adventure=root/"Dawn"/"Dawn.fuya";
+    check(s.ruins(adventure,false,true,true)&&s.open(adventure),"create campaign");
+    defaults();setup=0;collect=true;samples.clear();messages.clear();
+    draw(4);revealPanel(Resources);select3D(1);draw(7);paint(dir/"studio10.png");
+    setup=3;selectedLayout=3;draw(5);storyGraph=true;revealPanel(GraphView);draw(5);paint(dir/"story10.png");
+    for(auto& o:s.project.space.objects)if(o.name=="铜嵌风纹"){select3D(o.id);break;}
+    revealPanel(Materials);draw(5);paint(dir/"materials10.png");
+    setup=0;selectedLayout=0;draw(5);go(Op::PlayHere);draw(3);
+    for(int i=0;i<40;++i)tick();
+    check(s.running&&s.game.world().journal.node==1,"intro");
+    for(int i=0;i<3;++i){pad={};pad.interact=true;tick();pad={};tick();}
+    check(s.game.world().journal.node==5&&s.game.world().journal.gear==1,"dialogue path");
+    pad.save=true;tick();pad={};tick();
+    pad.load=true;tick();pad={};tick();
+    check(s.game.world().journal.notice=="旅程已恢复","editor restore");
+    draw(7);paint(dir/"play10.png");go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export story");
+    fs::copy_file(s.exported,dir/"Dawn.exe",fs::copy_options::overwrite_existing);
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }

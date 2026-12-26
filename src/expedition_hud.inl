@@ -48,7 +48,7 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
                 from=dest;
             }
         }
-        if(!enemy.awake&&enemy.hp==enemy.maxHp)continue;
+        if(enemy.id==scene.story.boss||(!enemy.awake&&enemy.hp==enemy.maxHp))continue;
         Vec2 v;
         if(!projectPoint(o->pos+V3{0,o->size.y*.68f,0},v)||v.y<38||v.y>h-30)continue;
         bool warning=enemy.swing>0&&enemy.swing<=.42f;
@@ -70,8 +70,13 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
     if(!state)for(auto& o:m.objects)if(o.visible&&o.role==Role3D::Enemy)++enemies;
     c.rect(18,91,217,33,ink,9);
     diamond(34,107,6,gold);
-    c.text((m.terrain.valid()?L"风印  ":L"符石  ")+std::to_wstring(world?world->score:0)+L" / "+std::to_wstring(scene.goal),46,91,85,33,14,gold,Align::Left,true);
-    c.text(L"守卫  "+std::to_wstring(state?state->kills:0)+L" / "+std::to_wstring(enemies),133,91,96,33,14,fog,Align::Left,true);
+    if(scene.story.boss&&!scene.goal){
+        c.text(state&&state->kills==enemies?L"首领已击败":L"首领挑战",46,91,106,33,14,gold,Align::Left,true);
+        c.text(L"最终战",140,91,82,33,14,fog,Align::Left,true);
+    }else{
+        c.text((scene.story.entry?(scene.goal?L"线索  ":L"封印  "):m.terrain.valid()?L"风印  ":L"符石  ")+std::to_wstring(world?world->score:0)+L" / "+std::to_wstring(scene.goal),46,91,85,33,14,gold,Align::Left,true);
+        c.text(L"守卫  "+std::to_wstring(state?state->kills:0)+L" / "+std::to_wstring(enemies),133,91,96,33,14,fog,Align::Left,true);
+    }
     // Heading-relative radar with clamped edge markers for distant objectives.
     const float rx=w-82,ry=82;
     c.circle(rx,ry,62,ink);c.ring(rx,ry,60,rgb(0xe2c78e,.77f),1.5f);
@@ -101,7 +106,7 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
             if(r<best){best=r;target=&o;}
         }
         if(target){
-            const wchar_t* tag=target->role==Role3D::Exit?L"风门":target->role==Role3D::Enemy?L"守卫":L"风印";
+            const wchar_t* tag=target->role==Role3D::Exit?L"风门":target->role==Role3D::Enemy?(target->id==scene.story.boss?L"首领":L"守卫"):scene.story.entry?L"线索":L"风印";
             c.rect(rx-58,ry+67,116,24,ink,8);
             c.text(std::wstring(tag)+L"    "+std::to_wstring(int(std::round(best)))+L" m",rx-56,ry+67,112,24,13,gold,Align::Center,true);
         }
@@ -109,6 +114,101 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
     if(state&&state->comboWindow>0&&pilot->chain>1){
         c.text(std::to_wstring(pilot->chain)+L" 连击",27,132,135,36,23,ink,Align::Left,true);
         c.text(std::to_wstring(pilot->chain)+L" 连击",26,130,135,36,23,gold,Align::Left,true);
+    }
+    if(world&&state&&(scene.story.entry||scene.story.boss||world->journal.gear)){
+        auto& j=world->journal;
+        auto* q=scene.story.find(j.node);
+        auto panel=rgb(0x081622,.94f),mist=rgb(0xaac6d5),pink=rgb(0xff8b79);
+        auto txt=[&](std::wstring v,float x,float y,float width,float size,Color col,Align align=Align::Left){
+            c.text(v,x,y,width,24,size,col,align,true);
+        };
+        for(auto& a:state->actors)if(a.id==scene.story.boss&&a.hp>0){
+            auto mid=w*.5f;
+            c.rect(mid-178,17,356,54,panel,10);
+            diamond(mid-156,36,7,pink);
+            txt(wide(m.find(a.id)->name),mid-138,23,210,16,gold);
+            txt(a.hp*2<=a.maxHp?L"Ⅱ    狂怒":L"Ⅰ    噬忆",mid+47,23,110,13,pink,Align::Right);
+            bar(mid-156,51,312,7,float(a.hp)/a.maxHp,pink);
+            if(j.windup>0){
+                c.rect(mid-115,81,230,32,rgb(0x741f26,.92f),6);
+                txt(L"裂地重击     K  闪出红圈",mid-109,85,218,15,fog,Align::Center);
+                const float radius=a.hp*2<=a.maxHp?3.5f:2.85f;
+                Vec2 prev{};bool have=false;
+                for(int i=0;i<=72;++i){
+                    V3 pt=j.target+V3{radius*std::cos(i*.08726646f),0,radius*std::sin(i*.08726646f)};
+                    pt.y=m.terrain.valid()?m.terrain.height(pt.x,pt.z)+.08f:j.target.y-.87f;
+                    Vec2 now;bool seen=projectPoint(pt,now);
+                    if(have&&seen)c.line(prev.x,prev.y,now.x,now.y,rgb(0xff4539,.88f),3);
+                    prev=now;have=seen;
+                }
+            }
+        }
+        const bool talk=q&&(q->trigger==Trigger::Talk||q->trigger==Trigger::Choice);
+        if(!talk&&!j.bag){
+            c.rect(18,h-96,456,77,panel,9);
+            c.rect(18,h-87,3,56,gold,1);
+            diamond(39,h-73,5,gold);
+            txt(q?wide(q->speaker):L"任务完成   /   前往圆环",53,h-85,403,15,gold);
+            auto todo=q?wide(q->text):L"跟随雷达上的青色圆环，穿过山门。";
+            if(todo.size()>29)todo=todo.substr(0,28)+L"…";
+            txt(todo,36,h-55,425,14,fog);
+            auto action=[&](float x,int key,const wchar_t* name,int flag,float cd,float max,Color hue){
+                bool open=(j.gear&flag)!=0;
+                c.rect(x,h-88,109,68,panel,10);
+                c.circle(x+21,h-65,12,open?hue:mist);
+                txt(std::to_wstring(key),x+9,h-77,24,14,panel,Align::Center);
+                txt(name,x+42,h-77,65,16,open?hue:mist);
+                txt(!open?L"尚未习得":cd?std::to_wstring(int(std::ceil(cd)))+L" 秒":L"已就绪",x+12,h-52,84,12,fog,Align::Center);
+                if(open)bar(x+9,h-27,91,3,1-cd/max,hue);
+            };
+            action(w-251,1,L"风雷",4,j.storm,4.2f,rgb(0x85dbff));
+            action(w-134,2,L"星盾",8,j.ward,10,mint);
+            c.rect(w-249,h-121,222,26,ink,6);
+            txt(L"I   行装      J   连击      K   闪避",w-246,h-120,216,13,fog,Align::Center);
+            if(world->messageClock>0||m.unlocked){
+                c.rect(w*.5f-173,h-141,346,30,ink,9);
+                txt(world->messageClock>0?wide(world->hint):L"山门已开启",w*.5f-170,h-138,340,14,mint,Align::Center);
+            }
+        }
+        if(j.noticeTime>0&&!j.bag){
+            float y=talk?100:h-182;
+            c.rect(w*.5f-152,y,304,33,panel,7);
+            txt(wide(j.notice),w*.5f-150,y+4,300,15,gold,Align::Center);
+        }
+        if(talk&&!j.bag){
+            c.rect(0,0,w,h,rgb(0x020a17,.2f));
+            float x=w*.5f-349;
+            c.rect(x,h-174,698,150,panel,12);
+            c.rect(x+32,h-174,88,3,gold,1);
+            diamond(x+34,h-143,7,gold);
+            txt(wide(q->speaker),x+52,h-155,460,18,gold);
+            auto line=wide(q->text);
+            // Long user text pages through the dialogue every five seconds.
+            size_t start=line.size()>70?(size_t(world->time/5)%((line.size()+69)/70))*70:0;
+            for(int i=0;i<2&&start+i*35<line.size();++i)
+                txt(line.substr(start+i*35,35),x+30,h-120+i*27,638,17,fog);
+            c.line(x+30,h-61,x+666,h-61,rgb(0xa5cced,.24f),1);
+            txt(q->trigger==Trigger::Choice?L"F   选择左项       G   选择右项":L"F   继续对话    ›",x+25,h-56,642,14,mint,Align::Right);
+        }
+        if(j.bag){
+            c.rect(0,0,w,h,rgb(0x040e19,.54f));float x=w*.5f-238;
+            c.rect(x,78,476,380,panel,15);
+            txt(L"行装    /    装备与技能",x+28,108,332,21,gold);
+            txt(L"I    返回",x+328,108,116,14,fog,Align::Right);
+            const wchar_t* labels[]={L"1    烬辉剑",L"2    星纹甲",L"风雷",L"星盾"};
+            const wchar_t* details[]={L"挥剑伤害 +16",L"受到的攻击伤害降低 35%",L"7.5 米内造成 68 伤害",L"恢复 36 生命，免伤 2.1 秒"};
+            for(int n=0;n<4;++n){
+                unsigned flag=1u<<n;bool have=j.gear&flag;
+                float y=153+55.f*n;
+                c.rect(x+24,y,428,46,rgb(0x203749),7);
+                txt(labels[n],x+38,y+11,110,16,have?gold:mist);
+                txt(details[n],x+147,y+11,209,13,fog);
+                txt(!have?L"未获得":n>=2?L"已习得":(j.equipped&flag)?L"已装备":L"已卸下",x+350,y+11,84,14,have?mint:mist,Align::Right);
+            }
+            txt(L"按 1 / 2 切换装备        F2 存档    F3 读档",x+29,379,420,14,mist);
+            txt(j.noticeTime>0?wide(j.notice):L"任务节点   "+std::to_wstring(j.completed)+L"     /     施法   "+std::to_wstring(j.casts),x+29,410,420,14,gold);
+        }
+        return;
     }
     std::wstring hint=world&&world->messageClock>0?wide(world->hint):
         m.unlocked?L"星门已开启    /    前往光环":L"左键 / J  连击      K  闪避      空格  跳跃      Shift  疾跑      右键  视角";

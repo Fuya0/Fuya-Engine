@@ -2,6 +2,7 @@
 
 #include "fuya/canvas.hpp"
 #include "fuya/project.hpp"
+#include "fuya/stream.hpp"
 
 #include <memory>
 #include <string_view>
@@ -18,6 +19,7 @@ public:
     void draw(Canvas& canvas, const Project& project, const World* world, float time, bool debug=false);
     void play(std::string_view asset);
     void stop();
+    StreamProfile streaming() const;
 
 private:
     struct Impl;

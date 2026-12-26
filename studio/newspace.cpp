@@ -93,7 +93,10 @@ void App::spaceOp(Op op){
         auto copy=*o;copy.name+=" 副本";copy.id=m.nextId();copy.pos.x+=1;
         s.mark();m.objects.push_back(copy);select3D(copy.id);
     }else if(op==Op::Delete){
-        s.mark();m.objects.erase(m.objects.begin()+i);select3D(0);
+        s.mark();
+        if(s.project.story.boss==o->id)s.project.story.boss=0;
+        for(auto& q:s.project.story.nodes)if(q.trigger==Trigger::Reach&&q.count==o->id)q.count=0;
+        m.objects.erase(m.objects.begin()+i);select3D(0);
     }else{
         int j=i+(op==Op::Up?-1:1);
         if(j>=0&&j<int(m.objects.size())){s.mark();std::swap(m.objects[i],m.objects[j]);}
