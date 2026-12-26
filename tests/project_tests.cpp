@@ -4,6 +4,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <bit>
+#include <limits>
 #include <fstream>
 #include <iostream>
 
@@ -86,8 +88,135 @@ void launchTestCopy(const fs::path& exe) {
     check(ok, "standalone embedded project readback");
 }
 
+// Construct a v0.3 document independently of today's writer. The centered
+// camera must use this old document's non-default dimensions on import.
+void legacy(const fs::path& root) {
+    std::string doc = "FUYA";
+    auto number = [&](unsigned x) {
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            doc.push_back(static_cast<char>(x >> shift));
+    };
+    number(1); number(3); doc += "old"; number(0x5080a0);
+    number(800); number(600); number(2); number(3); number(1); number(1);
+    number(1); number(42); number(3); doc += "gem";
+    for (float n : {321.f, 250.f, 48.f, 52.f, -22.f}) number(std::bit_cast<unsigned>(n));
+    number(0xff5522); number(1); number(6); // color, visible, Shape::Gem
+    for (int i = 0; i < 4; ++i) number(0); // text and asset names
+    for (int n : {0,1,0,1,0,0}) number(n);
+    for (float n : {0.f, 0.f, 0.f, 340.f}) number(std::bit_cast<unsigned>(n));
+    number(0); // assets
+    auto path = root / "legacy.fuya";
+    write(path, doc);
+    Project p;
+    std::string error;
+    check(loadProject(p, path, error), error);
+    check(p.title == "old" && p.entry == p.sceneId && p.scenes.empty() && p.prefabs.empty() &&
+          p.width == 800 && p.height == 600 && p.camX == 400 && p.camY == 300 && p.zoom == 1 &&
+          p.entities.size() == 1 && p.entities[0].shape == Shape::Gem && p.entities[0].pickup &&
+          p.entities[0].angle == -22 && p.entities[0].motion == Motion::None && !p.entities[0].ui,
+          "read 0.3 document with sensible defaults");
+    check(saveProject(p, path, error) && read(path).at(4) == 2, "upgrade 0.3 on save");
+    Project restored;
+    check(loadProject(restored, path, error) && restored.find(42) &&
+          restored.find(42)->name == "gem" && restored.goal == 2, "reopen upgraded document");
+
+    // Exercise replacement of a previous export without running legacy code.
+    auto game = root / "legacy.exe";
+    fs::copy_file(self(), game);
+    std::string pack = "FYPK";
+    pack.append(doc, 4, 4);
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        pack.push_back(static_cast<char>(doc.size() >> shift));
+    pack += doc;
+    auto handle = BeginUpdateResourceW(game.c_str(), FALSE);
+    check(handle != nullptr, "open legacy test template");
+    const BOOL added = UpdateResourceW(handle, MAKEINTRESOURCEW(10), L"FUYA_GAME", 0,
+                                       pack.data(), static_cast<DWORD>(pack.size()));
+    check(EndUpdateResourceW(handle, !added) && added, "write legacy test resource");
+    check(exportGame(p, self(), game, error), error);
+}
+
+void addScenes(Project& p) {
+    p.sceneId = 42; p.sceneName = "第一关"; p.entry = 2;
+    p.onWin = 5; p.onLose = 2; p.zoom = 1.25f; p.camX = 401; p.camY = 219; p.follow = true;
+    Entity prefab = p.entities[0];
+    prefab.id = 301;
+    prefab.motion = Motion::Slide; prefab.amount = -50; prefab.period = 2.75f;
+    p.prefabs.push_back(prefab);
+    p.entities[0].prefab = prefab.id;
+    p.entities[0].motion = Motion::Keys;
+    p.entities[0].keys = {{0,0,0,0,1}, {0.25f,25,-70.5f,-30,1.5f}, {1,0,0,360,1}};
+    Scene menu;
+    menu.sceneId = 2; menu.sceneName = "开始"; menu.cinematic = true;
+    Entity button;
+    button.id = 7; button.name = "开始键"; button.text = "开始冒险";
+    button.shape = Shape::Button; button.target = 42; button.ui = button.resetRun = true;
+    button.motion = Motion::Pulse; button.amount = 12.25f; button.period = 1.25f;
+    menu.entities.push_back(button);
+    p.scenes.push_back(menu);
+    Scene results;
+    results.sceneId = 5; results.sceneName = "结算";
+    button.target = 2; button.text = "返回菜单"; button.resetRun = false;
+    results.entities.push_back(button);
+    p.scenes.push_back(results);
+}
+
+void verifyScenes(const Project& p) {
+    check(p.sceneId == 42 && p.sceneName == "第一关" && p.entry == 2 && p.onWin == 5 && p.onLose == 2 &&
+          p.zoom == 1.25f && p.camX == 401 && p.camY == 219 && p.follow && p.scenes.size() == 2,
+          "distinct active scene, entry point, camera and transitions");
+    check(p.prefabs.size() == 1 && p.prefabs[0].id == 301 && p.entities[0].prefab == 301 &&
+          p.prefabs[0].motion == Motion::Slide && p.prefabs[0].amount == -50 &&
+          p.prefabs[0].period == 2.75f && p.prefabs[0].script == "控制.lua", "prefab round trip");
+    const auto& keys = p.entities[0].keys;
+    check(p.entities[0].motion == Motion::Keys && keys.size() == 3 &&
+          keys.front().t == 0 && keys[1].t == 0.25f && keys[1].dx == 25 && keys[1].dy == -70.5f &&
+          keys[1].angle == -30 && keys[1].scale == 1.5f && keys.back().t == 1, "keyframe round trip");
+    auto menu = p.scene(2);
+    auto results = p.scene(5);
+    check(menu && results && menu->cinematic && menu->entities.size() == 1 && results->entities.size() == 1,
+          "menu and results present");
+    auto& button = menu->entities[0];
+    check(button.shape == Shape::Button && button.target == 42 && button.ui && button.resetRun &&
+          button.motion == Motion::Pulse && button.amount == 12.25f && button.period == 1.25f &&
+          results->entities[0].target == 2 && !results->entities[0].resetRun, "screen UI and cycle");
+}
+
+void checkInvalidScenes(const Project& p, const fs::path& doc) {
+    const auto saved = read(doc);
+    auto reject = [&](auto change, const char* reason) {
+        Project invalid = p;
+        change(invalid);
+        std::string error;
+        check(!saveProject(invalid, doc, error) && !error.empty() && read(doc) == saved, reason);
+    };
+    reject([](Project& q) { q.entry = 0; }, "missing entry");
+    reject([](Project& q) { q.scenes[1].sceneId = 42; }, "duplicate scene");
+    reject([](Project& q) { q.scenes[0].sceneName.clear(); }, "empty scene name");
+    reject([](Project& q) { q.scenes[1].onWin = 99; }, "unresolved scene transition");
+    reject([](Project& q) { q.scenes[0].entities[0].target = 81; }, "unresolved button target");
+    reject([](Project& q) { q.scenes[0].entities[0].script = "missing.lua"; }, "inactive scene resources");
+    reject([](Project& q) { q.prefabs[0].image = "missing.png"; }, "prefab resources");
+    reject([](Project& q) { q.prefabs[0].prefab = 301; }, "recursive prefab");
+    reject([](Project& q) { q.prefabs.clear(); }, "unresolved prefab");
+    reject([](Project& q) { q.entities[0].period = 0; }, "zero animation period");
+    reject([](Project& q) { q.scenes[0].zoom = 0; }, "zero camera scale");
+    reject([](Project& q) { q.camX = std::numeric_limits<float>::infinity(); }, "bad camera");
+    reject([](Project& q) { q.prefabs[0].amount = std::numeric_limits<float>::quiet_NaN(); }, "bad motion");
+    reject([](Project& q) { q.entities[0].motion = Motion::Slide; }, "keys on preset");
+    reject([](Project& q) { q.entities[0].keys.resize(65); }, "too many keys");
+    reject([](Project& q) { q.entities[0].keys[1].t = 0; }, "duplicate key time");
+    reject([](Project& q) { q.entities[0].keys.back().t = 1.1f; }, "key after end");
+    reject([](Project& q) { q.entities[0].keys[1].scale = 0; }, "zero key scale");
+    reject([](Project& q) { q.entities[0].keys[1].dx = 65536; }, "key displacement");
+    reject([](Project& q) { q.entities[0].keys[1].angle = std::numeric_limits<float>::quiet_NaN(); },
+           "non-finite key angle");
+    reject([](Project& q) { q.scenes.resize(64); }, "too many scenes");
+}
+
 void test(const fs::path& root) {
     fs::create_directories(root);
+    legacy(root);
     const fs::path doc = root / L"新建项目" / L"关卡.fuya";
     const auto image = root / L"纹理.png", sound = root / L"音效.wav", script = root / L"控制.lua";
     const std::string lua = "-- 控制器\nreturn {}\n", changed = "-- 外部编辑\nreturn {}\n";
@@ -121,10 +250,13 @@ void test(const fs::path& root) {
     e.vx = 7; e.vy = -25; e.gravity = 490; e.speed = 101;
     e.image = "纹理.png"; e.sound = "音效.wav"; e.script = "控制.lua";
     p.entities.push_back(e);
+    addScenes(p);
     check(saveProject(p, doc, error), error);
     Project restored;
     check(loadProject(restored, doc, error), error);
     verify(restored, p.title, lua);
+    verifyScenes(restored);
+    checkInvalidScenes(restored, doc);
     p.title = "二次保存";
     check(saveProject(p, doc, error), error);
     const auto saved = read(doc);
@@ -188,11 +320,12 @@ int main(int argc, char** argv) {
             std::string error;
             check(embeddedProject(p, error), error);
             verify(p, "独立运行", "-- 外部编辑\nreturn {}\n");
+            verifyScenes(p);
             return 0;
         }
         const auto root = fs::absolute(__FILE__).parent_path().parent_path() / ".codex" / "packtests";
         test(root / (std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64())));
-        std::cout << "Fuya project passed: import, round trip, safe writes, standalone game package\n";
+        std::cout << "Fuya project passed: migration, scene graph, prefabs, import, safe writes, standalone game package\n";
     } catch (const std::exception& e) {
         std::cerr << "Fuya project failed: " << e.what() << '\n';
         return 1;

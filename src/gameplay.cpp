@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <numbers>
 #include <set>
 #include <utility>
 
@@ -21,7 +22,14 @@ constexpr int sceneInstructions = 1000000;
 constexpr int hookStride = 500;
 
 struct Context {
+    // Own the runtime definition, including Lua sources for subsequent scenes.
+    // Never retain references into the editor's mutable document.
+    std::shared_ptr<const Project> project;
+    const Scene* scene{};
     World world;
+    Vec2 cursor;
+    int nextScene{}, previousScore{};
+    bool resetRun{};
     Pad pad;
     float dt{stepTime};
     int width{}, height{};
@@ -38,6 +46,8 @@ struct Context {
     void add(int amount) {
         world.score = static_cast<int>(std::clamp<long long>(
             static_cast<long long>(world.score) + amount, 0, std::numeric_limits<int>::max()));
+        world.totalScore = static_cast<int>(std::min<long long>(
+            static_cast<long long>(previousScore) + world.score, std::numeric_limits<int>::max()));
     }
 };
 
@@ -58,6 +68,9 @@ void text(lua_State* L, const char* key, const std::string& value) {
 
 void pushEntity(lua_State* L, const Entity& e) {
     number(L, "id", e.id);
+    number(L, "prefab", e.prefab);
+    number(L, "target", e.target);
+    boolean(L, "ui", screenSpace(e));
     text(L, "name", e.name);
     number(L, "x", e.x);
     number(L, "y", e.y);
@@ -187,6 +200,8 @@ class Script {
         ctx.add(static_cast<int>(amount));
         lua_pushinteger(L, ctx.world.score);
         lua_setglobal(L, "score");
+        lua_pushinteger(L, ctx.world.totalScore);
+        lua_setglobal(L, "total_score");
         return 0;
     }
 
@@ -197,6 +212,21 @@ class Script {
         return 0;
     }
 
+    static int gotoScene(lua_State* L) {
+        const auto id = luaL_checkinteger(L, 1);
+        if (!lua_isnoneornil(L, 2)) luaL_checktype(L, 2, LUA_TBOOLEAN);
+        auto& ctx = action(L);
+        if (!std::in_range<int>(id) || !ctx.project->scene(static_cast<int>(id)))
+            return luaL_error(L, "goto_scene expects an existing scene ID");
+        // Queue the first request. It must not destroy the VM inside a callback,
+        // and a failed update must not subsequently change the scene.
+        if (!ctx.nextScene) {
+            ctx.nextScene = static_cast<int>(id);
+            ctx.resetRun = lua_toboolean(L, 2) != 0;
+        }
+        return 0;
+    }
+
     static int win(lua_State* L) { action(L).world.phase = Phase::Won; return 0; }
     static int lose(lua_State* L) { action(L).world.phase = Phase::Lost; return 0; }
 
@@ -204,6 +234,13 @@ class Script {
         lua_pushglobaltable(L_);
         number(L_, "mouse_x", ctx_.pad.mx);
         number(L_, "mouse_y", ctx_.pad.my);
+        number(L_, "world_x", ctx_.cursor.x);
+        number(L_, "world_y", ctx_.cursor.y);
+        number(L_, "total_time", ctx_.world.totalTime);
+        lua_pushinteger(L_, ctx_.world.totalScore);
+        lua_setfield(L_, -2, "total_score");
+        lua_pushinteger(L_, ctx_.world.sceneId);
+        lua_setfield(L_, -2, "scene_id");
         number(L_, "width", ctx_.width);
         number(L_, "height", ctx_.height);
         number(L_, "time", ctx_.world.time);
@@ -251,6 +288,7 @@ class Script {
         lua_register(L, "add_score", addScore);
         lua_register(L, "play", play);
         lua_register(L, "win", win);
+        lua_register(L, "goto_scene", gotoScene);
         lua_register(L, "lose", lose);
         s.globals();
         lua_newtable(L);
@@ -350,9 +388,29 @@ void move(Entity& e, const Context& ctx) {
     }
 }
 
-bool intersects(const Entity& a, const Entity& b) {
-    return a.visible && b.visible && a.collider && b.collider &&
-        std::abs(a.x - b.x) * 2 < a.w + b.w && std::abs(a.y - b.y) * 2 < a.h + b.h;
+struct Bounds {
+    float x, y, w, h;
+    bool overlaps(Bounds b) const {
+        return std::abs(x - b.x) * 2 < w + b.w && std::abs(y - b.y) * 2 < h + b.h;
+    }
+};
+
+Bounds bounds(const Entity& e, float time) {
+    if (e.motion == Motion::None) return {e.x, e.y, e.w, e.h};
+    const auto p = pose(e, time);
+    return {p.x, p.y, p.w, p.h};
+}
+
+bool solid(const Entity& e) {
+    return e.visible && e.collider && !screenSpace(e);
+}
+
+bool insideButton(const Entity& e, const Pad& pad, float time) {
+    const auto p = pose(e, time);
+    const auto radians = p.angle * (std::numbers::pi_v<float> / 180.f);
+    const auto c = std::cos(radians), s = std::sin(radians);
+    const auto x = pad.mx - p.x, y = pad.my - p.y;
+    return std::abs(x * c + y * s) * 2 <= p.w && std::abs(y * c - x * s) * 2 <= p.h;
 }
 
 using Contact = std::pair<int, int>;
@@ -360,19 +418,32 @@ using Contact = std::pair<int, int>;
 } // namespace
 
 struct Game::Impl {
+    using Definition = std::shared_ptr<const Project>;
     Context ctx;
     int goal{}, initialLives{};
     double immunity{};
     std::set<Contact> contacts;
+    std::vector<Bounds> boxes;
     std::vector<std::unique_ptr<Script>> scripts;
     std::string diagnostic;
     std::unique_ptr<Impl> previous;
-    bool active{};
+    bool active{}, scripted{}, timed{};
+
+    // Suppression survives a transfer. Keeping a button down cannot select a
+    // second button or trigger an input handler in the destination scene.
+    struct Input {
+        bool click{}, action{}, blockClick{}, blockAction{};
+    } input;
 
     void inherit(const Impl& source) {
         auto& world = ctx.world;
         const auto& old = source.ctx.world;
         world.time = old.time;
+        world.totalTime = old.totalTime;
+        world.totalScore = old.totalScore;
+        world.hovered = old.hovered;
+        ctx.previousScore = source.ctx.previousScore;
+        input = source.input;
         world.score = old.score;
         world.lives = old.lives;
         world.phase = old.phase;
@@ -397,38 +468,37 @@ struct Game::Impl {
         }
     }
 
-    bool prepare(const Project& project, const Impl* old, std::string& error) {
-        if (project.width <= 0 || project.height <= 0) {
-            error = "Invalid project dimensions";
-            return false;
-        }
-        ctx.width = project.width;
-        ctx.height = project.height;
-        goal = project.goal;
-        initialLives = ctx.world.lives = project.lives;
-        ctx.world.entities = project.entities;
+    bool prepare(Definition project, const Scene& scene, const Impl* old,
+                 const World* carry, std::string& error) {
+        ctx.project = std::move(project);
+        ctx.scene = &scene;
+        ctx.width = ctx.project->width;
+        ctx.height = ctx.project->height;
+        ctx.world.sceneId = scene.sceneId;
+        goal = scene.goal;
+        initialLives = ctx.world.lives = scene.lives;
+        ctx.world.entities = scene.entities;
+        boxes.resize(scene.entities.size());
+        timed = scene.goal > 0 || std::any_of(scene.entities.begin(), scene.entities.end(),
+            [](const Entity& e) { return e.control && e.visible && !screenSpace(e); });
         if (old) inherit(*old);
-        for (const auto& a : project.assets) {
-            if (a.kind == Kind::Audio) ctx.audio.push_back(a.name);
-            if (a.kind == Kind::Lua && std::none_of(project.entities.begin(), project.entities.end(),
-                [&](const Entity& e) { return e.script == a.name; })) {
-                Script check(ctx);
-                if (!check.compile(a, error, true)) {
-                    error = a.name + ": " + error;
-                    return false;
-                }
-            }
+        if (carry) {
+            ctx.previousScore = ctx.world.totalScore = carry->totalScore;
+            ctx.world.totalTime = carry->totalTime;
         }
+        for (const auto& a : ctx.project->assets)
+            if (a.kind == Kind::Audio) ctx.audio.push_back(a.name);
 
         scripts.resize(ctx.world.entities.size());
         for (std::size_t i = 0; i < scripts.size(); ++i) {
             const auto& e = ctx.world.entities[i];
             if (e.script.empty()) continue;
-            const auto* asset = project.asset(e.script);
+            const auto* asset = ctx.project->asset(e.script);
             if (!asset || asset->kind != Kind::Lua) {
                 error = e.script + ": missing Lua asset";
                 return false;
             }
+            scripted = true;
             scripts[i] = std::make_unique<Script>(ctx);
             if (!scripts[i]->compile(*asset, error)) {
                 error = e.script + ": " + error;
@@ -465,28 +535,39 @@ struct Game::Impl {
         auto& world = ctx.world;
         auto& entities = world.entities;
         ctx.pad = pad;
+        ctx.nextScene = 0;
+        ctx.resetRun = false;
+        const Vec2 center = cameraCenter(*ctx.scene, ctx.width, ctx.height, entities);
+        ctx.cursor = toWorld({pad.mx, pad.my}, center, ctx.scene->zoom, ctx.width, ctx.height);
         ctx.dt = seconds;
         ctx.budget = sceneInstructions;
         world.time += seconds;
+        if (timed) world.totalTime += seconds;
         immunity = std::max(0., immunity - seconds);
         for (std::size_t i = 0; i < entities.size(); ++i) {
             auto& e = entities[i];
             if (!e.visible) continue;
             if (!run(i)) return false;
-            if (e.visible) move(e, ctx);
+            if (e.visible && !screenSpace(e)) move(e, ctx);
         }
+
+        // Sample a pose once per collider, not once for every candidate pair.
+        for (std::size_t i = 0; i < entities.size(); ++i)
+            if (solid(entities[i])) boxes[i] = bounds(entities[i], world.time);
 
         std::set<Contact> now;
         for (std::size_t i = 0; i < entities.size(); ++i) {
             auto& a = entities[i];
-            if (!a.visible || !a.collider) continue;
+            if (!solid(a)) continue;
             for (auto j = i + 1; j < entities.size(); ++j) {
                 auto& b = entities[j];
-                if (!intersects(a, b)) continue;
+                if (!solid(b) || !boxes[i].overlaps(boxes[j])) continue;
                 const Contact pair = std::minmax(a.id, b.id);
                 now.insert(pair);
                 if (!contacts.contains(pair)) {
                     if (!run(i, &b) || !run(j, &a)) return false;
+                    if (scripts[i]) boxes[i] = bounds(a, world.time);
+                    if (scripts[j]) boxes[j] = bounds(b, world.time);
                 }
                 if (a.control) touch(b);
                 if (b.control) touch(a);
@@ -501,23 +582,130 @@ struct Game::Impl {
         return true;
     }
 
-    // Compile and simulate a disposable frame before accepting a script.
-    // Build fresh VMs afterward so no score, sound, Lua upvalue or input leaks
-    // out of that probe into the first real frame.
-    static std::unique_ptr<Impl> stage(const Project& project, const Impl* old, std::string& error) {
+    // Inspect buttons in draw order. Space/Enter follows the first enabled
+    // button, whereas pointer hits select the topmost one.
+    const Entity* button(const Pad& pad) {
+        auto& world = ctx.world;
+        const Entity* first = nullptr;
+        const Entity* hovered = nullptr;
+        for (const auto& e : world.entities) {
+            if (!e.visible || e.shape != Shape::Button || !e.target) continue;
+            if (!first) first = &e;
+            if (insideButton(e, pad, world.time)) hovered = &e;
+        }
+        world.hovered = hovered ? hovered->id : 0;
+        const bool click = pad.click && !input.click;
+        const bool action = pad.action && !input.action;
+        input.click = pad.click;
+        input.action = pad.action;
+        if (!pad.click) input.blockClick = false;
+        if (!pad.action) input.blockAction = false;
+        if (click && hovered) return hovered;
+        return action ? first : nullptr;
+    }
+
+    int destination() const {
+        if (ctx.nextScene) return ctx.nextScene;
+        if (ctx.world.phase == Phase::Won) return ctx.scene->onWin;
+        if (ctx.world.phase == Phase::Lost) return ctx.scene->onLose;
+        return 0;
+    }
+
+    static std::unique_ptr<Impl> stage(const Project& project, int id, const Impl* old,
+                                       std::string& error) {
         error.clear();
-        auto candidate = std::make_unique<Impl>();
-        if (!candidate->prepare(project, old, error)) return {};
-        if (std::any_of(candidate->scripts.begin(), candidate->scripts.end(),
-                        [](const auto& script) { return bool(script); })) {
-            if (!candidate->step(stepTime, {})) {
-                error = candidate->diagnostic;
+        if (project.width <= 0 || project.height <= 0) {
+            error = "Invalid project dimensions";
+            return {};
+        }
+        // Snapshot authored data once per start/reload. Keep the audio names,
+        // not copies of decoded or packed textures and sound files.
+        auto data = std::make_shared<Project>();
+        static_cast<Scene&>(*data) = project;
+        data->entry = project.entry;
+        data->width = project.width;
+        data->height = project.height;
+        data->scenes = project.scenes;
+        for (const auto& a : project.assets) {
+            if (a.kind == Kind::Audio) data->assets.push_back({a.name, a.kind, {}});
+            if (a.kind != Kind::Lua) continue;
+            Context ctx;
+            Script check(ctx);
+            if (!check.compile(a, error, true)) {
+                error = a.name + ": " + error;
                 return {};
             }
-            candidate = std::make_unique<Impl>();
-            if (!candidate->prepare(project, old, error)) return {};
+            data->assets.push_back(a);
         }
+
+        const auto* current = data->scene(id);
+        if (!current || !data->scene(data->entry)) {
+            error = "Missing entry or active scene";
+            return {};
+        }
+        std::vector<const Scene*> scenes{data.get()};
+        for (const auto& scene : data->scenes) scenes.push_back(&scene);
+        std::set<int> ids;
+        for (const auto* scene : scenes) {
+            const auto missing = [&](int target) { return target && !data->scene(target); };
+            if (scene->sceneId <= 0 || !ids.insert(scene->sceneId).second ||
+                !(scene->zoom > 0) || !std::isfinite(scene->zoom) ||
+                missing(scene->onWin) || missing(scene->onLose) ||
+                std::any_of(scene->entities.begin(), scene->entities.end(),
+                            [&](const Entity& e) { return missing(e.target); })) {
+                error = scene->sceneName + ": invalid scene, zoom or destination";
+                return {};
+            }
+            // Probe scripts attached to *every* level before export or reload.
+            // Only keep the VMs for the actual level, without probe side effects.
+            if (std::none_of(scene->entities.begin(), scene->entities.end(),
+                             [](const Entity& e) { return !e.script.empty(); })) continue;
+            Impl probe;
+            if (!probe.prepare(data, *scene, scene == current ? old : nullptr, nullptr, error) ||
+                !probe.step(stepTime, {})) {
+                error = scene->sceneName + ": " + (error.empty() ? probe.diagnostic : error);
+                return {};
+            }
+        }
+        auto candidate = std::make_unique<Impl>();
+        if (!candidate->prepare(data, *current, old, nullptr, error)) return {};
         return candidate;
+    }
+
+    // A scene switch replaces contacts, timers, Lua VMs and local score.
+    // Retain the run totals unless explicitly starting a fresh run.
+    static void transfer(std::unique_ptr<Impl>& source, int target, bool reset) {
+        auto& ctx = source->ctx;
+        auto next = std::make_unique<Impl>();
+        const auto* scene = ctx.project->scene(target);
+        if (!scene || !next->prepare(ctx.project, *scene, nullptr, reset ? nullptr : &ctx.world,
+                                     source->diagnostic)) return;
+        next->input = source->input;
+        next->input.blockClick = next->input.click;
+        next->input.blockAction = next->input.action;
+        next->ctx.world.sounds = std::move(ctx.world.sounds);
+        source = std::move(next);
+    }
+
+    // A late failure may have updated entities, points, sounds and a queued
+    // transfer. Roll back all gameplay state before retrying the old script.
+    static bool advance(std::unique_ptr<Impl>& live, float seconds, const Pad& pad) {
+        if (!live->scripted) return live->step(seconds, pad);
+        const auto saved = live->ctx.world;
+        const auto immunity = live->immunity;
+        if (live->step(seconds, pad)) return true;
+        live->ctx.world = saved;
+        live->immunity = immunity;
+        if (!live->previous) return false;
+        auto previous = std::move(live->previous);
+        previous->inherit(*live);
+        previous->diagnostic = live->diagnostic;
+        previous->ctx.world.sounds = saved.sounds;
+        live = std::move(previous);
+        if (live->step(seconds, pad)) return true;
+        live->ctx.world = saved;
+        live->immunity = immunity;
+        return false;
     }
 };
 
@@ -526,8 +714,8 @@ Game::~Game() = default;
 const World& Game::world() const { return impl_->ctx.world; }
 std::string Game::error() const { return impl_->diagnostic; }
 
-bool Game::start(const Project& project, std::string& error) {
-    auto next = Impl::stage(project, nullptr, error);
+bool Game::start(const Project& project, std::string& error, bool fromCurrent) {
+    auto next = Impl::stage(project, fromCurrent ? project.sceneId : project.entry, nullptr, error);
     if (!next) { impl_->diagnostic = error; return false; }
     impl_ = std::move(next);
     return true;
@@ -535,7 +723,7 @@ bool Game::start(const Project& project, std::string& error) {
 
 bool Game::reload(const Project& project, std::string& error) {
     if (!impl_->active) return start(project, error);
-    auto next = Impl::stage(project, impl_.get(), error);
+    auto next = Impl::stage(project, world().sceneId, impl_.get(), error);
     if (!next) { impl_->diagnostic = error; return false; }
     impl_->previous.reset();
     next->previous = std::move(impl_);
@@ -545,30 +733,25 @@ bool Game::reload(const Project& project, std::string& error) {
 
 void Game::tick(float seconds, const Pad& pad) {
     impl_->ctx.world.sounds.clear();
-    if (!impl_->active || !std::isfinite(seconds) || seconds <= 0) return;
+    if (!impl_->active || world().phase != Phase::Playing || !std::isfinite(seconds) || seconds <= 0)
+        return;
+    if (const auto* button = impl_->button(pad)) {
+        impl_->ctx.play(button->sound);
+        Impl::transfer(impl_, button->target, button->resetRun);
+        return;
+    }
+    auto input = pad;
+    if (impl_->input.blockClick) input.click = false;
+    if (impl_->input.blockAction) input.action = false;
     double remaining = std::min(seconds, 1.f);
     while (remaining > 1e-7 && world().phase == Phase::Playing) {
         const float dt = static_cast<float>(std::min(remaining, double(stepTime)));
         remaining -= dt;
-        if (std::none_of(impl_->scripts.begin(), impl_->scripts.end(), [](const auto& vm) { return bool(vm); })) {
-            impl_->step(dt, pad);
-            continue;
+        if (!Impl::advance(impl_, dt, input)) return;
+        if (const int target = impl_->destination()) {
+            Impl::transfer(impl_, target, impl_->ctx.resetRun);
+            return;
         }
-
-        // An input-dependent failure can be invisible during preflight. Roll
-        // back the failed tick, retain the last good scene, then retry once.
-        const auto saved = world();
-        const auto immunity = impl_->immunity;
-        if (impl_->step(dt, pad)) continue;
-        impl_->ctx.world = saved;
-        impl_->immunity = immunity;
-        if (!impl_->previous) return;
-        auto previous = std::move(impl_->previous);
-        previous->inherit(*impl_);
-        previous->diagnostic = impl_->diagnostic;
-        previous->ctx.world.sounds = saved.sounds;
-        impl_ = std::move(previous);
-        if (!impl_->step(dt, pad)) return;
     }
 }
 

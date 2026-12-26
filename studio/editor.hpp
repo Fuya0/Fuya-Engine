@@ -18,10 +18,13 @@ struct Box {
 enum class Op {
     New,Open,Save,Play,Pause,Stop,Export,BuildFolder,Folder,Help,Example,
     Select,Visible,Up,Down,Duplicate,Delete,Create,Grid,Import,PickAsset,Bind,NewScript,EditScript,
-    RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next
+    RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next,
+    Tab,SceneSelect,AddScene,SceneRename,SceneCopy,Entry,SceneRemove,Destination,PlayHere,Camera,
+    MakePrefab,PlacePrefab,SyncPrefab,RevertPrefab,Detach,RemovePrefab,MotionType,Preview,Rewind,Seek,Classic,KeyValue
 };
-enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Title, Goal, Lives, Back};
-enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Stars, Hud};
+enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Amount, Period, Title, Goal, Lives, Back, Zoom, CenterX, CenterY};
+enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Overlay, ResetScore, Stars, Hud, Follow, Cinematic};
+enum Dock { Scenes, Prefabs, Resources, Timeline };
 struct Hit {Box box;Op op;int arg;};
 struct ScriptWindow;
 struct App {
@@ -32,11 +35,14 @@ struct App {
     HWND window{};
     Viewport view;
     std::vector<Hit> hot;
-    Vec2 mouse{-10,-10},start{},base{};
+    Vec2 mouse{-10,-10},start{},base{},clickAt{};
     int layerScroll{},assetScroll{},assetIndex{-1},fps{},frames{};
     unsigned loaded{~0u};
     bool grid{},drag{},resize{},moved{},quit{},automated{},stale{true};
     double watchTime{},frameTime{};
+    int tab{Scenes},sceneScroll{},prefabScroll{};
+    bool keyDrag{},cameraTab{},preview{},scrub{},clickPending{},actionPending{},playHere{};
+    float previewAt{};
     Pad pad;
     std::unique_ptr<ScriptWindow> script;
     App();
@@ -57,6 +63,11 @@ struct App {
     void hierarchy();
     void inspector();
     void resources();
+    void dock();
+    void jumpList(int field);
+    void stopPreview();
+    void seek(float x);
+    void sceneChanged();
     void viewport();
     void status();
     Box surface() const;

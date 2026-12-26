@@ -237,6 +237,220 @@ void testSandbox() {
     check(!game.start(scripted("function update(self,dt) while true do end end"), error),
           "infinite update accepted");
 }
+Entity button(int id, int target) {
+    Entity e;
+    e.id = id;
+    e.shape = Shape::Button;
+    e.target = target;
+    e.w = 200;
+    e.h = 40;
+    return e;
+}
+
+void testCampaign() {
+    auto p = basic();
+    p.sceneId = 2;
+    p.goal = 1;
+    p.onWin = 3;
+    p.onLose = 5;
+    auto item = p.entities[0];
+    item.id = 2;
+    item.control = false;
+    item.pickup = true;
+    item.sound = "ping.wav";
+    p.assets.push_back({item.sound, Kind::Audio, {}});
+    p.entities.push_back(item);
+    Scene menu, second = p, results, loss;
+    menu.entities.push_back(button(1, 2));
+    menu.entities[0].resetRun = true;
+    second.sceneId = 3;
+    second.onWin = 4;
+    results.sceneId = 4;
+    results.entities.push_back(button(1, 1));
+    loss.sceneId = 5;
+    loss.entities.push_back(button(1, 2));
+    loss.entities[0].resetRun = true;
+    p.scenes = {menu, second, results, loss};
+
+    Game game;
+    std::string error;
+    check(game.start(p, error) && game.world().sceneId == 1, "entry independent of edited scene");
+    Pad enter;
+    enter.action = true;
+    game.tick(.2f, {});
+    check(game.world().totalTime == 0, "menu included in playtime");
+    game.tick(dt, enter);
+    check(game.world().sceneId == 2 && game.world().time == 0, "start button");
+    game.tick(dt, {});
+    check(game.world().sceneId == 3 && game.world().score == 0 && game.world().totalScore == 1 &&
+          game.world().lives == 3 && game.world().sounds.size() == 1 &&
+          game.world().entities[1].visible, "win transfers, new level state and pickup sound");
+    check(game.reload(p, error) && game.world().sceneId == 3 && game.world().totalScore == 1,
+          "reload reset active level or cumulative score");
+    game.tick(dt, {});
+    check(game.world().sceneId == 4 && game.world().totalScore == 2 &&
+          game.world().totalTime == 2 * dt, "second win enters result scene");
+    game.tick(.3f, {});
+    check(game.world().totalTime == 2 * dt && game.world().sounds.empty(),
+          "result screen changed elapsed time or replayed sound");
+    game.tick(dt, enter);
+    check(game.world().sceneId == 1 && game.world().totalScore == 2, "preserve run on jump");
+    game.tick(dt, enter);
+    check(game.world().sceneId == 1, "held action activated next menu");
+    game.tick(dt, {});
+    game.tick(dt, enter);
+    check(game.world().sceneId == 2 && game.world().totalScore == 0 &&
+          game.world().totalTime == 0, "new run button must reset totals");
+
+    p.entities[1].pickup = false;
+    p.entities[1].hazard = true;
+    p.lives = 1;
+    check(game.start(p, error, true) && game.world().sceneId == 2, "preview from active scene");
+    game.tick(dt, {});
+    check(game.world().sceneId == 5 && game.world().totalTime == dt, "defeat transition");
+    game.tick(dt, enter);
+    check(game.world().sceneId == 2 && game.world().lives == 1 && game.world().totalTime == 0,
+          "retry reinitializes defeated level");
+}
+
+void testButtons() {
+    Project p;
+    p.zoom = 2;
+    p.camX = 280;
+    auto b = button(1, 2);
+    b.x = 80;
+    b.y = 100;
+    b.angle = 90;
+    b.sound = "start.wav";
+    p.assets.push_back({b.sound, Kind::Audio, {}});
+    p.entities.push_back(b);
+    b.id = 2;
+    b.target = 3;
+    p.entities.push_back(b);
+    b.id = 3;
+    b.target = 2;
+    b.visible = false;
+    p.entities.push_back(b);
+    Scene first, top;
+    first.sceneId = 2;
+    top.sceneId = 3;
+    b.visible = true;
+    top.entities.push_back(b);
+    p.scenes = {first, top};
+    Game game;
+    std::string error;
+    check(game.start(p, error), "button test start");
+    Pad pointer;
+    pointer.mx = 80;
+    pointer.my = 178;
+    game.tick(dt, pointer);
+    check(game.world().hovered == 2, "rotated button hit should ignore world zoom");
+    pointer.click = true;
+    game.tick(.1f, pointer);
+    check(game.world().sceneId == 3 && game.world().sounds.size() == 1, "topmost enabled button");
+    game.tick(.2f, pointer);
+    check(game.world().sceneId == 3, "held pointer clicked through scene transition");
+    pointer.click = false;
+    game.tick(dt, pointer);
+    pointer.click = true;
+    game.tick(dt, pointer);
+    check(game.world().sceneId == 2, "released pointer can click again");
+    check(game.start(p, error), "keyboard buttons");
+    pointer.click = false;
+    pointer.action = true;
+    game.tick(dt, pointer);
+    check(game.world().sceneId == 2, "keyboard must activate first button");
+}
+
+void testSceneLua() {
+    auto p = scripted(R"(
+        function update(self, dt)
+            assert(scene_id == 1)
+            if key('click') then
+                assert(mouse_x == 480 and mouse_y == 270 and world_x == 240 and world_y == 135)
+                add_score(7)
+                assert(total_score == 7)
+                goto_scene(2)
+                goto_scene(1)
+            end
+        end
+    )");
+    p.zoom = 2;
+    p.follow = true;
+    Scene second;
+    second.sceneId = 2;
+    second.entities = p.entities;
+    second.entities[0].script = "second.lua";
+    second.onLose = 1;
+    p.scenes.push_back(second);
+    p.assets.push_back({"second.lua", Kind::Lua, R"(
+        function update(self, dt)
+            assert(scene_id == 2)
+            if key('click') then lose() end
+            if key('action') then goto_scene(1, true) end
+        end
+    )"});
+    Game game;
+    std::string error;
+    check(game.start(p, error), "scene scripts start");
+    auto bad = p;
+    bad.assets[1].data = "function update(self,dt) goto_scene(42) end";
+    check(!game.reload(bad, error) && error.find("second.lua") != error.npos,
+          "bad script on inactive scene passed preflight");
+    bad.assets[1].data = "function update(self,dt) error('broken') end";
+    check(!game.start(bad, error), "inactive script skipped in preflight");
+    bad = p;
+    bad.scenes[0].onWin = 100;
+    check(!game.start(bad, error), "dangling transfer accepted");
+    bad = p;
+    bad.scenes[0].sceneId = 1;
+    check(!game.start(bad, error), "duplicate scene accepted");
+    p.assets.clear();
+    p.scenes.clear();
+    Pad input;
+    input.mx = 480;
+    input.my = 270;
+    input.click = true;
+    game.tick(dt, input);
+    check(game.world().sceneId == 2 && game.world().totalScore == 7,
+          "deferred transfer or ownership of source assets");
+    game.tick(dt, input);
+    check(game.world().sceneId == 2, "held click leaked into next script");
+    input.click = false;
+    input.action = true;
+    game.tick(dt, input);
+    check(game.world().sceneId == 1 && game.world().totalScore == 0 &&
+          game.world().totalTime == 0, "script run reset");
+}
+
+void testScreenSpaceAndAnimation() {
+    auto p = basic();
+    auto gem = p.entities[0];
+    gem.id = 2;
+    gem.control = false;
+    gem.pickup = true;
+    gem.ui = true;
+    p.entities.push_back(gem);
+    gem.id = 3;
+    gem.shape = Shape::Panel;
+    gem.ui = false;
+    p.entities.push_back(gem);
+    gem.id = 4;
+    gem.shape = Shape::Gem;
+    gem.motion = Motion::Slide;
+    gem.amount = -40;
+    gem.period = 1;
+    gem.x = 140;
+    p.entities.push_back(gem);
+    Game game;
+    std::string error;
+    check(game.start(p, error), "animated contact test start");
+    game.tick(dt, {});
+    check(game.world().score == 0, "UI entered gameplay collision");
+    game.tick(.15f, {});
+    check(game.world().score == 1 && !game.world().entities.back().visible &&
+          game.world().entities.back().x == 140, "animated bounds or base pose changed");
+}
 } // namespace
 
 int main() {
@@ -246,7 +460,11 @@ int main() {
         testBindings();
         testReload();
         testSandbox();
-        std::cout << "Gameplay tests passed: physics, collisions, Lua, reload and resource limits\n";
+        testCampaign();
+        testButtons();
+        testSceneLua();
+        testScreenSpaceAndAnimation();
+        std::cout << "Gameplay tests passed: physics, animation, UI, campaigns, Lua, reload and limits\n";
     } catch (const std::exception& error) {
         std::cerr << "Gameplay test failed: " << error.what() << '\n';
         return 1;

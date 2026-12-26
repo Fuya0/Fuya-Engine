@@ -26,22 +26,29 @@ std::wstring wide(std::string_view source) {
     return result;
 }
 
-bool smokeRequested() {
-    int count{};
-    auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
-    if (!args) return false;
-    bool smoke = false;
-    for (int i = 1; i < count; ++i) smoke |= std::wstring_view(args[i]) == L"--smoke";
-    LocalFree(args);
-    return smoke;
-}
+struct Options {
+    bool smoke{},flow{};
+    Options() {
+        int count{};
+        auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
+        if (!args) return;
+        for (int i=1;i<count;++i) {
+            const std::wstring_view arg=args[i];
+            flow |= arg==L"--smoke-flow";
+            smoke |= arg==L"--smoke";
+        }
+        LocalFree(args);
+        smoke |= flow;
+    }
+};
 
 struct Window {
     HWND handle{};
     WINDOWPLACEMENT previous{sizeof(WINDOWPLACEMENT)};
     bool quit{}, paused{}, restart{}, fullscreen{}, minimized{};
     Viewport view;
-    Vec2 mouse{};
+    Vec2 mouse{-1,-1}, pressPoint{};
+    bool tracking{};
     std::array<bool, 256> held{}, pressed{};
 
     ~Window() {
@@ -57,10 +64,10 @@ struct Window {
     // release both happened between two presentations.
     Pad sample() {
         auto down = [&](unsigned key) { return held[key] || pressed[key]; };
-        const Vec2 world = view.toWorld(mouse);
+        const Vec2 world = view.toWorld(pressed[VK_LBUTTON] ? pressPoint : mouse);
         Pad state{down('A') || down(VK_LEFT), down('D') || down(VK_RIGHT),
                   down('W') || down(VK_UP), down('S') || down(VK_DOWN),
-                  down(VK_SPACE), down(VK_LBUTTON) && view.contains(world), world.x, world.y};
+                  down(VK_SPACE) || down(VK_RETURN), down(VK_LBUTTON) && view.contains(world), world.x, world.y};
         pressed.fill(false);
         return state;
     }
@@ -115,11 +122,20 @@ struct Window {
         case WM_KEYUP:
             if (key < self.held.size()) self.held[key] = false;
             return 0;
+        case WM_MOUSELEAVE:
+            self.tracking=false;
+            self.mouse={-1,-1};
+            return 0;
         case WM_MOUSEMOVE:
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
             self.mouse = {float(GET_X_LPARAM(data)), float(GET_Y_LPARAM(data))};
+            if(!self.tracking) {
+                TRACKMOUSEEVENT request{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+                self.tracking = TrackMouseEvent(&request)!=FALSE;
+            }
             if (msg == WM_LBUTTONDOWN && self.view.contains(self.view.toWorld(self.mouse))) {
+                self.pressPoint = self.mouse;
                 self.held[VK_LBUTTON] = self.pressed[VK_LBUTTON] = true;
                 SetCapture(hwnd);
             } else if (msg == WM_LBUTTONUP) {
@@ -164,7 +180,47 @@ void pausedCard(Canvas& c, float w, float h) {
     c.text(L"按 P 继续", 0, h * .54f, w, size, size * .48f, {.41f,.97f,.82f}, Align::Center);
 }
 
-int run(HINSTANCE instance, bool smoke) {
+// Native end-to-end acceptance route for the bundled two-level sample.
+// Exercise key messages and the regular clock; never mutate the game world.
+struct FlowCheck {
+    int scene{}, frames{}, captures{};
+    void before(Window& window,const World& world) {
+        if(world.sceneId!=scene) {
+            if(world.sceneId!=scene+1 || world.sceneId>4)
+                throw std::runtime_error("Unexpected sample scene transition");
+            window.clearInput();
+            scene=world.sceneId;
+            frames=0;
+            if(scene==2 || scene==3)
+                SendMessageW(window.handle,WM_KEYDOWN,scene==2 ? VK_RIGHT : VK_LEFT,0);
+        }
+        if(scene==1 && frames==60) {
+            SendMessageW(window.handle,WM_KEYDOWN,VK_RETURN,0);
+            SendMessageW(window.handle,WM_KEYUP,VK_RETURN,0);
+        }
+        if(scene==3 && (frames==60 || frames==138)) {
+            SendMessageW(window.handle,WM_KEYUP,frames==60 ? VK_LEFT : VK_UP,0);
+            SendMessageW(window.handle,WM_KEYDOWN,frames==60 ? VK_UP : VK_RIGHT,0);
+        }
+        if(++frames>360) throw std::runtime_error("Sample scene stalled");
+    }
+
+    bool capture(Canvas& c,const World& world) {
+        if(scene!=world.sceneId) return false;
+        const int at=scene==2 ? 64 : scene==3 ? 105 : 60;
+        if(frames!=at) return false;
+        fs::create_directories(".codex/qa");
+        c.savePng(L".codex/qa/flow"+std::to_wstring(scene)+L".png");
+        if(++captures!=scene) throw std::runtime_error("Skipped a sample scene capture");
+        if(scene!=4) return false;
+        if(world.totalScore!=6) throw std::runtime_error("Incorrect final sample score");
+        return true;
+    }
+};
+
+int run(HINSTANCE instance, const Options& options) {
+    const bool smoke=options.smoke;
+    FlowCheck flow;
     Project project;
     std::string error;
     if (!embeddedProject(project, error) || project.width <= 0 || project.height <= 0) {
@@ -182,7 +238,7 @@ int run(HINSTANCE instance, bool smoke) {
     Stage stage;
     stage.load(project);
     const float w = float(project.width), h = float(project.height);
-    window.mouse = {client.right * .5f, client.bottom * .5f};
+    window.view = Viewport::fit(client.right, client.bottom, w, h);
     if (!smoke) ShowWindow(window.handle, SW_SHOWNORMAL);
 
     using Timer = std::chrono::steady_clock;
@@ -214,6 +270,7 @@ int run(HINSTANCE instance, bool smoke) {
             clock.reset();
             last = Timer::now();
         }
+        if (options.flow) flow.before(window,game.world());
         const auto now = Timer::now();
         const double seconds = smoke ? 1.0 / 60 : std::chrono::duration<double>(now - last).count();
         last = now;
@@ -235,28 +292,31 @@ int run(HINSTANCE instance, bool smoke) {
         stage.draw(canvas, project, &game.world(), game.world().time);
         if (window.paused && game.world().phase == Phase::Playing) pausedCard(canvas, w, h);
         canvas.unclip();
-        if (smoke && ++frame == 60) {
+        bool complete=false;
+        if (options.flow) complete=flow.capture(canvas,game.world());
+        else if (smoke && ++frame == 60) {
+            complete=true;
             fs::create_directories(".codex/qa");
             canvas.savePng(L".codex/qa/player.png");
         }
         canvas.end(!smoke);
-        if (smoke && frame == 60) return 0;
+        if (complete) return 0;
     }
     return smoke ? 3 : 0;
 }
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    const bool smoke = smokeRequested();
+    const Options options;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     int result = 1;
     try {
         if (FAILED(com)) throw std::runtime_error("COM initialization failed");
-        result = run(instance, smoke);
+        result = run(instance, options);
     } catch (const std::exception& error) {
         const auto message = wide(error.what());
-        if (smoke) {
+        if (options.smoke) {
             std::fprintf(stderr, "Fuya player: %s\n", error.what());
             OutputDebugStringW(message.c_str());
         } else {

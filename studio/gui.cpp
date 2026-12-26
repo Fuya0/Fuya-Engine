@@ -15,7 +15,7 @@ std::wstring cut(std::wstring s,size_t len) {
     if(s.size()>len) {s.resize(len-1);s+=L"…";}return s;
 }
 std::wstring real(float n) {
-    return std::abs(n-std::round(n))<.01f?std::format(L"{:.0f}",n):std::format(L"{:.1f}",n);
+    return std::abs(n-std::round(n))<.01f?std::format(L"{:.0f}",n):std::abs(n*10-std::round(n*10))<.01f?std::format(L"{:.1f}",n):std::format(L"{:.2f}",n);
 }
 void icon(Canvas& c,Shape shape,float x,float y,Color k) {
     const auto fill=[&](std::initializer_list<Vec2> points){c.fillPath(std::span(points.begin(),points.size()),k);};
@@ -32,6 +32,8 @@ void icon(Canvas& c,Shape shape,float x,float y,Color k) {
         }
         c.fillPath(std::span(star.data(),size_t(n)),k);break;
     }
+    case Shape::Panel:c.outline(x-9,y-7,18,14,k,1.4f,3);c.line(x-8,y-3,x+8,y-3,k,1.2f);break;
+    case Shape::Button:c.rect(x-10,y-6,20,12,k,5);c.circle(x+4,y,3,dark);break;
     case Shape::Label:c.text(L"T",x-9,y-11,18,22,17,k,Center,true);break;
     case Shape::Ball:c.circle(x,y,7,k);break;
     case Shape::Sprite:c.outline(x-8,y-7,16,14,k,1.6f,2);fill({{x-6,y+4},{x,y-2},{x+6,y+4}});break;
@@ -73,7 +75,8 @@ void App::header() {
         button({845,15,60,35},L"撤销",Op::Undo);
         button({913,15,60,35},L"重做",Op::Redo);
     }
-    button({1028,15,79,35},L"新示例",Op::Example);
+    if(!s.running)button({984,15,115,35},L"本场景  F6",Op::PlayHere);
+    else text(L"R 重新开始",{984,15,116,35},14,muted,Center);
     button({1116,15,99,35},L"项目目录",Op::Folder);
     button({1224,15,87,35},L"帮助  F1",Op::Help);
     button({1330,12,172,41},L"导出 EXE    Ctrl+B",Op::Export,0,true,false,16);
@@ -82,28 +85,31 @@ void App::hierarchy() {
     c.rect(0,67,239,838,panel);
     c.line(239,66,239,905,border);
     auto& p=s.project;
-    text(L"场景对象",{18,79,110,35},18,ink,Left,true);
-    text(std::to_wstring(p.entities.size()),{120,80,41,35},15,muted);
+    auto* active=p.scene(s.running?s.game.world().sceneId:p.sceneId);
+    text(cut(wide(active?active->sceneName:p.sceneName),7),{15,79,120,35},17,ink,Left,true);
+    text(std::to_wstring(s.running?s.game.world().entities.size():p.entities.size()),{126,80,29,35},14,muted,Right);
     button({163,81,28,30},L"↑",Op::Prev,1);
     button({196,81,28,30},L"↓",Op::Next,1);
-    layerScroll=std::clamp(layerScroll,0,std::max(0,int(p.entities.size())-11));
-    for(int i=layerScroll;i<int(p.entities.size()) && i<layerScroll+11;++i) {
-        const Entity& e=p.entities[i];
+    const auto& layers=s.running?s.game.world().entities:p.entities;
+    layerScroll=std::clamp(layerScroll,0,std::max(0,int(layers.size())-11));
+    for(int i=layerScroll;i<int(layers.size()) && i<layerScroll+11;++i) {
+        const Entity& e=layers[i];
         float y=123+34.f*(i-layerScroll);
         Box row{10,y,219,32};
-        bool selected=e.id==s.selection;
+        bool selected=!s.running&&e.id==s.selection;
         if(selected||row.hit(mouse)) c.rect(10,y,219,32,selected?rgb(0x1a413f):border,5);
         if(selected)c.rect(10,y+4,3,24,mint,1.5f);
-        icon(c,e.shape,30,y+16,rgb(e.color,e.visible?1.f:.38f));
+        icon(c,e.shape,30,y+16,rgb(e.shape==Shape::Panel?0x83a5ce:e.color,e.visible?1.f:.38f));
         text(wide(e.name),{50,y,134,32},15,!e.visible?muted:(selected?mint:ink),Left,selected);
-        zone(row,Op::Select,e.id);
+        if(e.prefab)c.outline(173,y+12,8,8,blue,1.5f,2);
+        if(!s.running)zone(row,Op::Select,e.id);
         Box eye{189,y,37,32};
         c.ellipse(207,y+16,8,5,eye.hit(mouse)?mint:muted,1.3f);
         if(e.visible)c.circle(207,y+16,2.6f,muted);
         else c.line(198,y+23,216,y+9,muted,2);
-        zone(eye,Op::Visible,e.id);
+        if(!s.running)zone(eye,Op::Visible,e.id);
     }
-    if(p.entities.empty()) {
+    if(layers.empty()) {
         text(L"空场景",{12,196,213,43},18,ink,Center,true);
         text(L"点击上方图形添加对象",{8,240,219,28},14,muted,Center);
     }
@@ -112,50 +118,59 @@ void App::hierarchy() {
     button({120,510,48,32},L"复制",Op::Duplicate,0,false,false,14);
     button({174,510,50,32},L"删除",Op::Delete,0,false,false,14);
     c.line(0,561,239,561,border);
-    text(L"游戏设置",{18,578,177,36},18,ink,Left,true);
-    text(std::format(L"{} × {}",p.width,p.height),{113,578,108,36},13,muted,Right);
+    button({13,573,102,34},L"场景设置",Op::Camera,0,false,!cameraTab,14);
+    button({123,573,102,34},L"摄像机",Op::Camera,1,false,cameraTab,14);
     const auto row=[&](float y,std::wstring_view t,std::wstring value,int field) {
-        text(t,{18,y,97,34},15,muted);
-        button({117,y,106,34},value,Op::Edit,field);
+        text(t,{16,y,78,31},14,muted);
+        button({98,y,126,31},value,Op::Edit,field,false,false,14);
     };
-    row(629,L"目标分数",std::to_wstring(p.goal),Goal);
-    row(676,L"初始生命",std::to_wstring(p.lives),Lives);
-    row(723,L"背景颜色",std::format(L"#{:06X}",p.background),Back);
-    const auto opt=[&](float y,std::wstring_view t,bool on,int field) {
-        text(t,{18,y,148,36},15,ink);
-        c.rect(180,y+7,41,22,on?mint:rgb(0x405064),11);
-        c.circle(on?210.f:191.f,y+18,7.5f,on?dark:ink);
-        zone({14,y,208,36},Op::Toggle,field);
+    const auto route=[&](float y,std::wstring_view t,int dest,int field) {
+        text(t,{16,y,80,31},14,muted);
+        auto target=p.scene(dest);
+        button({98,y,126,31},target?cut(wide(target->sceneName),8):L"无跳转",Op::Destination,field,false,target!=nullptr,14);
     };
-    opt(778,L"动态星空",p.stars,Stars);
-    opt(823,L"分数与生命显示",p.hud,Hud);
-    text(L"分数或生命设为 0 可关闭限制",{17,865,211,30},13,muted);
+    if(cameraTab) {
+        row(623,L"缩放倍数",real(p.zoom),Zoom);
+        row(666,L"中心 X",real(p.camX),CenterX);row(709,L"中心 Y",real(p.camY),CenterY);
+        button({15,756,208,37},p.follow?L"跟随玩家   ✓":L"固定镜头",Op::Toggle,Follow,false,p.follow);
+        text(L"蓝框表示镜头可见范围",{15,805,220,30},14,blue);
+        text(L"放大至 1–4 倍，F6 预览",{15,835,220,27},14,muted);
+        text(L"屏幕 UI 不随镜头移动",{15,861,220,27},14,muted);
+    } else {
+        row(618,L"目标分数",std::to_wstring(p.goal),Goal);row(657,L"初始生命",std::to_wstring(p.lives),Lives);
+        route(696,L"胜利跳转",p.onWin,0);route(735,L"失败跳转",p.onLose,1);
+        row(774,L"背景色",std::format(L"#{:06X}",p.background),Back);
+        button({15,815,65,32},L"星空",Op::Toggle,Stars,false,p.stars,14);
+        button({87,815,65,32},L"星环",Op::Toggle,Cinematic,false,p.stars&&p.cinematic,14);
+        button({159,815,65,32},L"HUD",Op::Toggle,Hud,false,p.hud,14);
+        text(L"目标和生命设为 0 可关闭限制",{15,856,210,32},13,muted);
+    }
 }
 
 void App::viewport() {
     c.rect(240,67,960,55,rgb(0x111b28));
     text(s.running?L"运行预览":L"添加对象",{256,74,93,39},16,ink,Left,true);
     if(s.running) {
-        text(s.paused?L"已暂停  ·  P 继续":L"方向键移动   /   P 暂停   /   R 重新开始   /   Esc 退出",
+        text(s.paused?L"已暂停  ·  P 继续":L"回车确认    /    方向键移动    /    P 暂停    /    R 重新开始    /    Esc 退出",
              {354,76,603,37},15,muted);
         button({995,77,187,34},L"停止并返回编辑  Esc",Op::Stop);
     } else {
         int k=0;
-        for(Shape t:{Shape::Ship,Shape::Gem,Shape::Spikes,Shape::Box,Shape::Ball,Shape::Star,Shape::Label,Shape::Sprite}){
-            Box b{346+k++*90.f,76,83,35};
+        for(Shape t:{Shape::Ship,Shape::Gem,Shape::Spikes,Shape::Box,Shape::Ball,Shape::Star,Shape::Label,Shape::Sprite,Shape::Panel,Shape::Button}){
+            Box b{338+k++*77.f,76,71,35};
             c.rect(b.x,b.y,b.w,b.h,b.hit(mouse)?rgb(0x2e455d):rgb(0x1c2a3b),6);
             icon(c,t,b.x+18,93.5f,t==Shape::Ship?mint:t==Shape::Gem?rgb(0xffc458):t==Shape::Spikes?rgb(0xff7188):blue);
-            text(kindName(t),{b.x+34,b.y,48,b.h},15,ink);
+            text(kindName(t),{b.x+31,b.y,40,b.h},14,ink);
             zone(b,Op::Create,int(t));
         }
-        button({1074,76,110,35},grid?L"吸附 16 px":L"网格吸附",Op::Grid,0,false,grid,14);
+        button({1115,76,71,35},grid?L"16 px":L"吸附",Op::Grid,0,false,grid,14);
     }
     const Box b=surface();
     Vec2 origin=view.toPixel({b.x,b.y});
     const float k=b.w/s.project.width;
     c.transform(view.scale*k,origin.x,origin.y);
     c.clip(0,0,float(s.project.width),float(s.project.height));
-    stage.draw(c,s.project,s.running?&s.game.world():nullptr,s.running?s.game.world().time:0.f);
+    stage.draw(c,s.project,s.running?&s.game.world():nullptr,s.running?s.game.world().time:previewAt);
     c.unclip();
     c.transform(view.scale,view.dx,view.dy);
     if(grid&&!s.running) {
@@ -165,7 +180,24 @@ void App::viewport() {
     }
     if(!s.running) {
         c.clip(b.x,b.y,b.w,b.h);
-        if(auto e=s.selected();e&&e->visible) {
+        if(cameraTab) {
+            const auto& p=s.project;
+            auto center=cameraCenter(p,p.width,p.height,p.entities);
+            const float w=b.w/p.zoom,h=b.h/p.zoom;
+            c.outline(b.x+center.x*k-w/2+1,b.y+center.y*k-h/2+1,w-2,h-2,blue,2.f);
+        }
+        if(auto baseItem=s.selected();baseItem&&baseItem->visible) {
+            if(tab==Timeline&&baseItem->motion==Motion::Keys) {
+                Vec2 prev{};int first=1;
+                for(auto& key:baseItem->keys) {
+                    Vec2 pt{b.x+(baseItem->x+key.dx)*k,b.y+(baseItem->y+key.dy)*k};
+                    if(!first)c.line(prev.x,prev.y,pt.x,pt.y,mint,1.5f);
+                    c.circle(pt.x,pt.y,4,mint);
+                    prev=pt;first=0;
+                }
+            }
+            auto item=pose(*baseItem,previewAt);
+            auto* e=&item;
             float x=b.x+(e->x-e->w*.5f)*k,y=b.y+(e->y-e->h*.5f)*k;
             c.outline(x,y,e->w*k,e->h*k,mint,1.5f);
             for(float a:{x,x+e->w*k})for(float d:{y,y+e->h*k}) {
@@ -187,9 +219,48 @@ void App::inspector() {
     c.rect(1201,67,319,838,panel);
     c.line(1200,66,1200,905,border);
     text(L"属性检查器",{1220,77,170,38},18,ink,Left,true);
+    auto& p=s.project;
+    if(s.running) {
+        auto& world=s.game.world();
+        auto sc=p.scene(world.sceneId);
+        text(L"实时状态",{1220,119,275,36},16,mint,Left,true);
+        const auto metric=[&](float y,std::wstring_view t,std::wstring val) {
+            c.rect(1220,y,280,39,bg,5);
+            text(t,{1232,y,94,39},15,muted);
+            text(val,{1325,y,161,39},16,ink,Right);
+        };
+        if(sc)metric(166,L"场景",wide(sc->sceneName));
+        metric(215,L"累计分数",std::to_wstring(world.totalScore));
+        metric(264,L"本关分数",std::to_wstring(world.score));
+        metric(313,L"剩余生命",std::to_wstring(world.lives));
+        metric(362,L"累计耗时",std::format(L"{:.1f} s",world.totalTime));
+        if(sc)metric(411,L"摄像机",(sc->follow?L"跟随  ":L"固定  ")+real(sc->zoom)+L" ×");
+        text(L"运行中可在资源页编辑 Lua",{1221,475,279,39},15,muted);
+        return;
+    }
     auto e=s.selected();
     if(!e) {
-        text(L"选中对象后设置组件",{1210,256,300,50},17,muted,Center);
+        text(L"场景信息",{1221,127,279,32},15,muted);
+        button({1220,167,280,39},cut(wide(p.sceneName),17),Op::SceneRename);
+        text(std::format(L"ID  {:02}     /     {} × {}     /     {} 个对象",p.sceneId,p.width,p.height,p.entities.size()),
+             {1221,212,278,35},14,muted);
+        button({1220,259,280,36},p.entry==p.sceneId?L"✓   游戏入口":L"设为游戏入口",Op::Entry,0,false,p.entry==p.sceneId);
+        c.line(1220,325,1499,325,border);
+        text(L"场景跳转",{1221,339,275,40},16,ink,Left,true);
+        float y=383;
+        auto link=[&](std::wstring title,int id){
+            if(auto* target=p.scene(id);target&&y<618){
+                text(cut(title,8)+L"   →",{1221,y,135,34},14,muted);
+                button({1358,y,141,34},cut(wide(target->sceneName),8),Op::SceneSelect,id,false,false,14);
+                y+=43;
+            }
+        };
+        link(L"胜利",p.onWin);link(L"失败",p.onLose);
+        for(auto& item:p.entities)if(item.shape==Shape::Button)link(wide(item.text),item.target);
+        if(y==383)text(L"可设置胜负跳转或添加按钮",{1221,y,275,32},14,muted);
+        text(L"点选画布对象可编辑组件",{1220,656,280,31},15,muted);
+        button({1220,709,280,38},L"创建多场景示例",Op::Example);
+        button({1220,757,280,38},L"创建单场景示例",Op::Classic);
         return;
     }
     text(std::format(L"ID  {:03}",e->id),{1399,79,100,33},14,muted,Right);
@@ -219,10 +290,10 @@ void App::inspector() {
         if(e->color==col)c.ring(x,403,11.5f,ink,1.2f);
         zone({x-12,389,24,28},Op::Color,int(col));
     }
-    if(e->shape==Shape::Label) button({1220,430,280,31},L"文本   "+cut(wide(e->text),16),Op::Edit,Text);
+    if(e->shape==Shape::Label||e->shape==Shape::Panel||e->shape==Shape::Button) button({1220,430,280,31},L"文本   "+cut(wide(e->text),16),Op::Edit,Text);
     else if(!e->image.empty()) button({1220,430,280,31},L"图片  "+cut(wide(e->image),16)+L"  ×",Op::Unbind,0);
     else text(L"点击色值自定义，点击资源绑定图片",{1221,426,280,35},13,muted);
-    section(474,L"行为组件");
+    section(474,screenSpace(*e)?L"屏幕界面":L"行为组件");
     auto check=[&](float x,float y,std::wstring_view name,bool yes,int field) {
         Box r{x,y,136,32};
         if(r.hit(mouse))c.rect(x-4,y,137,32,border,5);
@@ -234,11 +305,23 @@ void App::inspector() {
         text(name,{x+28,y,103,32},15,yes?ink:muted);
         zone(r,Op::Toggle,field);
     };
-    check(1221,516,L"玩家控制",e->control,Control);check(1366,516,L"碰撞体",e->collider,Collider);
-    check(1221,552,L"运动体",e->body,Body);check(1366,552,L"边界反弹",e->bounce,Bounce);
-    check(1221,588,L"拾取物",e->pickup,Pickup);check(1366,588,L"危险物",e->hazard,Hazard);
-    number(1220,631,L"移速",Speed,e->speed);number(1365,631,L"重力",Gravity,e->gravity);
-    number(1220,670,L"速度 X",VX,e->vx);number(1365,670,L"速度 Y",VY,e->vy);
+    if(e->shape==Shape::Button) {
+        const auto* dest=p.scene(e->target);
+        button({1220,522,280,36},dest?L"点击跳转    →   "+cut(wide(dest->sceneName),9):L"选择点击跳转的场景",Op::Destination,2,false,!!dest);
+        check(1221,572,L"重置分数",e->resetRun,ResetScore);
+        text(L"同时清零累计计时",{1365,572,148,32},13,muted);
+        text(L"回车触发第一个可见按钮",{1221,615,277,33},14,muted);
+    } else if(screenSpace(*e)) {
+        text(L"跟随屏幕，不参与世界碰撞",{1220,516,280,36},15,muted);
+        text(L"可在文本中插入运行数据",{1220,562,280,36},15,ink);
+        text(L"{score}  {time}  {scene}  {lives}",{1220,603,280,36},15,mint);
+    } else {
+        check(1221,516,L"玩家控制",e->control,Control);check(1366,516,L"碰撞体",e->collider,Collider);
+        check(1221,552,L"运动体",e->body,Body);check(1366,552,L"边界反弹",e->bounce,Bounce);
+        check(1221,588,L"拾取物",e->pickup,Pickup);check(1366,588,L"危险物",e->hazard,Hazard);
+        number(1220,631,L"移速",Speed,e->speed);number(1365,631,L"重力",Gravity,e->gravity);
+        number(1220,670,L"速度 X",VX,e->vx);number(1365,670,L"速度 Y",VY,e->vy);
+    }
     section(717,L"声音与脚本");
     if(e->sound.empty())text(L"声音    未绑定",{1220,760,269,33},15,muted);
     else {
@@ -250,16 +333,15 @@ void App::inspector() {
         button({1220,804,239,36},L"编辑  "+cut(wide(e->script),15),Op::EditScript,-1,false,true);
         button({1467,804,33,36},L"×",Op::Unbind,2);
     }
-    c.circle(1227,871,4,mint);
-    text(L"Lua 热更新   ·   保存后自动应用",{1242,853,262,36},14,muted);
+    if(e->shape!=Shape::Button&&e->shape!=Shape::Panel)
+        check(1221,852,L"屏幕 UI",e->ui,Overlay);
+    else text(L"屏幕 UI",{1220,852,114,35},14,mint);
+    button({1365,852,135,33},e->motion==Motion::None?L"添加动画":L"编辑动画",Op::Tab,Timeline,false,e->motion!=Motion::None,14);
 }
 
 void App::resources() {
     auto& list=s.project.assets;
-    c.rect(240,680,960,225,rgb(0x111b28));
-    c.line(240,680,1200,680,border);
-    text(L"项目资源",{257,694,109,30},18,ink,Left,true);
-    text(L"PNG   /   WAV   /   LUA",{365,694,219,31},13,muted);
+
     button({639,693,92,32},L"导入资源",Op::Import,0,false,true,14);
     button({739,693,96,32},L"新建脚本",Op::NewScript,0,false,false,14);
     button({843,693,96,32},L"编辑脚本",Op::EditScript,-2,false,false,14);
@@ -300,6 +382,157 @@ void App::resources() {
         {260,862,790,34},14,muted);
     text(std::to_wstring(list.size())+L" 项资源",{1045,862,134,34},14,muted,Right);
 }
+
+// The lower deck works on the same scene data as the inspector. Render
+// inexpensive, live miniatures here, without creating extra Lua runtimes.
+void App::dock() {
+    auto& p=s.project;
+    c.rect(240,680,960,225,rgb(0x111b28));
+    c.line(240,680,1200,680,border);c.line(240,735,1200,735,border);
+    constexpr const wchar_t* tabs[]{L"场景",L"预制体",L"资源",L"动画"};
+    for(int i=0;i<4;++i) {
+        Box b{254+i*91.f,687,88,45};
+        if(b.hit(mouse)) c.rect(b.x,b.y,b.w,b.h,border,6);
+        text(tabs[i],b,16,i==tab?mint:muted,Center,i==tab);
+        if(i==tab)c.rect(b.x+9,732,b.w-18,3,mint,1);
+        zone(b,Op::Tab,i);
+    }
+    if(tab==Resources){resources();return;}
+    if(s.running&&tab!=Scenes) {
+        text(L"停止试玩后可编辑动画和预制体",{250,761,935,78},16,muted,Center);
+        return;
+    }
+    auto small=[&](float x,float w,std::wstring_view title,Op op,bool active=false){
+        button({x,693,w,32},title,op,0,false,active,14);
+    };
+    auto arrows=[&](int i){
+        button({1099,693,37,32},L"‹",Op::Prev,i,false,false,20);
+        button({1144,693,37,32},L"›",Op::Next,i,false,false,20);
+    };
+    auto e=s.selected();
+    if(tab==Scenes) {
+        const auto list=s.orderedScenes();
+        int active=s.running?s.game.world().sceneId:p.sceneId;
+        if(!s.running) {
+            small(630,90,L"＋ 场景",Op::AddScene,true);
+            small(728,69,L"复制",Op::SceneCopy);
+            small(805,84,L"重命名",Op::SceneRename);
+            small(897,103,p.entry==p.sceneId?L"✓ 入口":L"设为入口",Op::Entry,p.entry==p.sceneId);
+            small(1008,73,L"移除",Op::SceneRemove);
+        } else {
+            text(L"实时场景  /  "+std::to_wstring(active),{635,691,438,35},14,mint,Right);
+            for(int i=0;i<int(list.size());++i) if(list[i]->sceneId==active)
+                sceneScroll=std::clamp(sceneScroll,std::max(0,i-4),i);
+        }
+        arrows(2);
+        sceneScroll=std::clamp(sceneScroll,0,std::max(0,int(list.size())-5));
+        for(int i=sceneScroll;i<int(list.size())&&i<sceneScroll+5;++i) {
+            const auto& sc=*list[i];
+            const float x=257+(i-sceneScroll)*187.f;
+            const Box card{x,748,176,141};
+            bool on=sc.sceneId==active;
+            c.rect(x,748,176,141,on?rgb(0x1b3c3e):card.hit(mouse)?border:rgb(0x1c293a),8);
+            c.rect(x+3,751,170,98,rgb(sc.background),6);
+            c.clip(x+3,751,170,98);
+            if(sc.stars) {
+                for(int j=0;j<44;++j)c.circle(x+6+float((j*47)%164),753+float((j*j*13+j)%96),.72f,rgb(0xc4dfff,.65f));
+                c.circle(x+133,782,24,rgb(sc.cinematic?0xe3896a:0x817adc,.38f));
+                c.ellipse(x+133,782,36,6,rgb(0xffddac,.42f),1.4f);
+                c.circle(x+17,905,78,rgb(0x4384fd,.38f));
+            }
+            float k=170.f/p.width;
+            for(auto& obj:sc.entities)if(obj.visible) {
+                auto col=rgb(obj.color);
+                float a=x+3+obj.x*k,b=751+obj.y*98/p.height;
+                if(obj.shape==Shape::Label||obj.shape==Shape::Panel||obj.shape==Shape::Button) {
+                    float h=std::max(1.5f,obj.h*k*(obj.shape==Shape::Label?.46f:1.f));
+                    c.rect(a-obj.w*k/2,b-h/2,obj.w*k,h,col,1.5f);
+                } else if(obj.shape==Shape::Ship)icon(c,obj.shape,a,b,col);
+                else c.circle(a,b,std::clamp(k*obj.w*.53f,1.f,25.f),col);
+            }
+            c.unclip();
+            c.outline(x,748,176,141,on?mint:border,on?2.f:1.f,8);
+            text(std::format(L"{:02}",sc.sceneId),{x+10,851,30,36},14,on?mint:muted,Left,true);
+            text(cut(wide(sc.sceneName),7),{x+39,851,117,36},15,on?mint:ink,Left,true);
+            if(sc.sceneId==p.entry)icon(c,Shape::Star,x+157,869,mint);
+            if(!s.running)zone(card,Op::SceneSelect,sc.sceneId);
+        }
+        if(list.size()==1&&!s.running){
+            text(L"把菜单、关卡和结算分别做成场景",{464,752,646,44},17,ink,Left,true);
+            text(L"用按钮或胜负条件连接场景，星标表示游戏入口。",{464,796,686,34},15,muted);
+            button({464,843,158,34},L"新建多场景示例",Op::Example,0,false,true,14);
+            button({634,843,160,34},L"新建单场景示例",Op::Classic,0,false,false,14);
+        }
+    } else if(tab==Prefabs) {
+        small(638,125,L"＋ 保存预制体",Op::MakePrefab,true);
+        small(771,107,L"同步到全部",Op::SyncPrefab);
+        small(886,91,L"还原实例",Op::RevertPrefab);
+        small(985,91,L"解除关联",Op::Detach);
+        arrows(3);
+        prefabScroll=std::clamp(prefabScroll,0,std::max(0,int(p.prefabs.size())-5));
+        if(p.prefabs.empty())text(L"选中一个对象并保存为预制体，就能在其他场景反复使用。",{260,760,908,88},16,muted,Center);
+        for(int i=prefabScroll;i<int(p.prefabs.size())&&i<prefabScroll+5;++i) {
+            auto& v=p.prefabs[i];float x=257+187.f*(i-prefabScroll);
+            Box b{x,750,175,100};bool linked=e&&e->prefab==v.id;
+            c.rect(x,750,175,100,b.hit(mouse)?border:rgb(0x1c293a),7);
+            c.outline(x,750,175,100,linked?mint:border,1.4f,7);
+            icon(c,v.shape,x+24,777,rgb(v.color));
+            text(cut(wide(v.name),7),{x+43,759,104,35},15,linked?mint:ink,Left,true);
+            zone(b,Op::PlacePrefab,v.id);
+            button({x+146,756,23,23},L"×",Op::RemovePrefab,v.id);
+            button({x+11,805,152,33},L"＋  放置实例",Op::PlacePrefab,v.id,false,true,14);
+        }
+        text(L"同步会更新所有场景的实例组件，保留位置、朝向、可见性和名称。Ctrl+Z 撤销。",{260,857,913,37},14,muted);
+    } else if(tab==Timeline) {
+        if(!e){text(L"请在画布上选择一个对象来制作动画",{270,763,905,83},17,muted,Center);return;}
+        constexpr const wchar_t* choices[]{L"无动画",L"浮动",L"旋转",L"脉冲",L"横移",L"关键帧"};
+        for(int j=0;j<6;++j)
+            button({638+j*92.f,693,84,32},choices[j],Op::MotionType,j,false,int(e->motion)==j,14);
+        text(cut(wide(e->name),13),{260,747,204,34},15,ink,Left,true);
+        button({260,791,202,34},L"周期   "+real(e->period)+L" 秒",Op::Edit,Period);
+        std::wstring unit=e->motion==Motion::Pulse?L" %":e->motion==Motion::Spin?L" °":L" px";
+        const bool custom=e->motion==Motion::Keys;
+        if(custom)text(L"拖动所选对象录制轨迹",{261,836,208,34},14,muted);
+        else button({260,836,202,34},L"幅度   "+real(e->amount)+unit,Op::Edit,Amount);
+        text(std::format(L"{:.2f} s    /    {:.2f} s",previewAt,e->period),{492,746,301,37},15,mint);
+        button({938,746,104,32},preview?L"暂停":L"循环预览",Op::Preview,0,false,preview,14);
+        button({1053,746,106,32},L"复位",Op::Rewind,0,false,false,14);
+        if(custom) {
+            const float t=std::clamp(previewAt/e->period,0.f,1.f);
+            const auto sample=sampleKeys(e->keys,t);
+            button({680,746,119,32},L"＋ 添加帧",Op::KeyValue,4,false,true,14);
+            button({808,746,119,32},L"删除帧",Op::KeyValue,5,false,false,14);
+            c.rect(486,788,680,46,bg,5);
+            for(int i=0;i<=20;++i){
+                float x=493+666.f*i/20;
+                c.line(x,i%5==0?790.f:799.f,x,828,border);
+            }
+            c.line(493,811,1159,811,blue);
+            for(auto& key:e->keys)
+                icon(c,Shape::Gem,493+key.t*666,811,std::abs(key.t-t)<.0001f?mint:rgb(0xffc455));
+            c.line(493+t*666,788,493+t*666,834,mint,2);
+            zone({483,785,684,51},Op::Seek);
+            std::wstring names[]={L"X  "+real(sample.dx),L"Y  "+real(sample.dy),
+                                  L"旋转  "+real(sample.angle)+L"°",L"缩放  "+real(sample.scale)};
+            for(int j=0;j<4;++j)
+                button({486+j*172.f,844,164,34},names[j],Op::KeyValue,j,false,false,14);
+            return;
+        }
+        c.rect(486,788,680,90,bg,5);
+        Vec2 prev{};
+        for(int i=0;i<=160;++i) {
+            const float t=i/160.f,x=493+t*666;
+            if(i%10==0)c.line(x,791,x,873,border);
+            const float y=833-28*(e->motion==Motion::None?0.f:e->motion==Motion::Spin?t*2-1:std::sin(6.2831853f*t));
+            if(i)c.line(prev.x,prev.y,x,y,blue,2);
+            prev={x,y};
+        }
+        const float x=493+666*std::clamp(previewAt/e->period,0.f,1.f);
+        c.line(x,789,x,876,mint,2);c.circle(x,791,4,mint);
+        zone({483,786,684,94},Op::Seek);
+    }
+}
+
 void App::status() {
     c.rect(0,905,W,35,rgb(0x0c1521));
     c.line(0,905,W,905,border);
@@ -308,7 +541,7 @@ void App::status() {
     text(s.message,{34,906,1007,32},14,s.failed?color:ink);
     if(!s.exported.empty())button({1046,909,111,26},L"打开产物",Op::BuildFolder,0,false,true,14);
     text(s.running?std::format(L"{} FPS   ·   120 Hz   /   {}",fps,c.software()?L"WARP":L"D3D11"):
-        L"Fuya Engine  0.3.0      /      Windows x64",{1160,906,337,32},14,muted,Right);
+        L"Fuya Engine  0.4.0      /      Windows x64",{1160,906,337,32},14,muted,Right);
 }
 
 void App::paint(const fs::path& shot) {
@@ -319,7 +552,7 @@ void App::paint(const fs::path& shot) {
     if(!c.begin(bg))return;
     hot.clear();
     c.transform(view.scale,view.dx,view.dy);
-    header();hierarchy();viewport();inspector();resources();status();
+    header();hierarchy();viewport();inspector();dock();status();
     if(!shot.empty())c.savePng(shot.wstring());
     c.end(!automated);
     stale=false;++frames;

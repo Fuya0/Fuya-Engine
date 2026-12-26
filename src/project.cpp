@@ -19,7 +19,8 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 1;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 2;
+constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
 void require(bool valid, const std::string& why) {
@@ -249,24 +250,54 @@ void checkAsset(const Asset& a) {
     }
 }
 
+bool validId(int id) {
+    return id > 0 && id < INT_MAX;
+}
+
+bool finiteValue(float value) {
+    return std::isfinite(value) && std::abs(value) <= 1e6f;
+}
+
 void validate(const Project& p) {
     checkText(p.title);
-    require(p.width > 0 && p.height > 0 && p.width <= 16384 && p.height <= 16384 &&
-            p.background <= 0xffffff && p.goal >= 0 && p.lives >= 0, "画布、颜色、目标或生命值无效");
-    require(p.entities.size() <= maxEntities && p.assets.size() <= maxFiles, "实体或资源数量超过限制");
+    require(p.width > 0 && p.height > 0 && p.width <= 16384 && p.height <= 16384, "画布尺寸无效");
+    require(p.scenes.size() < maxScenes && p.prefabs.size() <= maxPrefabs &&
+            p.assets.size() <= maxFiles, "场景、预制体或资源数量超过限制");
     std::set<std::wstring, IgnoreCase> names;
     for (auto& a : p.assets) {
         const auto name = leaf(a.name);
         require(fileKind(name) == a.kind, "资源扩展名与类型不一致 " + a.name);
         require(names.insert(name).second, "资源文件名重复 " + a.name);
     }
-    std::set<int> ids;
-    for (auto& e : p.entities) {
-        require(e.id > 0 && e.id < INT_MAX && ids.insert(e.id).second, "实体 ID 无效或重复");
-        require(e.color <= 0xffffff && e.shape >= Shape::Box && e.shape <= Shape::Spikes, "实体颜色或形状无效");
+
+    // Scene links can form cycles (e.g. menu -> finish -> menu). Gather all
+    // IDs before checking the references, without traversing the graph.
+    std::set<int> scenes, prefabs;
+    const auto registerScene = [&](const Scene& s) {
+        require(validId(s.sceneId) && scenes.insert(s.sceneId).second, "场景 ID 无效或重复");
+    };
+    registerScene(p);
+    for (auto& s : p.scenes) registerScene(s);
+    require(scenes.contains(p.entry), "启动场景不存在");
+    const auto checkLink = [&](int id) {
+        require(!id || scenes.contains(id), "目标场景不存在 " + std::to_string(id));
+    };
+    const auto checkEntity = [&](const Entity& e) {
+        require(e.color <= 0xffffff && e.shape >= Shape::Box && e.shape <= Shape::Button, "实体颜色或形状无效");
         for (const float value : {e.x, e.y, e.w, e.h, e.angle, e.vx, e.vy, e.gravity, e.speed})
-            require(std::isfinite(value) && std::abs(value) <= 1e6f, "实体参数超出有效范围");
+            require(finiteValue(value), "实体参数超出有效范围");
         require(e.w > 0 && e.h > 0, "实体宽高必须为正数");
+        require(e.motion >= Motion::None && e.motion <= Motion::Keys &&
+                e.period >= 0.1f && e.period <= 120 && std::abs(e.amount) <= 3600, "动画参数无效");
+        require(e.keys.size() <= maxKeys && (e.motion == Motion::Keys || e.keys.empty()), "关键帧轨道无效");
+        float last = -1;
+        for (const auto& key : e.keys) {
+            require(key.t >= 0 && key.t <= 1 && key.t > last, "关键帧时间必须在 0 到 1 之间并严格递增");
+            require(std::abs(key.dx) <= 65535 && std::abs(key.dy) <= 65535 &&
+                    std::abs(key.angle) <= 3600 && key.scale >= 0.05f && key.scale <= 10, "关键帧变换无效");
+            last = key.t;
+        }
+        checkLink(e.target);
         checkText(e.name);
         checkText(e.text);
         const auto reference = [&](const std::string& name, Kind expected) {
@@ -278,11 +309,34 @@ void validate(const Project& p) {
         reference(e.image, Kind::Image);
         reference(e.sound, Kind::Audio);
         reference(e.script, Kind::Lua);
+    };
+    for (auto& e : p.prefabs) {
+        require(validId(e.id) && prefabs.insert(e.id).second && !e.prefab, "预制体 ID 无效、重复或嵌套引用");
+        checkEntity(e);
     }
+    std::size_t left = maxTotal;
+    const auto checkScene = [&](const Scene& s) {
+        require(checkText(s.sceneName) > 0, "场景名称不能为空");
+        require(s.background <= 0xffffff && s.goal >= 0 && s.lives >= 0, "颜色、目标或生命值无效");
+        require(s.zoom >= 1 && s.zoom <= 4 && finiteValue(s.camX) && finiteValue(s.camY), "摄像机参数无效");
+        checkLink(s.onWin);
+        checkLink(s.onLose);
+        require(s.entities.size() <= maxEntities && s.entities.size() <= left, "场景或项目的实体过多");
+        left -= s.entities.size();
+        std::set<int> ids;
+        for (auto& e : s.entities) {
+            require(validId(e.id) && ids.insert(e.id).second, "实体 ID 无效或重复");
+            require(!e.prefab || prefabs.contains(e.prefab), "预制体不存在 " + std::to_string(e.prefab));
+            checkEntity(e);
+        }
+    };
+    checkScene(p);
+    for (auto& s : p.scenes) checkScene(s);
 }
 
-// Version 1 uses fixed-width little-endian words and length-prefixed UTF-8.
-// The asset manifest is independent of the file contents to permit live edits.
+// Both versions use little-endian words and length-prefixed UTF-8. In v2
+// canvas and assets are shared. The first scene is the editor selection,
+// independent from the entry ID used to start a game.
 struct Writer {
     std::string data;
     void word(unsigned x) {
@@ -318,22 +372,18 @@ struct Reader {
         return take(n);
     }
     std::string text() { return std::string(blob(65536)); }
-    void header(View magic) {
+    unsigned header(View magic) {
         require(take(magic.size()) == magic, "无法识别 Fuya 文件");
-        require(word() == version, "不支持此 Fuya 文件版本");
+        const auto number = word();
+        require(number >= 1 && number <= version, "不支持此 Fuya 文件版本");
+        return number;
     }
     void end() const { require(rest.empty(), "项目包含多余数据"); }
 };
 
-std::string encode(const Project& p) {
-    validate(p);
-    Writer out{"FUYA"};
-    out.word(version);
-    out.blob(p.title); out.word(p.background);
-    out.word(p.width); out.word(p.height); out.word(p.goal); out.word(p.lives);
-    out.word(p.stars); out.word(p.hud);
-    out.word(static_cast<unsigned>(p.entities.size()));
-    for (auto& e : p.entities) {
+void writeEntities(Writer& out, const std::vector<Entity>& entities) {
+    out.word(static_cast<unsigned>(entities.size()));
+    for (auto& e : entities) {
         out.word(e.id); out.blob(e.name);
         out.real(e.x); out.real(e.y); out.real(e.w); out.real(e.h); out.real(e.angle);
         out.word(e.color); out.word(e.visible); out.word(static_cast<unsigned>(e.shape));
@@ -341,8 +391,35 @@ std::string encode(const Project& p) {
         out.word(e.body); out.word(e.collider); out.word(e.control);
         out.word(e.pickup); out.word(e.hazard); out.word(e.bounce);
         out.real(e.vx); out.real(e.vy); out.real(e.gravity); out.real(e.speed);
+        out.word(e.prefab); out.word(e.target); out.word(e.ui); out.word(e.resetRun);
+        out.word(static_cast<unsigned>(e.motion)); out.real(e.amount); out.real(e.period);
+        if (e.motion == Motion::Keys) {
+            out.word(static_cast<unsigned>(e.keys.size()));
+            for (const auto& key : e.keys) {
+                out.real(key.t); out.real(key.dx); out.real(key.dy); out.real(key.angle); out.real(key.scale);
+            }
+        }
         require(out.data.size() <= maxDocument, "项目文档超过 8 MiB");
     }
+}
+
+void writeScene(Writer& out, const Scene& s) {
+    out.word(s.sceneId); out.blob(s.sceneName);
+    out.word(s.background); out.word(s.goal); out.word(s.lives);
+    out.word(s.stars); out.word(s.hud); out.word(s.onWin); out.word(s.onLose);
+    out.real(s.zoom); out.real(s.camX); out.real(s.camY); out.word(s.follow); out.word(s.cinematic);
+    writeEntities(out, s.entities);
+}
+
+std::string encode(const Project& p) {
+    validate(p);
+    Writer out{"FUYA"};
+    out.word(version);
+    out.blob(p.title); out.word(p.width); out.word(p.height); out.word(p.entry);
+    writeEntities(out, p.prefabs);
+    out.word(static_cast<unsigned>(p.scenes.size() + 1));
+    writeScene(out, p);
+    for (auto& scene : p.scenes) writeScene(out, scene);
     out.word(static_cast<unsigned>(p.assets.size()));
     std::size_t total = 0;
     for (auto& a : p.assets) {
@@ -355,26 +432,66 @@ std::string encode(const Project& p) {
     return std::move(out.data);
 }
 
-Project decode(View bytes) {
-    Reader in{bytes};
-    in.header("FUYA");
-    Project p;
-    p.title = in.text(); p.background = in.word();
-    p.width = in.integer(); p.height = in.integer(); p.goal = in.integer(); p.lives = in.integer();
-    p.stars = in.flag(); p.hud = in.flag();
-    p.entities.resize(in.count(maxEntities));
-    for (auto& e : p.entities) {
+void readEntities(Reader& in, std::vector<Entity>& entities, unsigned limit, bool legacy = false) {
+    entities.resize(in.count(limit));
+    for (auto& e : entities) {
         e.id = in.integer(); e.name = in.text();
         e.x = in.real(); e.y = in.real(); e.w = in.real(); e.h = in.real(); e.angle = in.real();
-        e.color = in.word(); e.visible = in.flag(); e.shape = static_cast<Shape>(in.word());
+        e.color = in.word(); e.visible = in.flag();
+        e.shape = static_cast<Shape>(in.count(static_cast<unsigned>(legacy ? Shape::Spikes : Shape::Button)));
         e.text = in.text(); e.image = in.text(); e.script = in.text(); e.sound = in.text();
         e.body = in.flag(); e.collider = in.flag(); e.control = in.flag();
         e.pickup = in.flag(); e.hazard = in.flag(); e.bounce = in.flag();
         e.vx = in.real(); e.vy = in.real(); e.gravity = in.real(); e.speed = in.real();
+        if (legacy) continue;
+        e.prefab = in.integer(); e.target = in.integer(); e.ui = in.flag(); e.resetRun = in.flag();
+        e.motion = static_cast<Motion>(in.count(static_cast<unsigned>(Motion::Keys)));
+        e.amount = in.real(); e.period = in.real();
+        if (e.motion == Motion::Keys) {
+            e.keys.resize(in.count(maxKeys));
+            for (auto& key : e.keys) {
+                key.t = in.real(); key.dx = in.real(); key.dy = in.real();
+                key.angle = in.real(); key.scale = in.real();
+            }
+        }
+    }
+}
+
+void readScene(Reader& in, Scene& s, unsigned& left) {
+    s.sceneId = in.integer(); s.sceneName = in.text();
+    s.background = in.word(); s.goal = in.integer(); s.lives = in.integer();
+    s.stars = in.flag(); s.hud = in.flag(); s.onWin = in.integer(); s.onLose = in.integer();
+    s.zoom = in.real(); s.camX = in.real(); s.camY = in.real(); s.follow = in.flag(); s.cinematic = in.flag();
+    readEntities(in, s.entities, std::min(left, maxEntities));
+    left -= static_cast<unsigned>(s.entities.size());
+}
+
+Project decode(View bytes, unsigned packVersion = 0) {
+    Reader in{bytes};
+    const auto format = in.header("FUYA");
+    require(!packVersion || format == packVersion, "游戏包与项目版本不一致");
+    Project p;
+    p.title = in.text();
+    if (format == 1) {
+        // v0.3 had one implicit scene and no separate entry, camera or UI.
+        p.background = in.word();
+        p.width = in.integer(); p.height = in.integer(); p.goal = in.integer(); p.lives = in.integer();
+        p.stars = in.flag(); p.hud = in.flag();
+        p.camX = p.width * 0.5f; p.camY = p.height * 0.5f;
+        readEntities(in, p.entities, maxEntities, true);
+    } else {
+        p.width = in.integer(); p.height = in.integer(); p.entry = in.integer();
+        readEntities(in, p.prefabs, maxPrefabs);
+        const auto count = in.count(maxScenes);
+        require(count > 0, "项目必须包含至少一个场景");
+        auto left = maxTotal;
+        readScene(in, p, left);
+        p.scenes.resize(count - 1);
+        for (auto& scene : p.scenes) readScene(in, scene, left);
     }
     p.assets.resize(in.count(maxFiles));
     for (auto& a : p.assets) {
-        a.name = in.text(); a.kind = static_cast<Kind>(in.word());
+        a.name = in.text(); a.kind = static_cast<Kind>(in.count(static_cast<unsigned>(Kind::Lua)));
     }
     in.end();
     validate(p); // Validate all leaf names and references before touching assets/.
@@ -412,8 +529,8 @@ struct Mapping {
 
 Project unpack(View bytes) {
     Reader in{bytes};
-    in.header("FYPK");
-    auto next = decode(in.blob(maxDocument));
+    const auto format = in.header("FYPK");
+    auto next = decode(in.blob(maxDocument), format);
     fillAssets(next, [&](const Asset&, std::size_t limit) { return std::string(in.blob(limit)); });
     in.end();
     return next;
@@ -425,7 +542,7 @@ void checkPreviousBuild(const fs::path& file) {
         require(prior.handle != nullptr, "无法读取文件");
         unpack(resource(prior.handle));
     } catch (const std::runtime_error&) {
-        throw std::runtime_error("只能覆盖此前导出的同版本 Fuya 游戏，请另选文件名");
+        throw std::runtime_error("只能覆盖此前导出的兼容版本 Fuya 游戏，请另选文件名");
     }
 }
 

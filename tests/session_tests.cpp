@@ -21,12 +21,14 @@ struct Workspace {
     fs::path blank = root / L"空白项目" / L"航行测试.fuya";
     fs::path sample = root / "sample" / "sample.fuya";
 
+    fs::path multi=root/"multi"/"multi.fuya";
+    fs::path campaign=root/"campaign"/"start.fuya";
     Workspace() { check(fs::create_directory(root), "workspace collision"); }
     ~Workspace() {
         std::error_code ec;
-        for (const auto& file : {blank, sample}) {
+        for (const auto& file : {blank, sample, multi, campaign}) {
             const auto assets = file.parent_path() / "assets";
-            for (const auto* name : {"motion.lua", "pickup.wav", "orbit.lua"}) fs::remove(assets / name, ec);
+            for (const auto* name : {"motion.lua", "pickup.wav", "orbit.lua", "fly.lua"}) fs::remove(assets / name, ec);
             fs::remove(assets, ec);
             fs::remove(file, ec);
             fs::remove(file.parent_path(), ec);
@@ -183,6 +185,77 @@ void testSample(const fs::path& file) {
     check(sample.play() && sample.game.world().score == 0 && sample.game.world().time == 0,
           "clean replay");
 }
+void testAuthoring(const fs::path& file) {
+    Session s;
+    check(s.fresh(file), "new 0.4 project");
+    s.create(Shape::Button);
+    const int button=s.selection;
+    check(s.addScene("板块二") && s.project.sceneId==2, "add scene");
+    s.create(Shape::Star);
+    s.selected()->motion=Motion::Bob;
+    check(s.makePrefab("金币"),"make prefab");
+    check(s.addScene("板块三"),"third");
+    check(s.placePrefab(1),"place in another scene");
+    s.move({34,0});
+    s.selected()->amount=22;
+    check(s.syncPrefab() && s.project.scene(2)->entities.front().amount==22,"propagate");
+    s.selected()->amount=17;
+    check(s.syncPrefab(true) && s.selected()->amount==22 && s.selected()->x==514, "revert, preserving placement");
+    check(s.removePrefab(1)&&s.selected()->prefab==0,"detach all");
+    s.undo();
+    check(s.selected()->prefab==1&&s.project.prefabs.size()==1,"undo library removal");
+    check(s.selectScene(1),"menu");
+    s.project.find(button)->target=2;
+    check(s.selectScene(2)&&!s.removeScene(),"prevent dangling link");
+    s.project.zoom=1.85f;s.project.follow=true;s.project.onWin=3;
+    s.selection=s.project.entities.front().id;
+    s.selected()->motion=Motion::Keys;
+    check(s.keyframe({0}) && s.keyframe({1,60,70,360,1.5f}) && s.keyframe({.5f,20,40,120,1.25f}),"record keys");
+    check(s.save()&&s.open(file),"restore all scenes");
+    auto k=pose(*s.selected(),1.5f);
+    check(k.x==520&&k.y==325&&k.angle==240&&k.w==41*1.375f,"interpolate keys after reopen");
+    check(!s.keyframe({.25f,0,0,0,-.5f}),"reject invalid scale");
+    check(s.project.sceneId==2 && s.project.zoom==1.85f && s.project.onWin==3,"editor state");
+    check(s.play() && s.game.world().sceneId==1,"entry");
+    Pad p;p.click=true;p.mx=480;p.my=270;
+    check(s.step(p)&&s.game.world().sceneId==2,"menu click");
+    s.stop();
+    check(s.selectScene(3)&&s.play(true)&&s.game.world().sceneId==3,"play here");
+    s.stop();
+    Entity actor;actor.control=true;actor.x=800;actor.y=80;
+    auto center=cameraCenter(*s.project.scene(2),960,540,{actor});
+    const Vec2 a{242,89};
+    check(center.x>680&&center.y>140&&length(toWorld(toScreen(a,center,1.85f,960,540),center,1.85f,960,540)-a)<.01f,"camera mapping");
+    check(pose(s.project.entities.front(),.5f).y==292,"pose sampling");
+}
+
+void testCampaign(const fs::path& file) {
+    Session s;
+    check(s.adventure(file)&&s.open(file)&&s.play(),"start five-scene game");
+    auto scene=[&](){return s.game.world().sceneId;};
+    auto input=[&](Pad key,int steps,int expected) {
+        for(int i=0;i<steps&&scene()!=expected;++i) check(s.step(key)&&!s.failed,"step campaign");
+        check(scene()==expected,"level transition");
+    };
+    input({.action=true},5,2);
+    input({.right=true},400,3);
+    for(int i=0;i<120;++i) s.step({.left=true});
+    for(int i=0;i<156;++i) s.step({.up=true});
+    input({.right=true},315,4);
+    check(s.game.world().totalScore==6&&s.game.world().totalTime>2.9f,"final tally");
+    const float time=s.game.world().totalTime;
+    s.step({});
+    check(s.game.world().totalTime==time,"frozen time");
+    input({.click=true,.mx=377,.my=399},3,1);
+    s.step({});
+    input({.action=true},3,2);
+    check(s.game.world().totalScore==0,"reset score");
+    for(int i=0;i<80;++i)s.step({.up=true});
+    input({},200,5);
+    s.step({});
+    input({.action=true},3,2);
+    check(s.game.world().lives==2&&s.game.world().totalScore==0,"retry after loss");
+}
 } // namespace
 
 int main() {
@@ -191,6 +264,8 @@ int main() {
         testEditing(files.blank);
         testPreview(files.blank);
         testSample(files.sample);
+        testAuthoring(files.multi);
+        testCampaign(files.campaign);
         std::cout << "Session tests passed: editing, persistence, live Lua and sample victory\n";
     } catch (const std::exception& error) {
         std::cerr << "Session test failed: " << error.what() << '\n';

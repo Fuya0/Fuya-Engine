@@ -20,7 +20,7 @@ std::string utf8(std::wstring_view s) {
     return t;
 }
 std::wstring kindName(Shape s) {
-    static constexpr const wchar_t* names[]={L"方块",L"圆球",L"星星",L"飞船",L"文字",L"图片",L"宝石",L"刺球"};
+    static constexpr const wchar_t* names[]={L"方块",L"圆球",L"星星",L"飞船",L"文字",L"图片",L"宝石",L"刺球",L"面板",L"按钮"};
     return names[int(s)];
 }
 std::string readScript(const fs::path& path) {
@@ -73,7 +73,7 @@ std::string blip() {
 bool Session::say(std::wstring s,bool error) {message=std::move(s);failed=error;return !error;}
 Snapshot Session::snapshot() const {
     const auto& p=project;
-    return {p.title,p.background,p.goal,p.lives,selection,p.stars,p.hud,p.entities};
+    return {p.title,p,selection,p.entry,p.scenes,p.prefabs};
 }
 void Session::mark() {
     past_.push_back(snapshot());
@@ -88,9 +88,9 @@ void Session::undo(bool redo) {
     if(from.empty()) return;
     (redo?past_:future_).push_back(snapshot());
     auto& state=from.back();
-    project.entities=std::move(state.entities);
-    project.title=state.title;project.background=state.color;project.goal=state.goal;
-    project.lives=state.lives;project.stars=state.stars;project.hud=state.hud;
+    static_cast<Scene&>(project)=std::move(state.active);
+    project.title=std::move(state.title);project.entry=state.entry;
+    project.scenes=std::move(state.scenes);project.prefabs=std::move(state.prefabs);
     selection=state.selection;
     from.pop_back();
     dirty=true;
@@ -113,6 +113,8 @@ void Session::create(Shape shape) {
     if(shape==Shape::Spikes){e.collider=e.hazard=true;e.color=0xff5868;e.w=e.h=52;}
     if(shape==Shape::Label){e.text="Hello Fuya";e.color=0xf5f8ff;e.w=245;e.h=38;}
     if(shape==Shape::Sprite){e.color=0xffffff;e.w=e.h=96;}
+    if(shape==Shape::Panel){e.ui=true;e.w=260;e.h=140;e.color=0x162645;}
+    if(shape==Shape::Button){e.ui=true;e.text="开始游戏";e.color=0x78f3db;e.w=206;e.h=56;}
     selection=e.id;
     project.entities.push_back(std::move(e));
     say(L"已添加"+kindName(shape)+L"  ·  拖动位置，拖右下角调整尺寸");
@@ -159,9 +161,11 @@ void Session::bind(std::string_view name) {
 bool Session::removeResource(std::size_t i) {
     if(running || i>=project.assets.size()) return false;
     const auto name=project.assets[i].name;
-    for(auto& e:project.entities)
-        if(e.script==name||e.image==name||e.sound==name)
-            return say(L"资源已绑定到 "+wide(e.name)+L"，请先解除绑定",true);
+    auto uses=[&](const auto& list){return std::any_of(list.begin(),list.end(),[&](const Entity& e){
+        return e.script==name||e.image==name||e.sound==name;});};
+    if(uses(project.entities)||uses(project.prefabs)||std::any_of(project.scenes.begin(),project.scenes.end(),
+       [&](const auto& scene){return uses(scene.entities);}))
+        return say(L"此资源在场景或预制体中仍有引用，请先解除绑定",true);
     project.assets.erase(project.assets.begin()+i);
     // Restoring old objects must never resurrect a dangling asset reference.
     past_.clear();future_.clear();++assetRevision;dirty=true;
@@ -205,7 +209,7 @@ bool Session::fresh(const fs::path& file,bool makeSample) {
     fs::create_directories(file.parent_path(),ec);
     if(ec) return say(L"无法创建项目目录",true);
     Session fresh;
-    fresh.project.title=utf8(file.stem().wstring());
+    fresh.project.title=utf8(file.stem().wstring());fresh.project.sceneName="场景 1";
     if(makeSample) fresh.sample();
     std::string err;
     if(!saveProject(fresh.project,file,err)) return say(wide(err),true);
@@ -274,7 +278,8 @@ void Session::watch() {
 bool Session::build(const fs::path& player) {
     watch();
     std::string err;
-    if(project.entities.empty()) return say(L"请先添加一个对象",true);
+    const auto* first=project.scene(project.entry);
+    if(!first||first->entities.empty()) return say(L"请在入口场景添加对象",true);
     Game probe;
     if(!probe.start(project,err)) return say(wide(err),true);
     if(!save()) return false;
@@ -283,12 +288,12 @@ bool Session::build(const fs::path& player) {
     exported=target;
     return say(L"已导出单文件游戏  "+target.wstring());
 }
-bool Session::play() {
+bool Session::play(bool fromCurrent) {
     watch();
     std::string error;
-    if(!game.start(project,error)) return say(wide(error),true);
+    if(!game.start(project,error,fromCurrent)) return say(wide(error),true);
     running=true;paused=false;
-    return say(L"试玩中  ·  方向键 / WASD 移动    R 重来    Esc 停止    脚本可热更新");
+    return say(L"试玩中  ·  回车确认    方向键 / WASD 移动    R 重来    Esc 停止    Lua 热更新");
 }
 void Session::stop() {
     running=paused=false;
@@ -327,5 +332,227 @@ void Session::sample() {
         e.x=p.x;e.y=p.y;e.name="巡逻刺球 0"+std::to_string(++i);e.script="orbit.lua";
     }
     selection=1;
+}
+
+std::vector<const Scene*> Session::orderedScenes() const {
+    std::vector<const Scene*> list{&project};
+    for(auto& scene:project.scenes) list.push_back(&scene);
+    std::sort(list.begin(),list.end(),[](auto a,auto b){return a->sceneId<b->sceneId;});
+    return list;
+}
+
+bool Session::selectScene(int id) {
+    if(running||!project.activate(id)) return false;
+    selection=0;
+    return say(L"正在编辑  "+wide(project.sceneName)+L"    F6 从当前场景试玩    F5 从入口开始");
+}
+
+bool Session::addScene(std::string name,bool copy) {
+    if(running||name.empty()||project.scenes.size()>=63) return say(L"名称不能为空，每个项目最多 64 个场景",true);
+    int id=1;
+    for(const Scene* scene:orderedScenes()) {
+        if(scene->sceneName==name) return say(L"请换一个不重复的场景名",true);
+        if(scene->sceneId>=id && scene->sceneId<2147483646) id=scene->sceneId+1;
+    }
+    if(project.scene(id)) {id=1;while(project.scene(id))++id;}
+    mark();
+    Scene fresh;
+    if(copy) fresh=static_cast<const Scene&>(project);
+    fresh.sceneId=id;fresh.sceneName=std::move(name);
+    project.scenes.push_back(std::move(fresh));
+    return selectScene(id);
+}
+
+bool Session::removeScene() {
+    if(running||project.scenes.empty()) return say(L"至少保留一个场景",true);
+    const int id=project.sceneId;
+    const auto refers=[&](const auto& list){return std::any_of(list.begin(),list.end(),[&](auto& e){return e.target==id;});};
+    if(project.entry==id) return say(L"请先将其他场景设为入口",true);
+    if(refers(project.prefabs))return say(L"预制体还引用了此场景，请先修改跳转",true);
+    for(auto& scene:project.scenes)
+        if(scene.onWin==id||scene.onLose==id||refers(scene.entities))
+            return say(L"请先移除「"+wide(scene.sceneName)+L"」中的场景跳转",true);
+    mark();
+    project.activate(project.entry);
+    std::erase_if(project.scenes,[&](auto& sc){return sc.sceneId==id;});
+    selection=0;
+    return say(L"已移除场景，可按 Ctrl+Z 撤销");
+}
+bool Session::makePrefab(std::string name) {
+    auto* source=selected();
+    if(running||!source) return say(L"请先选择要复用的场景对象",true);
+    auto& lib=project.prefabs;
+    if(name.empty()||lib.size()>=512) return say(L"名称不能为空，每个项目最多 512 个预制体",true);
+    int id=1;
+    for(auto& v:lib) if(v.name==name) return say(L"预制体名称已存在",true);
+    while(std::any_of(lib.begin(),lib.end(),[&](auto& v){return v.id==id;}))++id;
+    mark();
+    Entity model=*source;
+    model.id=id;model.prefab=0;model.name=std::move(name);
+    lib.push_back(std::move(model));
+    source->prefab=id;
+    return say(L"已创建预制体，点击下方卡片可在任意场景放置实例");
+}
+bool Session::placePrefab(int id) {
+    if(running) return false;
+    for(auto& v:project.prefabs) if(v.id==id) {
+        mark();
+        Entity item=v;item.id=nextId();item.prefab=id;
+        item.name+=" "+std::to_string(item.id);
+        item.x=project.width*.5f;item.y=project.height*.5f;
+        selection=item.id;
+        project.entities.push_back(std::move(item));
+        return say(L"已放置实例，可以单独移动或改名");
+    }
+    return say(L"未找到预制体",true);
+}
+
+bool Session::syncPrefab(bool revert) {
+    auto* source=selected();
+    if(running||!source||!source->prefab)return say(L"请先选中一个预制体实例",true);
+    for(auto& v:project.prefabs) if(v.id==source->prefab) {
+        mark();
+        auto apply=[&](Entity& to) {
+            if(to.prefab!=v.id)return;
+            Entity next=v;
+            next.prefab=to.prefab;next.name=to.name;next.id=to.id;
+            next.x=to.x;next.y=to.y;next.angle=to.angle;next.visible=to.visible;
+            to=std::move(next);
+        };
+        if(revert){apply(*source);return say(L"已还原当前实例的组件");}
+        auto next=*source;next.name=v.name;next.id=v.id;next.prefab=0;v=std::move(next);
+        for(auto& e:project.entities) apply(e);
+        for(auto& scene:project.scenes) for(auto& e:scene.entities)apply(e);
+        return say(L"已同步至全部场景，保留实例的位置、朝向、可见性和名称");
+    }
+    return say(L"预制体不存在",true);
+}
+bool Session::removePrefab(int id) {
+    auto& lib=project.prefabs;
+    if(running||std::none_of(lib.begin(),lib.end(),[&](auto& v){return v.id==id;}))return false;
+    mark();
+    std::erase_if(lib,[&](auto& v){return v.id==id;});
+    for(auto& e:project.entities) if(e.prefab==id)e.prefab=0;
+    for(auto& scene:project.scenes) for(auto& e:scene.entities) if(e.prefab==id)e.prefab=0;
+    return say(L"已移除模板，原实例已保留为普通对象");
+}
+
+bool Session::keyframe(Keyframe value,bool erase,bool record) {
+    auto e=selected();
+    if(running||!e||e->motion!=Motion::Keys)return false;
+    if(!(value.t>=0&&value.t<=1&&std::abs(value.dx)<=65535&&std::abs(value.dy)<=65535&&
+         std::abs(value.angle)<=3600&&value.scale>=.05f&&value.scale<=10))
+        return say(L"位移最多 65535，旋转最多 ±3600°，缩放范围 0.05–10",true);
+    auto& keys=e->keys;
+    auto it=std::find_if(keys.begin(),keys.end(),[&](auto& k){return std::abs(k.t-value.t)<.0001f;});
+    if(erase&&it==keys.end())return say(L"请先在时间轴上选中一个关键帧",true);
+    if(!erase&&it==keys.end()&&keys.size()>=64)return say(L"每个轨道最多 64 个关键帧",true);
+    if(record)mark();
+    if(erase)keys.erase(it);
+    else if(it!=keys.end()){value.t=it->t;*it=value;}
+    else keys.insert(std::lower_bound(keys.begin(),keys.end(),value.t,
+        [](auto& k,float t){return k.t<t;}),value);
+    return say(erase?L"已删除当前帧":L"已写入关键帧，拖动时间轴可预览");
+}
+
+// A normal, editable project. The runtime has no knowledge of the story,
+// route, victory rules or any of the art and control positions below.
+bool Session::adventure(const fs::path& file) {
+    if(fs::exists(file))return say(L"项目已存在，请换一个名称",true);
+    Project p;
+    p.title=utf8(file.stem().wstring());p.sceneName="开始菜单";
+    p.assets.push_back({"pickup.wav",Kind::Audio,blip()});
+    p.assets.push_back({"fly.lua",Kind::Lua,
+        "-- 飞船随航向转动。在试玩中保存即可看到变化。\n"
+        "function update(self, dt)\n"
+        "    if key('right') then self.angle = 90\n"
+        "    elseif key('left') then self.angle = -90\n"
+        "    elseif key('up') then self.angle = 0\n"
+        "    elseif key('down') then self.angle = 180 end\n"
+        "end\n"});
+    auto object=[](Scene& sc,Shape shape,std::string name,float x,float y,float w,float h,
+                   unsigned tint,std::string caption="")->Entity&{
+        const int id=int(sc.entities.size())+1;
+        auto& e=sc.entities.emplace_back();
+        e.id=id;e.name=std::move(name);e.x=x;e.y=y;e.w=w;e.h=h;e.shape=shape;e.color=tint;
+        e.ui=shape==Shape::Label||shape==Shape::Button||shape==Shape::Panel;
+        e.text=std::move(caption);return e;
+    };
+    const auto backdrop=[](Scene& sc){sc.cinematic=sc.stars=true;sc.background=0x10152f;sc.lives=0;};
+    const auto cover=[&](Scene& sc) {
+        backdrop(sc);
+        auto& ship=object(sc,Shape::Ship,"信使号",688,265,157,181,0x65ffdf);
+        ship.angle=26;ship.motion=Motion::Bob;ship.amount=9;ship.period=4;
+        auto& spark=object(sc,Shape::Star,"引航星",807,133,35,35,0xffd688);
+        spark.motion=Motion::Keys;spark.period=5;
+        spark.keys={{0,0,0,0,1},{.28f,38,-27,50,.72f},{.61f,3,-50,112,1.08f},
+                    {.82f,-32,-19,162,.87f},{1,0,0,216,1}};
+    };
+    auto start=[&](Scene& sc,std::string title,float x,float y,int dest,bool secondary=false) {
+        auto& b=object(sc,Shape::Button,title,x,y,secondary?149.f:199.f,55,
+                       secondary?0x233653:0x78f3db,title);
+        b.target=dest;b.resetRun=true;
+    };
+    cover(p);
+    object(p,Shape::Panel,"航线徽标",185,97,193,31,0x173553,"S T A R T I D E    /    0 1");
+    object(p,Shape::Label,"游戏标题",232,182,325,100,0xf5faff,"星潮信使");
+    object(p,Shape::Label,"任务说明",245,260,347,32,0xcddefb,"穿越两片星云，收集六枚星核");
+    start(p,"开始航行",185,348,2);
+    object(p,Shape::Label,"操作提示",227,447,305,25,0x9eb5d4,"WASD  /  方向键移动     ·     回车启航");
+    // Each instance is persisted, including local placement and name.
+    Entity pilot;pilot.shape=Shape::Ship;pilot.id=1;pilot.name="信使号";
+    pilot.control=pilot.collider=true;pilot.script="fly.lua";pilot.w=44;pilot.h=51;pilot.speed=235;
+    Entity gem;gem.shape=Shape::Gem;gem.id=2;gem.name="星核";gem.w=gem.h=32;gem.color=0xffce67;
+    gem.pickup=gem.collider=true;gem.sound="pickup.wav";gem.motion=Motion::Pulse;gem.amount=11;gem.period=1.6f;
+    Entity mine;mine.shape=Shape::Spikes;mine.id=3;mine.name="脉冲雷";mine.color=0xff526d;
+    mine.w=mine.h=42;mine.collider=mine.hazard=true;mine.motion=Motion::Spin;mine.amount=360;mine.period=4;
+    p.prefabs={pilot,gem,mine};
+    for(int id:{2,3}) {
+        auto& level=p.scenes.emplace_back();
+        const bool first=id==2;
+        backdrop(level);level.sceneId=id;level.sceneName=first?"蓝湾航道":"暮光跃迁";
+        level.hud=true;level.background=first?0x091a33:0x211332;
+        level.goal=3;level.lives=2;level.onWin=first?3:4;level.onLose=5;
+        level.follow=true;level.zoom=first?1.22f:1.16f;
+        auto place=[&](int model,float x,float y)->Entity&{
+            auto& e=level.entities.emplace_back(p.prefabs[model-1]);
+            e.id=int(level.entities.size());e.x=x;e.y=y;e.prefab=model;
+            if(model!=1)e.name+=" "+std::to_string(e.id-1);
+            return e;
+        };
+        if(first) {
+            place(1,115,270).angle=90;
+            for(float x:{264.f,526.f,852.f})place(2,x,270);
+            for(auto [x,y]:{Vec2{115,105},{300,380},{412,166},{574,101},{698,375},{821,156},{157,451}})place(3,x,y);
+            auto& a=place(3,390,336);a.motion=Motion::Bob;a.amount=79;a.period=3.8f;
+            auto& b=place(3,707,180);b.motion=Motion::Bob;b.amount=114;b.period=3.6f;
+        } else {
+            place(1,480,472);
+            place(2,245,450);place(2,245,167);place(2,720,167);
+            for(auto [x,y]:{Vec2{137,253},{320,357},{352,232},{663,386},{675,258},{545,104},{813,187}})place(3,x,y);
+            auto& a=place(3,365,305);a.motion=Motion::Slide;a.amount=137;a.period=4.8f;
+            auto& b=place(3,552,257);b.motion=Motion::Bob;b.amount=123;b.period=3.6f;
+        }
+        object(level,Shape::Panel,"关卡名称",480,32,225,35,0x152640,
+               first?"01   /   蓝湾航道":"02   /   暮光跃迁");
+        object(level,Shape::Panel,"导航提示",480,508,328,34,0x152640,
+               first?"向右收集星核    ·    避开红色脉冲雷":"先向左绕过雷区    ·    收集三枚星核");
+    }
+    for(int id:{4,5}) {
+        auto& result=p.scenes.emplace_back();const bool won=id==4;
+        result.sceneId=id;result.sceneName=won?"胜利结算":"失败结算";
+        cover(result);
+        object(result,Shape::Panel,"任务状态",178,90,189,33,0x173553,won?"MISSION   CLEAR":"SIGNAL   LOST");
+        object(result,Shape::Label,"结算标题",229,171,321,91,won?0x88ffdb:0xff93a5,won?"投递成功":"航行中断");
+        object(result,Shape::Label,"累计星核",207,257,260,40,0xffda8b,"已收集   {score}  /  6   星核");
+        object(result,Shape::Label,"累计用时",215,306,262,32,0xd2e4ff,"本次航行用时  {time} 秒");
+        start(result,won?"再次启航":"重新挑战",186,399,2);
+        start(result,"返回菜单",377,399,1,true);
+    }
+    std::string err;
+    std::error_code ec;fs::create_directories(file.parent_path(),ec);
+    if(ec||!saveProject(p,file,err))return say(L"示例保存失败  "+wide(err),true);
+    project=std::move(p);initDocument(file);selection=0;
+    return say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   在下方选择场景、预制体、资源和动画");
 }
 } // namespace studio

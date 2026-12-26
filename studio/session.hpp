@@ -12,10 +12,10 @@ std::wstring kindName(Shape);
 std::string readScript(const fs::path&);
 struct Snapshot {
     std::string title;
-    unsigned color;
-    int goal,lives,selection;
-    bool stars,hud;
-    std::vector<Entity> entities;
+    Scene active;
+    int selection,entry;
+    std::vector<Scene> scenes;
+    std::vector<Entity> prefabs;
 };
 
 class Session {
@@ -47,7 +47,17 @@ public:
     bool open(const fs::path& path);
     bool fresh(const fs::path& path,bool sample=false);
     bool build(const fs::path& player);
-    bool play();
+    bool adventure(const fs::path& path);
+    bool play(bool fromCurrent=false);
+    bool selectScene(int id);
+    bool addScene(std::string name,bool copy=false);
+    bool removeScene();
+    std::vector<const Scene*> orderedScenes() const;
+    bool makePrefab(std::string name);
+    bool placePrefab(int id);
+    bool syncPrefab(bool revert=false);
+    bool removePrefab(int id);
+    bool keyframe(Keyframe value,bool erase=false,bool record=true);
     void stop();
     bool step(const Pad& input);
 private:

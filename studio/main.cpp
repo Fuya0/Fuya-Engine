@@ -36,17 +36,17 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
             SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
             return 0;
         }
-        case WM_KILLFOCUS:a->pad={};a->drag=false;return 0;
+        case WM_KILLFOCUS:a->pad={};a->clickPending=a->actionPending=a->scrub=a->drag=false;return 0;
         case WM_MOUSEMOVE:a->move(point());return 0;
         case WM_MOUSEWHEEL:a->wheel(GET_WHEEL_DELTA_WPARAM(w)/WHEEL_DELTA);return 0;
         case WM_LBUTTONDOWN:case WM_LBUTTONDBLCLK:
             a->click(point(),msg==WM_LBUTTONDBLCLK);
-            if(a->drag||a->pad.click)SetCapture(h);
+            if(a->drag||a->scrub||a->pad.click)SetCapture(h);
             a->stale=true;return 0;
         case WM_LBUTTONUP:
             if(GetCapture()==h)ReleaseCapture();
             [[fallthrough]];
-        case WM_CAPTURECHANGED:a->drag=false;a->pad.click=false;return 0;
+        case WM_CAPTURECHANGED:a->scrub=a->drag=false;a->pad.click=false;return 0;
         case WM_KEYDOWN:case WM_KEYUP:a->key(unsigned(w),msg==WM_KEYDOWN,(l&(1LL<<30))!=0);return 0;
         }
     } catch(const std::exception& e){a->s.say(wide(e.what()),true);a->stale=true;}
@@ -55,7 +55,7 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
 
 bool launch(App& a,const fs::path& file) {
     WNDCLASSW wc{};
-    wc.lpfnWndProc=procedure;wc.lpszClassName=L"FuyaStudio03";
+    wc.lpfnWndProc=procedure;wc.lpszClassName=L"FuyaStudio04";
     wc.style=CS_DBLCLKS;wc.hInstance=GetModuleHandleW(nullptr);
     wc.hIcon=LoadIconW(wc.hInstance,MAKEINTRESOURCEW(1));
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
@@ -65,7 +65,7 @@ bool launch(App& a,const fs::path& file) {
     RECT r{0,0,LONG(W*scale),LONG(H*scale)};
     AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
     const int width=r.right-r.left,height=r.bottom-r.top;
-    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.3   /   场景编辑器",WS_OVERLAPPEDWINDOW,
+    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 0.4   /   场景编辑器",WS_OVERLAPPEDWINDOW,
         (desktop.right+desktop.left-width)/2,(desktop.top+desktop.bottom-height)/2,width,height,
         nullptr,nullptr,wc.hInstance,&a);
     if(!a.window)throw std::runtime_error("Cannot create editor window");
@@ -76,14 +76,18 @@ bool launch(App& a,const fs::path& file) {
     }
 
     fs::create_directories(a.projects);
-    auto doc=file.empty()?a.projects/L"星海拾光"/L"星海拾光.fuya":file;
-    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.fresh(doc,true):a.s.open(doc);
+    auto doc=file.empty()?a.projects/L"星潮信使"/L"星潮信使.fuya":file;
+    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.adventure(doc):a.s.open(doc);
     if(!loaded) {
         MessageBoxW(a.window,a.s.message.c_str(),L"项目打开失败",MB_ICONWARNING);
         auto scratch=a.projects/(L"空白项目-"+std::to_wstring(GetTickCount64()))/L"空白项目.fuya";
         if(!a.s.fresh(scratch))return false;
     }
-    if(file.empty()&&loaded)a.s.say(L"按 F5 试玩，用方向键收集 5 颗星核。点击「新建」可从空白项目开始。");
+    if(file.empty()&&loaded) {
+        a.s.selection=0;
+        a.s.selectScene(a.s.project.entry);
+        a.s.say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   在下方选择场景、预制体、资源和动画");
+    }
     a.refresh();a.paint();
     ShowWindow(a.window,SW_SHOWNORMAL);UpdateWindow(a.window);
     auto before=std::chrono::steady_clock::now();
@@ -108,6 +112,10 @@ bool launch(App& a,const fs::path& file) {
         }
         bool live=a.s.running&&!a.s.paused&&!IsIconic(a.window);
         if(live!=lastRun){clock.reset();lastRun=live;}
+        if(a.preview&&!live&&!IsIconic(a.window)&&a.s.selected()){
+            a.previewAt=std::fmod(a.previewAt+float(elapsed),a.s.selected()->period);
+            a.stale=true;
+        }
         if(live) clock.advance(elapsed,[&](float){a.tick();});
         if(a.frameTime>.5) {
             a.fps=int(a.frames/a.frameTime+.5);a.frameTime=0;a.frames=0;
@@ -170,12 +178,47 @@ void App::smoke(const fs::path& dir) {
     press(Op::Export);
     require(!s.exported.empty()&&fs::exists(s.exported),"export blank game");
     fs::copy_file(s.exported,dir/L"FromBlank.exe",fs::copy_options::overwrite_existing);
+    // Build a second scene through the actual scene strip, create a
+    // template, instantiate it across scenes and exercise the timeline.
+    press(Op::Select,2);
+    press(Op::Tab,Prefabs);press(Op::MakePrefab);
+    require(s.project.prefabs.size()==1,"save template");
+    press(Op::Tab,Scenes);press(Op::AddScene);
+    require(s.project.sceneId==2&&s.project.entities.empty(),"create scene");
+    press(Op::Tab,Prefabs);press(Op::PlacePrefab,1);
+    require(s.selected()&&s.selected()->prefab==1,"place template");
+    press(Op::Tab,Timeline);press(Op::MotionType,int(Motion::Bob));press(Op::Seek);
+    require(previewAt>.8f && previewAt<1.2f,"scrub timeline");
+    press(Op::MotionType,int(Motion::Keys));press(Op::Seek);
+    travel({480,270},{572,338});
+    require(s.selected()->keys.size()==3&&std::abs(pose(*s.selected(),1).x-572)<2,"record motion");
+    press(Op::KeyValue,5);
+    require(s.selected()->keys.size()==2,"delete key");
+    press(Op::Undo);
+    require(s.selected()->keys.size()==3,"undo key removal");
+    press(Op::MotionType,int(Motion::Bob));
+    press(Op::Rewind);press(Op::Tab,Prefabs);press(Op::SyncPrefab);
+    require(s.project.scene(1)->entities[1].motion==Motion::Bob,"cross-scene update");
+    press(Op::Create,int(Shape::Button));
+    press(Op::Tab,Scenes);press(Op::AddScene);
+    press(Op::Create,int(Shape::Label));
+    press(Op::SceneSelect,2);press(Op::Select,2);
+    press(Op::Destination,2);press(Op::Toggle,ResetScore);
+    press(Op::Camera,1);press(Op::Toggle,Follow);
+    press(Op::Save);
+    require(s.open(blank)&&s.project.sceneId==2&&s.project.follow&&s.project.entities[1].target==3,"restore links");
+    press(Op::PlayHere);
+    require(s.game.world().sceneId==2,"preview just this scene");
+    travel({480,270},{480,270});tick();
+    require(s.game.world().sceneId==3,"dispatch a brief button click");
+    press(Op::Stop);press(Op::Camera,0);
     const auto sample=sandbox/L"星海拾光"/L"星海拾光.fuya";
     require(s.fresh(sample,true),"create sample");
     refresh();
     press(Op::Play);
     for(int i=0;i<12;++i)tick();
     const auto time=s.game.world().time;
+    press(Op::Tab,Resources);
     press(Op::PickAsset,1);
     press(Op::EditScript,-2);
     require(testEdit(L"function update(self,dt) self.angle=121 end"),"reload in script window");
@@ -194,7 +237,36 @@ void App::smoke(const fs::path& dir) {
     press(Op::Export);
     require(!s.exported.empty()&&fs::exists(s.exported),"standalone sample");
     fs::copy_file(s.exported,dir/L"StarRun.exe",fs::copy_options::overwrite_existing);
-    mouse={-1,-1};assetIndex=-1;s.exported.clear();s.say(L"按 F5 试玩，用方向键收集 5 颗星核。点击「新建」可从空白项目开始。");
+    const auto game=sandbox/L"星潮信使"/L"星潮信使.fuya";
+    require(s.adventure(game)&&s.open(game),"reopen campaign");
+    tab=Scenes;assetIndex=-1;refresh();
+    press(Op::SceneSelect,2);
+    press(Op::Camera,1);press(Op::Select,2);press(Op::Tab,Timeline);
+    paint(dir/L"animation.png");press(Op::Tab,Prefabs);paint(dir/L"prefabs.png");
+    press(Op::Tab,Scenes);press(Op::Camera,0);
+    press(Op::Play);
+    require(s.game.world().sceneId==1,"entry differs from currently edited scene");
+    travel({184,348},{104,195});tick();
+    require(s.game.world().sceneId==2,"menu start");
+    pad.right=true;
+    for(int i=0;i<405&&s.game.world().sceneId==2;++i)tick();
+    require(s.game.world().sceneId==3,"first goal");
+    pad={};pad.left=true;
+    for(int i=0;i<120;++i)tick();
+    pad={};pad.up=true;
+    for(int i=0;i<156;++i)tick();
+    pad={};pad.right=true;
+    for(int i=0;i<322&&s.game.world().sceneId==3;++i)tick();
+    require(s.game.world().sceneId==4&&s.game.world().totalScore==6,"results");
+    paint(dir/L"campaign-win.png");
+    press(Op::Stop);
+    require(s.project.sceneId==2,"restore edited scene");
+    press(Op::SceneSelect,1);press(Op::Select,2);press(Op::Tab,Timeline);
+    press(Op::Seek);paint(dir/L"keyframes.png");
+    press(Op::Tab,Scenes);press(Op::SceneSelect,1);press(Op::Export);
+    require(!s.exported.empty()&&fs::exists(s.exported),"export full campaign");
+    fs::copy_file(s.exported,dir/L"Startide.exe",fs::copy_options::overwrite_existing);
+    mouse={-1,-1};assetIndex=-1;s.exported.clear();s.say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   在下方选择场景、预制体、资源和动画");
     paint(dir/L"studio.png");
 }
 } // namespace studio
