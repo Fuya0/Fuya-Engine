@@ -206,6 +206,38 @@ void App::smokeHighlands(const fs::path& dir){
     s.game.tick(.02f,{});
     check(s.game.world().entities.front().text=="已探索 1 个分区","authored Lua region counter");
     go(Op::Stop);
+    auto landscape=root/"Horizon"/"Horizon.fuya";
+    check(s.ruins(landscape,false,true,false,false,true)&&s.open(landscape),"create Horizon");
+    defaults();setup=0;selectedLayout=0;messages.clear();select3D(0);resetOrbit();draw(6);
+    auto& scene12=s.project.space;
+    check(scene12.post.enabled&&scene12.surfaces.size()==3&&scene12.find(1)->footing.enabled,"authoring tools");
+    check(s.project.asset("surface-3-orm.png")&&scene12.terrain.span==1024,"Horizon material tiles");
+    paint(dir/"world12.png");
+    auto masks=scene12.terrain.foliage;
+    sculpt=true;brush=6;brushSize=16;floraKind=1;floraPressure=13;sculptStroke=false;
+    check(brushTerrain({16,0,-38},.02f),"canopy paint");
+    sculptStroke=false;check(masks!=scene12.terrain.foliage,"brush layer");
+    library.focusLandscape=true;draw(6);paint(dir/"foliage12.png");
+    auto fill=scene12.terrain.foliage;
+    check(brushTerrain({16,0,-38},.02f,true),"clear vegetation");sculptStroke=false;
+    s.undo();check(scene12.terrain.foliage==fill,"single stroke undo");
+    s.undo();check(scene12.terrain.foliage==masks,"restore vegetation");
+    sculpt=false;brush=0;
+    auto& ranger=*scene12.find(1);
+    select3D(1);orbit.target=ranger.pos+V3{0,.18f,0};orbit.pitch=7;orbit.yaw=ranger.rotation.y-135;orbit.distance=ranger.size.y*1.65f;
+    showFootIK=true;revealPanel(Timeline);draw(8);paint(dir/"ik12.png");showFootIK=false;
+    resetOrbit();select3D(0);revealPanel(Catalog);draw(5);paint(dir/"assets12.png");
+    revealPanel(Materials);draw(6);paint(dir/"material12.png");
+    go(Op::PlayHere);draw(6);pad={};pad.interact=true;tick();pad={};tick();
+    for(int i=0;i<119;++i){pad.up=true;pad.sprint=true;tick();if(i%12==0)draw(1);}
+    pad={};revealPanel(Monitor);draw(9);paint(dir/"profile12.png");
+    check(s.running&&s.game.world().journal.node==2&&stage.streaming().cells>0,"Horizon game");
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export Horizon");
+    fs::copy_file(s.exported,dir/"Horizon.exe",fs::copy_options::overwrite_existing);
+    auto subject=std::find_if(scene12.objects.begin(),scene12.objects.end(),[](auto& o){return o.albedoMap=="surface-1-base.png";});
+    check(subject!=scene12.objects.end(),"baked stone material");select3D(subject->id);
+    revealPanel(Materials);draw(4);library.expandSurface=true;draw(8);paint(dir/"nodes12.png");
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }

@@ -85,6 +85,12 @@ public:
         }
         current_.status=GpuStatus::Busy;
     }
+    void geometry(unsigned instances,unsigned reused,unsigned bytes,unsigned postPasses){
+        current_.instances+=instances;
+        current_.cachedInstances+=reused;
+        current_.instanceBytes+=bytes;
+        current_.postPasses+=postPasses;
+    }
     void beginSpatial(ID3D11DeviceContext* gpu,unsigned draws,unsigned triangles) {
         current_.draws+=draws;current_.triangles+=triangles;
         if(active_&&current_.passes<maxPasses)gpu->End(active_->stamp[4+2*current_.passes].Get());

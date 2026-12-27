@@ -141,7 +141,7 @@ void App::spaceTree(){
     if(ui::Selectable((p.sceneName+"###world").c_str(),!object3D&&!s.selection))select3D(0);
     ui::SetItemTooltip("编辑关卡、环境与相机");
     if(ui::Button("环境 / 相机"))select3D(0);
-    if(p.space.adventure){ui::SameLine();if(ui::Button("地形")){select3D(0);sculpt=true;tool=0;}}
+    if(p.space.adventure){ui::SameLine();if(ui::Button("地形")){select3D(0);sculpt=true;tool=0;library.focusLandscape=true;revealPanel(Properties);}}
     ui::SameLine();if(ui::Button("逻辑图"))revealPanel(GraphView);
     ui::Separator();
     auto row=[&](Object3D& o){
@@ -422,6 +422,15 @@ void App::spaceInspector(){
     }else{
         ui::TextColored({.41f,.75f,1,1},"3D    /    %zu 个对象",m.objects.size());
         name(p.sceneName);
+        if(section("画面后处理    Post FX")){
+            auto& fx=m.post;toggle("启用后处理",fx.enabled);
+            if(fx.enabled){
+                ui::SameLine();if(ui::SmallButton("复位")){s.mark();fx=PostFX{true};}
+                number("泛光",fx.bloom,.01f,0,2);number("曝光 EV",fx.exposure,.01f,-2,2);
+                number("对比度",fx.contrast,.005f,.5f,1.5f);number("饱和度",fx.saturation,.005f,0,2);
+                number("暗角",fx.vignette,.005f,0,1);number("抗锯齿",fx.antialias,.005f,0,1);
+            }
+        }
         if(m.adventure&&m.terrain.valid()&&section("世界分区    World")){
             auto& cfg=m.frontier;auto& field=m.terrain;
             toggle("连续流送",cfg.enabled);
@@ -510,7 +519,9 @@ void App::spaceInspector(){
             }
             ui::SetItemTooltip("fuya.state 保存脚本字段。首个启用脚本的 self.text 将显示在地图与手记栏。");
         }
+        if(m.adventure&&library.focusLandscape)ui::SetNextItemOpen(true);
         if(m.adventure&&ui::CollapsingHeader("地形    Landscape",ImGuiTreeNodeFlags_DefaultOpen)){
+            if(library.focusLandscape){ui::SetScrollHereY(.12f);library.focusLandscape=false;}
             auto& t = m.terrain;
             if(!t.valid()){
                 ui::TextDisabled("Y 向上   /   原点居中");
@@ -524,16 +535,24 @@ void App::spaceInspector(){
             }else{
                 ui::TextDisabled("%.0f x %.0f m     %d x %d     %.2f m",t.span,t.span,t.n,t.n,t.step());
                 ui::Checkbox("启用笔刷",&sculpt);ui::SameLine();ui::Checkbox("对象随地面",&snapSurface);
-                constexpr const char* stamps[]{"升高","降低","整平","平滑","铺路","草地"};
+                constexpr const char* stamps[]{"升高","降低","整平","平滑","铺路","草地","播种","清林","还原"};
                 const float size=(ui::GetContentRegionAvail().x-ui::GetStyle().ItemSpacing.x*2)/3;
-                for(int i=0;i<6;++i){
+                if(!m.frontier.enabled&&brush>=6){brush=0;sculpt=false;}
+                for(int i=0;i<(m.frontier.enabled?9:6);++i){
                     if(i%3)ui::SameLine();
                     if(brush==i)ui::PushStyleColor(ImGuiCol_Button,IM_COL32(30,112,161,255));
                     const bool picked=ui::Button(stamps[i],{size,0});
                     if(brush==i)ui::PopStyleColor();
                     if(picked){brush=i;sculpt=true;tool=0;}
                 }
-                number("半径 m",brushSize,.12f,std::max(.25f,t.step()),80);number("强度",brushRate,.05f,.2f,25);
+                line("半径 m");ui::DragFloat("##radius",&brushSize,.12f,std::max(.25f,t.step()),80,"%.1f",ImGuiSliderFlags_AlwaysClamp);
+                if(brush<6){line("强度");ui::DragFloat("##rate",&brushRate,.05f,.2f,25,"%.1f",ImGuiSliderFlags_AlwaysClamp);}
+                else{
+                    line("群落");ui::Combo("##flora",&floraKind,"青松林\0丹枫林\0雾蓝杉\0萤石花\0");
+                    line("密度");ui::SliderInt("##pressure",&floraPressure,1,16,"%d / 16",ImGuiSliderFlags_AlwaysClamp);
+                    ui::TextDisabled("避开路面、水域与营地   /   还原为自动分布");
+                    if(!t.foliage.empty()&&ui::Button("移除植被手绘层",{-1,0})){s.mark();t.foliage.clear();}
+                }
                 if(brush==2)number("目标高程",plane,.1f,-120,120);
                 if(ui::Button("全景")){orbit.target={0,0,0};orbit.pitch=61;orbit.distance=t.span*.97f;orbit.yaw=0;}
                 ui::SameLine();if(ui::Button("出生点"))resetOrbit();
@@ -663,9 +682,19 @@ void App::spaceView(){
     if(m.adventure&&width>505*scale){
         ui::SameLine();if(button("地形",sculpt)){
             bool activate=!sculpt;select3D(0);sculpt=activate;tool=0;
+            if(activate){library.focusLandscape=true;revealPanel(Properties);}
+        }
+    }
+    if(m.frontier.enabled&&width>685*scale){
+        ui::SameLine();if(button("植被",sculpt&&brush>=6)){
+            select3D(0);sculpt=true;brush=6;brushSize=std::max(brushSize,12.f);
+            tool=0;library.focusLandscape=true;revealPanel(Properties);
         }
     }
     if(m.adventure&&width>575*scale){ui::SameLine();if(button("导航",navDebug))navDebug=!navDebug;}
+    if(width>782*scale){
+        ui::SameLine();if(button("材质图",false)){revealPanel(Materials);library.expandSurface=true;}
+    }
     if(!compact){
         ui::SameLine();ui::TextDisabled("   透视    /    %s",p.sceneName.c_str());
     }
@@ -795,7 +824,8 @@ void App::spaceView(){
             };
             ImVec2 a,b2;if(lens.screen(ring(i),a)&&lens.screen(ring(i+1),b2)){
                 d->AddLine(a,b2,IM_COL32(12,20,29,134),4*scale);
-                d->AddLine(a,b2,IM_COL32(255,224,138,255),2*scale);
+                d->AddLine(a,b2,brush<6?IM_COL32(255,224,138,255):brush==8?IM_COL32(149,187,255,255):
+                    (brush==6)!=io.KeyShift?IM_COL32(97,255,187,255):IM_COL32(255,125,110,255),2*scale);
             }
         }
     }

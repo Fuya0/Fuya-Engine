@@ -11,7 +11,7 @@ namespace {
 // code depends on their bone names or on the construction helpers below.
 using namespace DirectX;
 constexpr float tau=2*std::numbers::pi_v<float>;
-enum Part { Hip,Body,Head,ArmR,HandR,ArmL,HandL,LegR,FootR,LegL,FootL,Cape,Hem,Blade,Crest,Total };
+enum Part { Hip,Body,Head,ArmR,HandR,ArmL,HandL,LegR,FootR,LegL,FootL,Cape,Hem,Blade,Crest,AnkleR,AnkleL,Total };
 enum Finish { Ink,Cloth,Steel,Gold,Ivory,Sash,Light,Shade,Flash };
 struct Paint {unsigned color;float metal,rough,emission;};
 struct Slice {float y,rx,rz,dx{},dz{};};
@@ -41,7 +41,8 @@ struct Actor {
             {"R.thigh",Hip,{lx,.83f,0}},{"R.knee",LegR,{lx,.45f,.02f}},
             {"L.thigh",Hip,{-lx,.83f,0}},{"L.knee",LegL,{-lx,.45f,.02f}},
             {"Mantle",Body,{0,1.36f,-.18f}},{"Train",Cape,{0,.91f,-.31f}},
-            {"Weapon",HandR,{hand,.79f,.14f}},{"Crest",Head,{0,1.85f,-.08f}}
+            {"Weapon",HandR,{hand,.79f,.14f}},{"Crest",Head,{0,1.85f,-.08f}},
+            {"R.ankle",FootR,{lx,.152f,0}},{"L.ankle",FootL,{-lx,.152f,0}}
         }};
         torso();limbs();
         if(!guard){cloak();sword();}
@@ -140,6 +141,7 @@ struct Actor {
     void limbs(){
         for(float d:{-1.f,1.f}){
             int arm=d>0?ArmR:ArmL,hand=arm+1,thigh=d>0?LegR:LegL,foot=thigh+1;
+            int ankle=d>0?AnkleR:AnkleL;
             float x=bones[arm].pivot.x,h=bones[hand].pivot.x,l=bones[thigh].pivot.x;
             if(guard){
                 loft(arm,Steel,x,0,7,{{.94f,.151f,.168f,d*.136f},{1.34f,.251f,.274f}});
@@ -152,15 +154,16 @@ struct Actor {
                 for(int k=-1;k<=1;++k)shard(hand,Cloth,{h+k*.126f,.596f,.349f},{.083f,.143f,.082f});
                 band(thigh,Cloth,l,0,.635f,.195f,.192f,.45f,6);
                 band(foot,Sash,l,0,.427f,.199f,.202f,.065f);
-                loft(foot,Steel,l,.051f,7,{{0,.237f,.312f},{.139f,.25f,.321f},{.37f,.215f,.23f}});
+                loft(ankle,Steel,l,.051f,7,{{0,.237f,.312f},{.139f,.25f,.321f},{.212f,.222f,.269f}});
+                loft(foot,Steel,l,.025f,7,{{.127f,.222f,.243f},{.37f,.215f,.23f}});
                 band(foot,Gold,l,.059f,.34f,.225f,.251f,.054f);
                 continue;
             }
             band(thigh,Ink,l,0,.663f,.119f,.134f,.404f);
-            band(foot,Steel,l,.018f,.356f,.141f,.161f,.27f);
+            band(foot,Steel,l,.018f,.325f,.137f,.157f,.326f);
             band(foot,Gold,l,.025f,.421f,.143f,.169f,.053f);
-            loft(foot,Ink,l,.044f,8,{{0,.135f,.21f},{.096f,.145f,.227f},{.216f,.108f,.124f}});
-            band(foot,Steel,l,.155f,.101f,.126f,.125f,.086f);
+            loft(ankle,Ink,l,.044f,8,{{0,.135f,.21f},{.096f,.145f,.227f},{.216f,.108f,.124f}});
+            band(ankle,Steel,l,.155f,.101f,.126f,.125f,.086f);
             loft(arm,Ink,x,0,8,{{.963f,.084f,.089f,.084f*d},{1.357f,.133f,.143f}});
             loft(arm,Gold,x,0,8,{{1.195f,.181f,.227f},{1.292f,.18f,.227f}});
             loft(arm,Ivory,x,0,8,{{1.248f,.186f,.23f},{1.387f,.172f,.196f},{1.438f,.071f,.115f}});

@@ -2,6 +2,7 @@
 #include "session.hpp"
 #include <filesystem>
 #include <string>
+#include <map>
 #include <vector>
 
 namespace studio {
@@ -49,11 +50,17 @@ struct AssetCatalog {
     fs::path project,db;
     std::vector<CatalogEntry> entries;
     std::string error;
+    std::map<std::string,size_t,std::less<>> names;
+    std::map<std::string,std::string> collections;
+    std::vector<int> duplicate;
+    std::uintmax_t total{},redundant{};
     unsigned revision{},reloads{};
     int readCount{},writes{};
     bool initialized{};
     const CatalogEntry* find(std::string_view name) const;
 };
+bool organizeAssets(AssetCatalog&,const std::vector<std::string>& ids,const std::string& collection);
+bool updateReferences(AssetCatalog&,const Session&);
 bool scanCatalog(AssetCatalog&,const Session&,bool force=false);
 bool reimportAsset(AssetCatalog&,Session&,const CatalogEntry&,const fs::path& replacement={});
 bool restoreAsset(AssetCatalog&,Session&,const CatalogEntry&);
@@ -62,7 +69,8 @@ struct ToolsState {
     PluginHost host;
     AssetCatalog catalog;
     std::string selectedAsset,query,selectedPlugin,edited,original,editError;
-    int filter{};
+    std::string collection,editCollection;
+    int filter{},order{},scope{};
     bool editing{};
     fs::path editorFile;
 };

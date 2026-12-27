@@ -6,6 +6,7 @@
 #include <array>
 #include <fstream>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -84,6 +85,7 @@ void persist(AssetCatalog& cat,std::vector<CatalogEntry>& rows,bool initial){
         "CREATE TABLE IF NOT EXISTS assets("
         "path TEXT PRIMARY KEY COLLATE NOCASE,id TEXT UNIQUE NOT NULL,kind INTEGER,bytes INTEGER,"
         "fingerprint TEXT,disk_fingerprint TEXT,state INTEGER,version INTEGER,active INTEGER);"
+        "CREATE TABLE IF NOT EXISTS collections(asset_id TEXT PRIMARY KEY,folder TEXT NOT NULL);"
         "CREATE TABLE IF NOT EXISTS refs(asset_id TEXT,scene INTEGER,object INTEGER,usage INTEGER,label TEXT);"
         "CREATE INDEX IF NOT EXISTS refs_by_asset ON refs(asset_id);"
         "CREATE INDEX IF NOT EXISTS refs_by_scene ON refs(scene,object);");
@@ -118,12 +120,18 @@ void persist(AssetCatalog& cat,std::vector<CatalogEntry>& rows,bool initial){
         }
         ++cat.writes;
     }
+    std::set<std::string_view> live;
+    for(auto& e:rows)live.insert(e.id);
     if(!initial)for(auto& prev:cat.entries){
-        if(std::none_of(rows.begin(),rows.end(),[&](auto& e){return e.id==prev.id;})){
+        if(!live.contains(prev.id)){
             hide.bind(1,prev.id);hide.row();hide.reset();unlink(prev.id);++cat.writes;
         }
     }
+    std::map<std::string,std::string> folders;
+    Stmt folder(db,"SELECT asset_id,folder FROM collections JOIN assets ON asset_id=id WHERE active=1");
+    while(folder.row())folders.emplace(folder.str(0),folder.str(1));
     exec("COMMIT;");
+    cat.collections=std::move(folders);
 }
 
 std::optional<Kind> fileKind(const fs::path& file){
@@ -175,6 +183,15 @@ void indexReferences(std::vector<CatalogEntry>& rows,const Session& s){
         for(const auto& o:scene->space.objects)
             for(auto* key:{&o.mesh,&o.albedoMap,&o.normalMap,&o.aoMap,&o.metalRoughMap,&o.emissiveMap})
                 link(*key,Usage::Spatial,scene->sceneId,o.id,label+o.name);
+        // Adventure cues are addressed by their conventional filenames in
+        // expedition.cpp and quest.inl. Keep them out of "unreferenced".
+        if(scene->space.adventure&&std::any_of(scene->space.objects.begin(),scene->space.objects.end(),
+            [](auto& o){return o.role==Role3D::Player;}))
+            for(auto* cue:{"slash.wav","impact.wav","hurt.wav","dash.wav","shatter.wav","crystal.wav","portal.wav","jump.wav"})
+                link(cue,Usage::Spatial,scene->sceneId,0,label+"冒险动作音效");
+        link(scene->space.frontier.canopy,Usage::Spatial,scene->sceneId,0,label+"植被树冠");
+        for(const auto& actor:scene->space.objects)for(const auto& track:actor.tracks)for(const auto& ev:track.events)
+            if(ev.kind==3)link(ev.sound,Usage::Spatial,scene->sceneId,actor.id,label+actor.name+" / 动画事件");
         link(scene->space.terrain.grass,Usage::Spatial,scene->sceneId,0,label+"地表");
         link(scene->space.terrain.rock,Usage::Spatial,scene->sceneId,0,label+"岩石");
         for(const auto& n:scene->graph.nodes)if(n.op==GraphOp::Sound)
@@ -203,8 +220,48 @@ bool fresh(const AssetCatalog& cat,const Session& s,const CatalogEntry& e){
 } // namespace
 
 const CatalogEntry* AssetCatalog::find(std::string_view name) const{
-    for(const auto& e:entries)if(e.name==name)return &e;
-    return nullptr;
+    auto it=names.find(name);
+    return it==names.end()?nullptr:&entries[it->second];
+}
+
+bool organizeAssets(AssetCatalog& cat,const std::vector<std::string>& ids,const std::string& collection){
+    if(!cat.initialized||ids.empty()||collection.size()>96||collection.find_first_of("\r\n\t")!=std::string::npos)
+        return false;
+    try{
+        std::set<std::string_view> active;
+        for(auto& row:cat.entries)active.insert(row.id);
+        for(auto& id:ids)if(!active.contains(id))throw std::runtime_error("选择已过期，请重新扫描");
+        sqlite3* db{};auto rc=sqlite3_open16(cat.db.c_str(),&db);
+        std::unique_ptr<sqlite3,decltype(&sqlite3_close)> owner(db,sqlite3_close);
+        check(db,rc);sqlite3_busy_timeout(db,150);
+        check(db,sqlite3_exec(db,"PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE;",nullptr,nullptr,nullptr));
+        Stmt update(db,collection.empty()?"DELETE FROM collections WHERE asset_id=?":
+            "INSERT OR REPLACE INTO collections(asset_id,folder) VALUES(?,?)");
+        auto next=cat.collections;
+        for(auto& id:ids){
+            update.bind(1,id);
+            if(collection.empty())next.erase(id);
+            else{update.bind(2,collection);next[id]=collection;}
+            update.row();update.reset();
+        }
+        check(db,sqlite3_exec(db,"COMMIT;",nullptr,nullptr,nullptr));
+        cat.collections.swap(next);cat.error.clear();return true;
+    }catch(const std::exception& err){cat.error=err.what();return false;}
+}
+
+// Object edits can change dependencies without touching assets on disk.
+// Rebuild the lightweight links alone, preserving file probes and fingerprints.
+bool updateReferences(AssetCatalog& cat,const Session& s){
+    if(cat.project!=s.document||!cat.initialized||s.assetRevision!=cat.revision||s.reloads!=cat.reloads)
+        return scanCatalog(cat,s);
+    cat.writes=cat.readCount=0;
+    try{
+        auto rows=cat.entries;
+        for(auto& e:rows)e.links.clear();
+        indexReferences(rows,s);
+        if(rows!=cat.entries){persist(cat,rows,false);cat.entries.swap(rows);}
+        return true;
+    }catch(const std::exception& e){cat.error=e.what();return false;}
 }
 
 bool scanCatalog(AssetCatalog& cat,const Session& s,bool force){
@@ -220,6 +277,11 @@ bool scanCatalog(AssetCatalog& cat,const Session& s,bool force){
         if(attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_REPARSE_POINT))
             throw std::runtime_error("不支持扫描链接目录");
         std::vector<CatalogEntry> rows;
+        rows.reserve(s.project.assets.size());
+        auto less=[](const std::wstring& left,const std::wstring& right){
+            return CompareStringOrdinal(left.c_str(),-1,right.c_str(),-1,TRUE)==CSTR_LESS_THAN;
+        };
+        std::set<std::wstring,decltype(less)> files(less);
         auto scan=[&](std::string name,Kind kind,int index){
             auto& e=rows.emplace_back();
             e.name=std::move(name);e.kind=kind;e.index=index;
@@ -234,18 +296,16 @@ bool scanCatalog(AssetCatalog& cat,const Session& s,bool force){
             }
             probe(e,dir/wide(e.name),force?nullptr:prev,cat);
         };
-        for(const auto& a:s.project.assets)scan(a.name,a.kind,int(rows.size()));
+        for(const auto& a:s.project.assets){files.insert(wide(a.name));scan(a.name,a.kind,int(rows.size()));}
         // Loose files stay inert until explicitly imported. Never crawl
         // subdirectories, follow links or interpret a Lua file during a scan.
         if(attr!=INVALID_FILE_ATTRIBUTES){
             std::vector<fs::path> loose;
             for(const auto& file:fs::directory_iterator(dir)){
-                if(loose.size()>=256)break;
+                if(loose.size()>=4096)break;
                 auto leaf=file.path().filename();
                 if(!fileKind(leaf)||!file.is_regular_file())continue;
-                if(std::none_of(s.project.assets.begin(),s.project.assets.end(),[&](auto& a){
-                    return CompareStringOrdinal(leaf.c_str(),-1,wide(a.name).c_str(),-1,TRUE)==CSTR_EQUAL;
-                }))loose.push_back(std::move(leaf));
+                if(!files.contains(leaf.wstring()))loose.push_back(std::move(leaf));
             }
             std::sort(loose.begin(),loose.end());
             for(const auto& file:loose)scan(utf8(file.wstring()),*fileKind(file),-1);
@@ -253,6 +313,19 @@ bool scanCatalog(AssetCatalog& cat,const Session& s,bool force){
         indexReferences(rows,s);
         const bool initial=!cat.initialized||!fs::exists(cat.db);
         if(initial||rows!=cat.entries)persist(cat,rows,initial);
+        // Fingerprints narrow the candidates. Only equal bytes count as duplicates.
+        std::map<std::pair<std::string_view,std::string_view>,int> unique;
+        std::vector<int> duplicate(rows.size(),-1);
+        decltype(cat.names) index;
+        std::uintmax_t total=0,redundant=0;
+        for(size_t i=0;i<rows.size();++i){
+            auto& e=rows[i];index.emplace(e.name,i);
+            if(e.index<0)continue;
+            total+=e.bytes;
+            auto [it,first]=unique.try_emplace(std::pair<std::string_view,std::string_view>{e.hash,s.project.assets[e.index].data},int(i));
+            if(!first){duplicate[it->second]=duplicate[i]=it->second;redundant+=e.bytes;}
+        }
+        cat.names.swap(index);cat.duplicate.swap(duplicate);cat.total=total;cat.redundant=redundant;
         cat.entries=std::move(rows);cat.revision=s.assetRevision;cat.reloads=s.reloads;
         cat.initialized=true;cat.error.clear();
         return true;

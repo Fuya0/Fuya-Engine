@@ -839,7 +839,7 @@ void* Canvas::device() const {
 void* Canvas::renderLayer(unsigned slot, unsigned width, unsigned height, Color clear,
                           const std::function<void()>& draw) {
     auto& f=impl_->frame();
-    if(!width||!height||width>8192||height>8192||slot>300)
+    if(!width||!height||width>8192||height>8192||slot>8191)
         throw std::invalid_argument("Invalid render layer size or slot");
     auto& layer=f.layers[slot];
     if(width!=layer.width||height!=layer.height) {

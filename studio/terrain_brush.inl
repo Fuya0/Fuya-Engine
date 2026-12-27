@@ -30,7 +30,8 @@ bool App::brushTerrain(V3 point,float dt,bool reverse){
     brushSize=std::max(brushSize,t.step());
     bool changed=false;
     auto ensureUndo=[&](){if(!sculptStroke){s.mark();sculptStroke=true;}changed=true;};
-    auto before=t;
+    if(brush>=6&&!m.frontier.enabled)return false;
+    auto before=brush<4?t.heights:std::vector<float>{};
     int extent=int(std::ceil(brushSize/t.step()));
     int cx=int(std::round((point.x+t.span*.5f)/t.step()));
     int cz=int(std::round((point.z+t.span*.5f)/t.step()));
@@ -41,19 +42,27 @@ bool App::brushTerrain(V3 point,float dt,bool reverse){
             if(!u)continue;
             int idx=z*t.n+x;
             float k=u*u*(3-2*u)*brushRate*std::clamp(dt,.005f,.08f);
-            if(brush==4||brush==5){
+            if(brush>=6){
+                int mode=reverse&&brush!=8?(brush==6?7:6):brush;
+                unsigned char mask=mode==8?0:mode==7?1:static_cast<unsigned char>(16*(floraKind+1)+floraPressure-1);
+                if(mask!=(t.foliage.empty()?0:t.foliage[idx])){
+                    ensureUndo();
+                    if(t.foliage.empty())t.foliage.resize(t.heights.size());
+                    t.foliage[idx]=mask;
+                }
+            }else if(brush==4||brush==5){
                 int sign=(brush==4)!=reverse?1:-1;
                 int added=std::max(1,int(k*120));
                 auto next=static_cast<unsigned char>(std::clamp(t.paint[idx]+sign*added,0,255));
                 if(next!=t.paint[idx]){ensureUndo();t.paint[idx]=next;}
             }else{
-                float v=before.heights[idx];
+                float v=before[idx];
                 if(brush==0||brush==1)v+=((brush==0)!=reverse?1.f:-1.f)*k;
                 else if(brush==2)v=std::lerp(v,plane,std::min(1.f,k*2));
                 else{
                     float sum=0;
                     for(int i=-1;i<=1;++i)for(int j=-1;j<=1;++j)
-                        sum+=before.heights[std::clamp(z+i,0,t.n-1)*t.n+std::clamp(x+j,0,t.n-1)];
+                        sum+=before[std::clamp(z+i,0,t.n-1)*t.n+std::clamp(x+j,0,t.n-1)];
                     v=std::lerp(v,sum/9,std::min(1.f,k*3));
                 }
                 auto next=std::clamp(v,-120.f,120.f);
@@ -61,7 +70,9 @@ bool App::brushTerrain(V3 point,float dt,bool reverse){
             }
         }
     }
-    if(changed&&snapSurface&&brush<4)for(auto& o:m.objects)
-        o.pos.y+=t.height(o.pos.x,o.pos.z)-before.height(o.pos.x,o.pos.z);
+    if(changed&&snapSurface&&brush<4){
+        Terrain previous=t;previous.heights=std::move(before);
+        for(auto& o:m.objects)o.pos.y+=t.height(o.pos.x,o.pos.z)-previous.height(o.pos.x,o.pos.z);
+    }
     return changed;
 }

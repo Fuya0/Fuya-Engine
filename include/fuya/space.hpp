@@ -1,5 +1,7 @@
 #pragma once
 #include "fuya/choreography.hpp"
+#include "fuya/footing.hpp"
+#include "fuya/surface_graph.hpp"
 #include <memory>
 #include <algorithm>
 #include <array>
@@ -24,6 +26,7 @@ struct Terrain {
     std::vector<float> heights;
     std::vector<unsigned char> paint;
     std::string grass,rock;
+    std::vector<unsigned char> foliage; // empty or one brush mask per vertex
     bool operator==(const Terrain&) const=default;
     bool valid() const{return n>=2&&n<=257&&span>=16&&span<=2048&&heights.size()==size_t(n*n)&&paint.size()==heights.size();}
     float step() const{return n>1?span/(n-1):0;}
@@ -82,6 +85,7 @@ struct Object3D {
     float patrol{4},memory{5},vision{160};
     bool streamed{}; // Optional cell-local decoration. Interactive objects remain authoritative.
     std::vector<ChoreoTrack> tracks;
+    FootRig footing;
     Motion3D lastMotion{Motion3D::Idle};
     // Transient pose of the two playing clips.
     std::string previousClip;
@@ -110,6 +114,11 @@ struct Frontier {
     bool lake{};
     bool operator==(const Frontier&) const=default;
 };
+struct PostFX {
+    bool enabled{};
+    float bloom{.26f}, exposure{0.f}, contrast{1.04f}, saturation{1.08f}, vignette{.16f}, antialias{.4f};
+    bool operator==(const PostFX&) const=default;
+};
 struct Space {
     bool enabled{};
     bool adventure{};
@@ -121,6 +130,8 @@ struct Space {
     Terrain terrain;
     std::vector<Object3D> objects;
     Frontier frontier;
+    PostFX post;
+    std::vector<SurfaceGraph> surfaces;
     // Transient rendering state, never saved in the project.
     mutable std::shared_ptr<const std::vector<Object3D>> scenery;
     std::vector<Spark3D> sparks;

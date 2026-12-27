@@ -387,7 +387,24 @@ bool prepareExpedition(World& w,const Scene& scene,Dynamics& dyn,const World* pr
 void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,float dt){
     auto& f=w.expedition;auto& m=w.space;
     w.atlas=m.frontier.enabled&&p.atlas;
-    if(w.atlas)return;
+    if(w.atlas){
+        bool cycle=p.leftCam!=p.rightCam;
+        if(cycle&&!f.markerHeld){
+            std::vector<int> sites{0};
+            for(auto& o:m.objects)if(o.visible&&(o.role==Role3D::Pickup||o.role==Role3D::Exit||
+                o.id==scene.story.boss||(o.role==Role3D::Beacon&&o.name.find("篝火")==std::string::npos)))sites.push_back(o.id);
+            auto it=std::find(sites.begin(),sites.end(),f.destination);
+            size_t current=it==sites.end()?0:size_t(it-sites.begin());
+            f.destination=sites[(current+(p.rightCam?1:sites.size()-1))%sites.size()];
+        }
+        f.markerHeld=cycle;
+        return;
+    }
+    f.markerHeld=false;
+    if(f.destination){
+        auto* site=m.find(f.destination);
+        if(!site||!site->visible||(f.player&&dist(site->pos,m.find(f.player)->pos)<3))f.destination=0;
+    }
     for(auto& spark:m.sparks){spark.life-=dt;spark.pos=spark.pos+spark.velocity*dt;spark.velocity.y-=13*dt;}
     std::erase_if(m.sparks,[](auto& s){return s.life<=0;});
     decay(f.shake,dt*4);decay(f.hitMarker,dt);decay(w.messageClock,dt);

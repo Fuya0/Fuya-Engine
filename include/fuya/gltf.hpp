@@ -17,6 +17,18 @@ struct GltfSkinVertex {
 // Row-major matrices. Apply to row vectors, including the asset-to-engine
 // coordinate conversion and the normalization of model height.
 struct GltfBone {float position[16]{},normal[16]{};};
+struct FootContact {
+    bool found{};
+    float weight{},sole{},beforeError{},afterError{}; // signed normal distance
+    V3 ground{},normal{},up{};
+    std::array<V3,3> before{},after{}; // thigh, knee, ankle in world space
+};
+struct FootReport {
+    bool mapped{};
+    float pelvisShift{};
+    std::array<int,6> nodes{-1,-1,-1,-1,-1,-1};
+    std::array<FootContact,2> legs;
+};
 struct GltfBlend {
     std::string_view clip;
     float time{};
@@ -27,7 +39,13 @@ struct GltfBlend {
     float blend{1}; // 0 = previous pose, 1 = current
     const ChoreoTrack* track{};
     const ChoreoTrack* previousTrack{};
+    const Object3D* actor{};
+    const Space* ground{};
+    FootReport* footReport{};
 };
+inline void bindFooting(GltfBlend& state,const Object3D& actor,const Space& space,FootReport* report=nullptr){
+    state.actor=&actor;state.ground=&space;state.footReport=report;
+}
 inline void bindTracks(GltfBlend& state,const Object3D& item){
     if(item.animTime<0)return;
     state.track=stateTrack(item.tracks,int(item.motion));

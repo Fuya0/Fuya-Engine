@@ -251,6 +251,7 @@ void liveMotion(App& a){
         plotRig(a,*t,t->duration,true,time,ui::GetFontSize()*10.f);
     }else ui::TextColored(muted,"此状态仅使用主动作");
 }
+#include "foot_panel.inl"
 void rigPanel(App& a){
     auto& s=a.s;
     if(s.running){liveMotion(a);return;}
@@ -300,10 +301,18 @@ void rigPanel(App& a){
     }
     ui::SetItemTooltip("近距离查看骨骼与分层效果");
     ui::SameLine();
-    ui::Checkbox("仅主层",&rig.solo);
-    if(total>=40*fs){
+    ui::Checkbox("足部 IK",&a.showFootIK);
+    if(a.showFootIK!=feet.active){
+        feet.active=a.showFootIK;rig.reset();rig.playing=true;
+    }
+    if(!a.showFootIK){
+        if(total>=34*fs)ui::SameLine();
+        ui::Checkbox("仅主层",&rig.solo);
+    }
+    if(total>=48*fs){
         ui::SameLine();ui::TextColored(mint,"%02u 关节    %zu 片段",model.joints,model.clips.size());
     }
+    if(a.showFootIK){footPanel(a,*o,model);return;}
     const int cols=total>33.f*fs?8:4;
     const float bw=slot(cols);
     for(int i=0;i<8;++i){
@@ -396,6 +405,12 @@ void App::previewChoreography(Space& scene){
     if(s.running||s.project.sceneId!=rig.scene||ui::GetFrameCount()-rig.frame>1)return;
     auto* o=scene.find(rig.object);
     if(!o||o->mesh!=rig.mesh)return;
+    if(showFootIK){
+        o->motion=Motion3D::Idle;o->clip=stateName(*o,0);
+        o->animTime=rig.clock;o->animationSpeed=1;
+        if(feet.bypass)o->footing.enabled=false;
+        footingStand(*o,scene);return;
+    }
     o->motion=Motion3D(rig.state);
     o->clip=stateName(*o,rig.state);
     // Scrubbing to the last key of a looping clip must show its end pose.

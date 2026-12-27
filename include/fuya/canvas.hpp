@@ -20,6 +20,9 @@ struct GpuTiming {
     float totalMs{-1}, viewMs{-1}, spatialMs{-1}, uiMs{-1};
     unsigned triangles{},draws{},passes{};
     GpuStatus status{GpuStatus::Disabled};
+    // Packed instance records submitted across all views. Shared geometry
+    // submitted to both sun and eye is counted only once per view.
+    unsigned instances{},cachedInstances{},instanceBytes{},postPasses{};
 };
 
 struct Color {

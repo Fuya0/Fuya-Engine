@@ -10,6 +10,7 @@
 
 #include <bit>
 #include <set>
+#include <map>
 #include <utility>
 
 namespace fuya::studio {
@@ -19,8 +20,8 @@ using View = std::string_view;
 
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
-constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 9;
+constexpr std::size_t maxPack = maxDocument + maxAssets + 4 * 4096 + 16;
+constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 10;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -289,7 +290,12 @@ void validate(const Project& p) {
     require(p.scenes.size() < maxScenes && p.prefabs.size() <= maxPrefabs &&
             p.assets.size() <= maxFiles, "场景、预制体或资源数量超过限制");
     std::set<std::wstring, IgnoreCase> names;
+    std::map<View,const Asset*> byName;
+    auto resolve=[&](View key)->const Asset*{
+        auto it=byName.find(key);return it==byName.end()?nullptr:it->second;
+    };
     for (auto& a : p.assets) {
+        byName.emplace(a.name,&a);
         const auto name = leaf(a.name);
         require(fileKind(name) == a.kind, "资源扩展名与类型不一致 " + a.name);
         require(names.insert(name).second, "资源文件名重复 " + a.name);
@@ -341,7 +347,7 @@ void validate(const Project& p) {
         const auto reference = [&](const std::string& name, Kind expected) {
             if (name.empty()) return;
             checkText(name, 1024);
-            const auto* a = p.asset(name);
+            const auto* a = resolve(name);
             require(a && a->kind == expected, "缺失或类型不匹配的资源引用 " + name);
         };
         reference(e.image, Kind::Image);
@@ -383,7 +389,7 @@ void validate(const Project& p) {
         }
         if(!validateGraph(s.graph,reason))throw std::runtime_error(s.sceneName+" • "+reason);
         for(auto& key:graphSounds(s.graph)){
-            auto* clip=p.asset(key);
+            auto* clip=resolve(key);
             require(clip&&clip->kind==Kind::Audio,"逻辑图引用的音效不存在 "+key);
         }
         const auto& m=s.space;const auto& c=m.camera;
@@ -396,7 +402,7 @@ void validate(const Project& p) {
         std::set<int> objectIds;
         auto texture=[&](const std::string& name){
             if(!name.empty()){
-                auto* asset=p.asset(name);
+                auto* asset=resolve(name);
                 require(asset&&asset->kind==Kind::Image,"贴图丢失或格式不符 "+name);
             }
         };
@@ -404,11 +410,17 @@ void validate(const Project& p) {
         require((t.valid()&&m.enabled&&m.adventure)||(!t.n&&t.heights.empty()&&t.paint.empty()),"地形尺寸或图层错误");
         require(t.span>=16&&t.span<=2048,"地形边长无效");
         for(float h:t.heights)require(h>=-120&&h<=120,"地形高度无效");
+        require(t.foliage.empty()||(t.n&&t.foliage.size()==t.heights.size()&&
+            std::all_of(t.foliage.begin(),t.foliage.end(),[](auto mask){return mask<=1||(mask>=16&&mask<80);})),"植被图层无效");
+        const auto& fx=m.post;
+        require(fx.bloom>=0&&fx.bloom<=2&&std::abs(fx.exposure)<=2&&fx.contrast>=.5f&&fx.contrast<=1.5f&&
+            fx.saturation>=0&&fx.saturation<=2&&fx.vignette>=0&&fx.vignette<=1&&fx.antialias>=0&&fx.antialias<=1,"后处理参数越界");
+        require(validSurfaces(m.surfaces),"材质节点图无效");
         const auto& grid=m.frontier;
         require(!grid.enabled||t.valid(),"世界分区需要有效地形");
         require(grid.seed>=0&&grid.seed<=999999&&grid.density>=0&&grid.density<=60&&grid.radius>=1&&grid.radius<=4,"世界分区参数无效");
         if(!grid.canopy.empty()){
-            auto* a=p.asset(grid.canopy);
+            auto* a=resolve(grid.canopy);
             require(a&&a->kind==Kind::Mesh,"缺少树冠模型 "+grid.canopy);
         }
         texture(t.grass);texture(t.rock);
@@ -430,12 +442,13 @@ void validate(const Project& p) {
             require(o.memory>=0&&o.memory<=120&&o.vision>=1&&o.vision<=360&&o.patrol>=0&&o.patrol<=256&&o.brain.size()<=16,
                 "行为参数无效");
             for(auto& b:o.brain)require(unsigned(b.when)<8&&unsigned(b.task)<8,"行为树节点无效");
+            require(validFootRig(o.footing),"足部 IK 配置无效");
             require(validTracks(o.tracks),"动画分层轨道无效 "+o.name);
             for(auto& track:o.tracks){
                 checkText(track.layer,1024);
                 for(auto& event:track.events){
                     checkText(event.sound,1024);
-                    if(event.kind==3)require(p.asset(event.sound)&&p.asset(event.sound)->kind==Kind::Audio,"未找到动画音效 "+event.sound);
+                    if(event.kind==3)require(resolve(event.sound)&&resolve(event.sound)->kind==Kind::Audio,"未找到动画音效 "+event.sound);
                 }
             }
             for(auto& st:o.states){
@@ -443,7 +456,7 @@ void validate(const Project& p) {
                 require(st.fade>=0&&st.fade<=3&&st.rate>=0&&st.rate<=8,"状态机参数无效");
             }
             if(o.shape==Mesh3D::Model){
-                auto* asset=p.asset(o.mesh);
+                auto* asset=resolve(o.mesh);
                 require(asset&&asset->kind==Kind::Mesh,"找不到三维模型 "+o.mesh);
             }else require(o.mesh.empty(),"基础网格不能引用外部模型");
             if(o.role==Role3D::Player&&o.visible)++players;
@@ -570,7 +583,7 @@ void writeScene(Writer& out, const Scene& s) {
         for(auto* key:{&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})out.blob(*key);
         out.real(o.uvScale);out.real(o.intensity);out.real(o.radius);out.real(o.cone);out.real(o.pulse);
         for(auto& st:o.states){out.blob(st.name);out.real(st.fade);out.real(st.rate);}
-        writeTracks(out,o.tracks);out.word(o.streamed);
+        writeTracks(out,o.tracks);out.word(o.streamed);writeFootRig(out,o.footing);
         out.real(o.patrol);out.real(o.memory);out.real(o.vision);
         out.word(unsigned(o.brain.size()));
         for(auto& b:o.brain){out.word(unsigned(b.when));out.word(unsigned(b.task));}
@@ -581,6 +594,11 @@ void writeScene(Writer& out, const Scene& s) {
     if(t.n)out.blob(View(reinterpret_cast<const char*>(t.paint.data()),t.paint.size()));
     const auto& grid=m.frontier;
     out.word(grid.enabled);out.word(grid.seed);out.word(grid.density);out.word(grid.radius);out.blob(grid.canopy);out.word(grid.lake);
+    const auto& fx=m.post;
+    out.word(fx.enabled);out.real(fx.bloom);out.real(fx.exposure);out.real(fx.contrast);
+    out.real(fx.saturation);out.real(fx.vignette);out.real(fx.antialias);
+    out.blob(t.foliage.empty()?View{}:View(reinterpret_cast<const char*>(t.foliage.data()),t.foliage.size()));
+    writeSurfaces(out,m.surfaces);
     out.word(s.story.entry);out.word(s.story.boss);out.word(unsigned(s.story.nodes.size()));
     for(auto& q:s.story.nodes){
         out.word(q.id);out.real(q.x);out.real(q.y);out.word(unsigned(q.trigger));out.word(q.count);
@@ -677,6 +695,7 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
                 o.uvScale=in.real();o.intensity=in.real();o.radius=in.real();o.cone=in.real();o.pulse=in.real();
                 for(auto& st:o.states){st.name=in.text();st.fade=in.real();st.rate=in.real();}
                 if(format>=9){readTracks(in,o.tracks);o.streamed=in.flag();}
+                if(format>=10)readFootRig(in,o.footing);
                 o.patrol=in.real();o.memory=in.real();o.vision=in.real();
                 o.brain.resize(in.count(16));
                 for(auto& b:o.brain){b.when=Condition3D(in.count(7));b.task=Task3D(in.count(7));}
@@ -696,6 +715,15 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
     if(format>=9){
         auto& grid=s.space.frontier;
         grid.enabled=in.flag();grid.seed=in.integer();grid.density=in.integer();grid.radius=in.integer();grid.canopy=in.text();grid.lake=in.flag();
+    }
+    if(format>=10){
+        auto& fx=s.space.post;
+        fx.enabled=in.flag();fx.bloom=in.real();fx.exposure=in.real();fx.contrast=in.real();
+        fx.saturation=in.real();fx.vignette=in.real();fx.antialias=in.real();
+        auto& terrain=s.space.terrain;
+        auto mask=in.blob(terrain.heights.size());
+        terrain.foliage.assign(mask.begin(),mask.end());
+        readSurfaces(in,s.space.surfaces);
     }
     if(format>=8){
         s.story.entry=in.integer();s.story.boss=in.integer();s.story.nodes.resize(in.count(64));
@@ -825,7 +853,7 @@ void prepareStreamAsset(Asset& asset, std::size_t& remaining) {
 
 bool importAsset(Project& p, const fs::path& source, std::string& error) {
     return attempt(error, [&] {
-        require(p.assets.size() < maxFiles, "单个项目最多包含 256 个资源");
+        require(p.assets.size() < maxFiles, "单个项目最多包含 4096 个资源");
         const auto name = source.filename();
         safeLeaf(name.wstring());
         require(source.native().find(L'\0') == std::wstring::npos, "资源路径包含空字符");

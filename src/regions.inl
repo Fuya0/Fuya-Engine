@@ -32,25 +32,36 @@ struct Atlas {
         constexpr unsigned pine[]{0x1c6056,0x207563,0x44985e,0x91b94a};
         constexpr unsigned ember[]{0x983e30,0xc25630,0xe68129,0xf5b542};
         constexpr unsigned mist[]{0x294769,0x246884,0x4595a3,0x75c0bb};
-        for(int i=0;i<settings.density;++i){
+        // The authored layer has its own candidate stream. A brush stroke must
+        // never reroll trees outside the stamp, even within the same cell.
+        bool painted=!ground.foliage.empty()&&ground.foliage.size()==ground.heights.size();
+        unsigned detailSeed=rng^0x9581918bu;
+        for(int i=0;i<settings.density+(painted?48:0);++i){
+            bool extra=i>=settings.density;
+            if(extra)rng=detailSeed+unsigned(i-settings.density)*2246822519u;
             float x=(cx+noise())*cellSize,z=(cz+noise())*cellSize;
             if(std::max(std::abs(x),std::abs(z))>=ground.span*.5f)continue;
             float y=ground.height(x,z);
             if(settings.lake&&y<.17f)continue;
             int ix=int(std::round((x+ground.span*.5f)/ground.step()));
             int iz=int(std::round((z+ground.span*.5f)/ground.step()));
-            if(ground.paint[std::clamp(iz,0,ground.n-1)*ground.n+std::clamp(ix,0,ground.n-1)]>38)continue;
+            int vertex=std::clamp(iz,0,ground.n-1)*ground.n+std::clamp(ix,0,ground.n-1);
+            unsigned mask=painted?ground.foliage[vertex]:0;
+            if(ground.paint[vertex]>38)continue;
+            if(extra&&(mask<16||noise()*16>=(mask&15)+1))continue;
             if(std::any_of(clearings.begin(),clearings.end(),[&](V3 p){return (x-p.x)*(x-p.x)+(z-p.z)*(z-p.z)<20;}))continue;
+            size_t checkpoint=props.size();
             float yaw=noise()*360,seed=noise();
+            if(extra)seed=mask>=64?1.f:0.f;
             auto prop=[&](Mesh3D shape,V3 size,float shift,unsigned color)->Object3D&{
                 auto& o=props.emplace_back();
-                o.id=-cellKey(cx,cz)*256-int(props.size());o.shape=shape;o.pos={x,y+shift,z};
+                o.id=-cellKey(cx,cz)*512-int(props.size());o.shape=shape;o.pos={x,y+shift,z};
                 o.size=size;o.color=color;o.rotation.y=yaw;
                 return o;
             };
             if(seed<.42f){
                 float h=3.5f+noise()*5.2f,width=h*(.55f+noise()*.21f);
-                auto* colors=x<-44?ember:z>64?mist:pine;
+                auto* colors=extra?(mask<32?pine:mask<48?ember:mist):x<-44?ember:z>64?mist:pine;
                 int k=int(noise()*3);
                 prop(Mesh3D::Cylinder,{h*.078f,.49f*h,h*.078f},.15f*h,0x714331);
                 auto& crown=prop(settings.canopy.empty()?Mesh3D::Pyramid:Mesh3D::Model,
@@ -70,6 +81,7 @@ struct Atlas {
                 auto& bud=prop(Mesh3D::Crystal,{.32f,h,.25f},.4f*h,noise()<.5f?0xffb057:0x79f3db);
                 bud.rotation.z=noise()*35;bud.glow=.38f;
             }
+            if(!extra&&mask)props.resize(checkpoint);
         }
         return props;
     }

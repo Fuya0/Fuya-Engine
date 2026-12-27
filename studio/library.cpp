@@ -1,4 +1,5 @@
 #include "library.hpp"
+#include "surface_tiles.hpp"
 #include "editor.hpp"
 #include "fuya/gltf.hpp"
 
@@ -173,7 +174,8 @@ const MeshPreview& thumbnail(App& app,int index){
 void sync(App& app) {
     auto& st=app.library;
     if(st.document!=app.s.document){
-        st={};
+        auto expand=st.expandSurface,landscape=st.focusLandscape;
+        st={};st.expandSurface=expand;st.focusLandscape=landscape;
         st.document=app.s.document;
     }
     auto& assets=app.s.project.assets;
@@ -318,6 +320,26 @@ void locate(App& app,const Entry& entry,Command& command) {
             ui::PushID(++count);
             if(ui::MenuItem((sc->sceneName+"  /  地形").c_str(),nullptr,false,!app.s.running))
                 command={std::nullopt,0,sc->sceneId};
+            ui::PopID();
+        }
+        if(entry.type==Meshes&&sc->space.frontier.canopy==entry.name){
+            ui::PushID(++count);
+            if(ui::MenuItem((sc->sceneName+"  /  植被树冠").c_str(),nullptr,false,!app.s.running))
+                command={Op::Select,0,sc->sceneId};
+            ui::PopID();
+        }
+        if(entry.type==Sounds)if(auto* audio=app.tools.catalog.find(entry.name)){
+            for(auto& ref:audio->links)if(ref.scene==sc->sceneId&&ref.usage==Usage::Spatial&&!ref.object){
+                ui::PushID(++count);
+                if(ui::MenuItem(ref.label.c_str(),nullptr,false,!app.s.running))command={Op::Select,0,ref.scene};
+                ui::PopID();
+            }
+        }
+        if(entry.type==Sounds)for(auto& object:sc->space.objects)for(auto& track:object.tracks)for(auto& event:track.events){
+            if(event.kind!=3||event.sound!=entry.name)continue;
+            ui::PushID(++count);
+            if(ui::MenuItem((sc->sceneName+"  /  "+object.name+" · 动画事件").c_str(),nullptr,false,!app.s.running))
+                command={std::nullopt,0,sc->sceneId,object.id};
             ui::PopID();
         }
         if(entry.type==Meshes||entry.type==Images)for(const auto& o:sc->space.objects){
@@ -785,7 +807,7 @@ void drawPrefabs(App& app) {
 
 void drawMaterials(App& app) {
     sync(app);
-    if(app.s.project.space.adventure){materialStudio(app);return;}
+    if(app.s.project.space.enabled){materialStudio(app);return;}
     Command command;
     const auto size=ui::GetContentRegionAvail();
     std::vector<Entry> gallery;

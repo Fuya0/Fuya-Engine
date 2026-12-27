@@ -51,7 +51,7 @@ struct Vertex {
     float4 x: INST0; float4 y: INST1; float4 z: INST2;
     float4 base: INST3;
     float4 params: INST4;
-    float4 surface: INST5;
+    float3 surface: INST5;
 #ifdef SKIN
     uint4 joints: BLENDINDICES0;
     float4 weights: BLENDWEIGHT0;
@@ -78,7 +78,7 @@ void deform(inout Vertex v){
     [unroll] for(int j=0;j<4;++j){
         float w=v.weights[j];
         if(w>0){
-            uint a=(uint(v.surface.w)+v.joints[j])*8;
+            uint a=(uint(v.surface.z)+v.joints[j])*8;
             p+=w*(v.p.x*bones[a].xyz + v.p.y*bones[a+1].xyz + v.p.z*bones[a+2].xyz + bones[a+3].xyz);
             n+=w*(v.n.x*bones[a+4].xyz + v.n.y*bones[a+5].xyz + v.n.z*bones[a+6].xyz);
         }
@@ -89,7 +89,17 @@ void deform(inout Vertex v){
 }
 float3 worldPos(Vertex v){
     float4 q=float4(v.p,1);
-    return float3(dot(q,v.x),dot(q,v.y),dot(q,v.z));
+    float3 pos=float3(dot(q,v.x),dot(q,v.y),dot(q,v.z));
+    // Bend only the tips. The same world displacement is used in the sun
+    // and colour passes. No per-frame CPU matrix updates for an entire grove.
+    if(FRONTIER&&v.base.w>.249&&v.base.w<.5){
+        bool tree=round(v.base.w*255.)==83.;
+        float tip=max(0.,pos.y-v.y.w+(tree?.48*length(v.y.xyz):0.));
+        float gust=dot(float2(v.x.w,v.z.w),tree?float2(.243,.177):float2(.73,.414));
+        float bend=sin(gust+TIME*(tree?1.41:2.257))*tip*(tree?.0142:.146);
+        pos.xz+=float2(bend,.51*bend);
+    }
+    return pos;
 }
 struct Depth {float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};
 Depth shadowVS(Vertex v){
@@ -109,10 +119,11 @@ Pixel worldVS(Vertex v){
     float3 sq=float3(dot(t[0],t[0]),dot(t[1],t[1]),dot(t[2],t[2]));
     p.norm=normalize(mul(m,v.n/max(sq,.000001)));
     p.local=v.p;
-    p.base=float4(v.base.rgb*v.tint.bgr,v.base.w);
+    uint tag=uint(round(v.base.w*255.));
+    p.base=float4(v.base.bgr*v.tint.bgr,float(tag&63));
     p.params=v.params;
     p.material=v.surface.xy;
-    if(v.surface.z>.5){
+    if((tag&128)!=0){
         // glTF material factors stay with the primitive through every pose.
         p.material.x=v.pbr.x;
         p.params.y=v.pbr.y;
@@ -510,7 +521,10 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     return data;
 }
 struct Instance {
-    XMFLOAT4 x,y,z,base,params,surface;
+    XMFLOAT4 x,y,z;
+    unsigned base{}; // BGRA8, A carries the surface kind and two flags
+    XMFLOAT4 params;
+    XMFLOAT3 surface;
 };
 // Linear and sRGB variants cannot share an SRV or a mip chain. Entries stay
 // alive for both editor views, with content comparison once per view.
@@ -658,7 +672,7 @@ struct Frustum {
 };
 struct Mesh {
     ComPtr<ID3D11Buffer> geometry;
-    unsigned vertices{},start{};
+    unsigned vertices{},start{},page{};
     bool skin{};
     Bounds bounds;
     // One stream per mesh. The overlap is shared between the two draw ranges.
@@ -774,7 +788,8 @@ struct DrawList{
         batches.clear();stream.clear();overrides.clear();ground.clear();lake.clear();
         instances=skinned=paletteBase=0;
     }
-    Mesh& lookup(ID3D11Device* device,const studio::Project& project,const Object3D& item,float time){
+    Mesh& lookup(ID3D11Device* device,const studio::Project& project,const Object3D& item,float time,
+                 const studio::Space* scene=nullptr){
         if(item.shape==Mesh3D::Pilot)return primitives[unsigned(Mesh3D::Sphere)];
         if(item.shape!=Mesh3D::Model){
             auto index=unsigned(item.shape);
@@ -818,6 +833,7 @@ struct DrawList{
                 state.previousLoop=state.previous!="death"&&state.previous!="hit"&&state.previous!="attack";
                 state.blend=item.blend;
                 studio::bindTracks(state,item);
+                if(scene)studio::bindFooting(state,item,*scene);
                 if(!studio::gltfPalette(m.imported,state,palette)||palette.empty()||
                    stream.size()+palette.size()>524288)return primitives[0];
                 paletteBase=UINT(stream.size());
@@ -947,6 +963,12 @@ struct DrawList{
         bool eye=true,light=true;
         if(!mesh.skin){
             Bounds bounds=mesh.bounds.transformed(world);
+            if(&mesh==&primitives[9]||kind==19){
+                float wind=.18f*(bounds.hi.y-bounds.lo.y);
+                if(kind==19)wind*=.12f;
+                bounds.lo.x-=wind;bounds.hi.x+=wind;
+                bounds.lo.z-=wind;bounds.hi.z+=wind;
+            }
             eye=eyeFrustum.sees(bounds);
             light=(&mesh!=&primitives[aura] && &mesh!=&lake && lightFrustum.sees(bounds));
             if(!eye&&!light)return;
@@ -955,9 +977,11 @@ struct DrawList{
         Instance a;
         auto t=XMMatrixTranspose(world);
         XMStoreFloat4(&a.x,t.r[0]);XMStoreFloat4(&a.y,t.r[1]);XMStoreFloat4(&a.z,t.r[2]);
-        a.base={float((rgb>>16)&255)/255,float((rgb>>8)&255)/255,float(rgb&255)/255,kind};
+        unsigned wind=(&mesh==&primitives[9]||kind==19)?64u:0u;
+        unsigned tag=unsigned(kind)|wind|(authored?128u:0u);
+        a.base=(rgb&0x00ffffffu)|(tag<<24);
         a.params={glow,rough,sel,seed};
-        a.surface={metallic,flash,authored?1.f:0.f,mesh.skin?float(paletteBase):0.f};
+        a.surface={metallic,flash,mesh.skin?float(paletteBase):0.f};
         if(mesh.skin)++skinned;
         (!light?mesh.colors:!eye?mesh.shadows:mesh.batch).push_back(a);
         ++instances;
@@ -980,6 +1004,7 @@ struct World {
     XMMATRIX root{XMMatrixIdentity()};
     float selected{};
     void part(int mesh,V3 pos,V3 size,unsigned rgb,float glow=0,float rough=.5f,float kind=0,V3 rot={},float seed=0,float metallic=0){
+        if(mesh==9&&space.frontier.enabled)rot.x=0;
         list.add(list.primitives[mesh],transform(size,rot,pos)*root,rgb,kind,glow,rough,selected,seed,metallic);
     }
     void auraAt(V3 pos,V3 size,unsigned rgb,float intensity){
@@ -1168,11 +1193,6 @@ struct World {
             auto turns=o.rotation;
             bool crown=o.shape==Mesh3D::Model||o.shape==Mesh3D::Pyramid;
             bool wood=o.shape==Mesh3D::Cylinder;
-            if(crown){
-                float sway=.813f*std::sin(.243f*p.x+.177f*p.z+time*1.41f);
-                turns.z+=sway;
-                turns.x+=.51f*sway;
-            }
             auto& mesh=wood?list.primitives[trunk]:list.lookup(device,project,o,time);
             list.add(mesh,transform(scale,turns,p),o.color,crown?19.f:wood?20.f:22.f,
                      o.glow,o.roughness,0,1-fade,o.metallic);
@@ -1199,7 +1219,7 @@ struct World {
         if(jewel&&o.shape==Mesh3D::Crystal)
             root=XMMatrixRotationY(.95f*time+float(o.id)) * root;
         bool gltf=o.shape==Mesh3D::Model&&studio::gltfName(o.mesh);
-        auto& mesh=list.surface(list.lookup(device,project,o,time),project,o);
+        auto& mesh=list.surface(list.lookup(device,project,o,time,&space),project,o);
         auto size=gltf?V3{o.size.y,o.size.y,o.size.y}:o.size;
         list.add(mesh,XMMatrixScaling(size.x,size.y,size.z)*root,o.color,gltf?13.f:float(kind),o.glow,
             o.roughness,selected,0,o.metallic,o.flash,gltf&&o.authoredMaterial);
@@ -1246,7 +1266,11 @@ struct World {
     }
 };
 
+#include "instance_cache.inl"
+#include "postprocess.inl"
 struct Target {
+    InstanceCache instances;
+    FilmFrame film;
     unsigned width{},height{};
     ComPtr<ID3D11Texture2D> color,resolved;
     ComPtr<ID3D11RenderTargetView> target;
@@ -1281,13 +1305,14 @@ struct Target {
 };
 class Renderer {
     DrawList list_;
+    FilmChain film_;
     std::array<Target,2> targets_{};
     ComPtr<ID3D11DeviceContext> deferred_;
     ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_,lakeVS_;
     ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_,waterPS_;
     ComPtr<ID3D11ShaderResourceView> noiseField_;
     ComPtr<ID3D11InputLayout> layout_,skinLayout_;
-    ComPtr<ID3D11Buffer> constants_,instances_,bones_,surface_;
+    ComPtr<ID3D11Buffer> constants_,bones_,surface_;
     ComPtr<ID3D11ShaderResourceView> palette_;
     ComPtr<ID3D11SamplerState> tile_;
     ComPtr<ID3D11RasterizerState> state_;
@@ -1296,7 +1321,7 @@ class Renderer {
     ComPtr<ID3D11SamplerState> sampler_;
     ComPtr<ID3D11BlendState> addLight_;
     ComPtr<ID3D11DepthStencilState> noWrite_;
-    UINT samples_{1},capacity_{},boneCapacity_{};
+    UINT samples_{1},boneCapacity_{};
     static constexpr UINT mapSize=shadowSize;
     static ComPtr<ID3DBlob> compile(const char* entry,const char* profile,bool skin=false){
         ComPtr<ID3DBlob> blob,log;
@@ -1332,7 +1357,7 @@ class Renderer {
         static_assert(sizeof(studio::GltfSkinVertex)==80&&sizeof(studio::GltfBone)==128);
         static_assert(sizeof(Surface)==32);
         static_assert(sizeof(GltfVertex)==48&&offsetof(GltfVertex,color)==24&&offsetof(GltfVertex,metallic)==28);
-        static_assert(sizeof(Instance)==96);
+        static_assert(sizeof(Instance)==80&&offsetof(Instance,params)==52&&offsetof(Instance,surface)==68);
         constexpr auto data=DXGI_FORMAT_R32G32B32A32_FLOAT;
         constexpr auto per=D3D11_INPUT_PER_INSTANCE_DATA;
         const D3D11_INPUT_ELEMENT_DESC layout[]={
@@ -1342,7 +1367,8 @@ class Renderer {
             {"MATERIAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,28,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,40,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"INST",0,data,1,0,per,1},{"INST",1,data,1,16,per,1},{"INST",2,data,1,32,per,1},
-            {"INST",3,data,1,48,per,1},{"INST",4,data,1,64,per,1},{"INST",5,data,1,80,per,1},
+            {"INST",3,DXGI_FORMAT_R8G8B8A8_UNORM,1,48,per,1},{"INST",4,data,1,52,per,1},
+            {"INST",5,DXGI_FORMAT_R32G32B32_FLOAT,1,68,per,1},
             {"BLENDINDICES",0,DXGI_FORMAT_R32G32B32A32_UINT,0,48,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"BLENDWEIGHT",0,data,0,64,D3D11_INPUT_PER_VERTEX_DATA,0}
         };
@@ -1539,28 +1565,6 @@ class Renderer {
             dc->Unmap(bones_.Get(),0);
             dc->VSSetShaderResources(6,1,palette_.GetAddressOf());
         }
-        if(capacity_<list_.instances){
-            D3D11_BUFFER_DESC desc{};
-            desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
-            desc.Usage=D3D11_USAGE_DYNAMIC;
-            desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
-            unsigned growth=std::max(1024u,2*list_.instances);
-            desc.ByteWidth=UINT(sizeof(Instance))*growth;
-            check(d->CreateBuffer(&desc,nullptr,&instances_),"Create instance stream");
-            capacity_=growth;
-        }
-        D3D11_MAPPED_SUBRESOURCE map{};
-        check(dc->Map(instances_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map),"Stream 3D instances");
-        UINT offset=0;
-        for(auto* m:list_.batches){
-            m->start=offset;
-            for(auto* range:{&m->shadows,&m->batch,&m->colors}){
-                if(range->empty())continue;
-                std::memcpy(static_cast<Instance*>(map.pData)+offset,range->data(),range->size()*sizeof(Instance));
-                offset+=UINT(range->size());
-            }
-        }
-        dc->Unmap(instances_.Get(),0);
     }
 public:
     unsigned skinCount{},textureCount{},lightCount{};
@@ -1584,6 +1588,7 @@ public:
         updateContacts(device,space,camera);
         binLights(device,camera);
         upload(device,camera);
+        image.instances.stage(device,list_.batches);
         auto* dc=deferred_.Get();
         dc->RSSetState(state_.Get());
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1604,7 +1609,7 @@ public:
                             (depthPass?depthVS_.Get():worldVS_.Get());
             if(m==&list_.lake)vs=lakeVS_.Get();
             dc->VSSetShader(vs,nullptr,0);
-            ID3D11Buffer* streams[]={m->geometry.Get(),instances_.Get()};
+            ID3D11Buffer* streams[]={m->geometry.Get(),image.instances.pages[m->page].buffer.Get()};
             const UINT stride[]={m->skin?UINT(sizeof(studio::GltfSkinVertex)):UINT(sizeof(GltfVertex)),sizeof(Instance)};
             constexpr UINT offsets[]={0,0};
             dc->IASetVertexBuffers(0,2,streams,stride,offsets);
@@ -1678,12 +1683,20 @@ public:
         draw(glow);
         dc->OMSetRenderTargets(0,nullptr,nullptr);
         if(samples_>1)dc->ResolveSubresource(image.resolved.Get(),0,image.color.Get(),0,DXGI_FORMAT_B8G8R8A8_UNORM);
+        UINT postPasses=0;
+        if(space.post.enabled){
+            postPasses=film_.apply(device,dc,painter,image.resolved.Get(),image.film,image.width,image.height,space.post);
+            triangles+=postPasses;draws+=postPasses;
+        }
         ComPtr<ID3D11CommandList> commands;
         check(dc->FinishCommandList(FALSE,&commands),"Finish 3D pass");
+        UINT updates=image.instances.updated;
+        timer.geometry(list_.instances,list_.instances-updates,updates*UINT(sizeof(Instance)),postPasses);
         timer.beginSpatial(gpu,draws,triangles);
+        image.instances.submit(gpu);
         gpu->ExecuteCommandList(commands.Get(),TRUE);
         timer.endSpatial(gpu);
-        return image.bitmap.Get();
+        return postPasses?image.film.bitmap.Get():image.bitmap.Get();
     }
 };
 } // namespace spatial

@@ -335,8 +335,9 @@ struct Actor {
 struct Expedition {
     std::vector<Actor> actors;
     int player{},kills{},enemies{},checkpoint{},rigids{},paths{},shards{};
-    bool attackHeld{},dodgeHeld{},interactHeld{};
+    bool attackHeld{},dodgeHeld{},interactHeld{},markerHeld{};
     float attackQueue{},comboWindow{},heading{},pitch{},shake{},freeze{},cameraArm{},zoneTime{},hitMarker{};
+    int destination{}; // Optional compass target, local to the current journey.
     std::string objective;
 };
 struct World {

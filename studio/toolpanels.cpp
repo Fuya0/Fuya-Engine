@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <format>
+#include <set>
 
 namespace studio {
 void focusGraphNode(int id); // graph.cpp
@@ -111,13 +112,21 @@ bool matches(const CatalogEntry& e,const ToolsState& t){
     if(t.filter==1&&(e.state==AssetHealth::Ready||e.state==AssetHealth::Loose))return false;
     if(t.filter==2&&(!e.links.empty()||e.index<0))return false;
     if(t.filter==3&&e.index>=0)return false;
-    if(t.filter>=4&&int(e.kind)!=t.filter-4)return false;
+    if(t.filter>=4&&t.filter<=7&&int(e.kind)!=t.filter-4)return false;
+    if(t.filter==8&&(e.index<0||t.catalog.duplicate[e.index]<0))return false;
+    if(t.filter==9&&t.catalog.collections.contains(e.id))return false;
+    if(!t.collection.empty()){
+        auto it=t.catalog.collections.find(e.id);
+        if(it==t.catalog.collections.end()||it->second!=t.collection)return false;
+    }
+    if(t.scope&&!std::any_of(e.links.begin(),e.links.end(),[&](auto& link){return link.scene==t.scope;}))return false;
     if(t.query.empty())return true;
     auto contains=[&](std::string_view value){
         const auto lower=[](char c){return c>='A'&&c<='Z'?c+32:int(c);};
         return std::search(value.begin(),value.end(),t.query.begin(),t.query.end(),
             [&](char a,char b){return lower(a)==lower(b);})!=value.end();
     };
+    if(auto it=t.catalog.collections.find(e.id);it!=t.catalog.collections.end()&&contains(it->second))return true;
     if(contains(e.name)||contains(e.id)||contains(e.hash))return true;
     for(auto& link:e.links)if(contains(link.label))return true;
     return false;
@@ -136,11 +145,20 @@ void catalogList(App& a){
     ui::TableSetupColumn("状态",ImGuiTableColumnFlags_WidthFixed,58*a.scale);
     ui::TableSetupColumn("引用",ImGuiTableColumnFlags_WidthFixed,38*a.scale);
     ui::TableHeadersRow();
-    if(std::none_of(list.begin(),list.end(),[&](const auto& e){return e.id==t.selectedAsset&&matches(e,t);}))
-        t.selectedAsset.clear();
-    for(const auto& e:list){
-        if(!matches(e,t))continue;
-        if(t.selectedAsset.empty())t.selectedAsset=e.id;
+    std::vector<const CatalogEntry*> rows;
+    bool found=false;
+    for(const auto& e:list)if(matches(e,t)){
+        rows.push_back(&e);found|=e.id==t.selectedAsset;
+    }
+    if(t.order)std::stable_sort(rows.begin(),rows.end(),[&](auto* x,auto* y){
+        if(t.order==1)return x->bytes>y->bytes;
+        if(t.order==2)return x->links.size()>y->links.size();
+        return x->name<y->name;
+    });
+    if(!found)t.selectedAsset=rows.empty()?std::string{}:rows.front()->id;
+    ImGuiListClipper clip;clip.Begin(int(rows.size()));
+    while(clip.Step())for(int i=clip.DisplayStart;i<clip.DisplayEnd;++i){
+        const auto& e=*rows[i];
         ui::PushID(e.id.c_str());
         ui::TableNextRow();
         if(showFormat){ui::TableNextColumn();ui::TextColored(colors[int(e.kind)],"%s",formats[int(e.kind)]);}
@@ -182,6 +200,18 @@ void assetInfo(App& a,const CatalogEntry& e){
     ui::TextColored(colors[int(e.kind)],"%s",formats[int(e.kind)]);
     ui::SameLine();ui::TextWrapped("%s",e.name.c_str());
     ui::TextDisabled("v%d   %s   /   %llu B",e.version,e.hash.c_str(),static_cast<unsigned long long>(e.bytes));
+    if(auto it=t.catalog.collections.find(e.id);it!=t.catalog.collections.end())ui::TextColored(mint,"集合   %s",it->second.c_str());
+    if(e.index>=0&&t.catalog.duplicate[e.index]>=0){
+        ui::TextColored(amber,"相同内容    /    点击查看引用");
+        for(auto& row:t.catalog.entries)if(row.index>=0&&row.index!=e.index&&
+            t.catalog.duplicate[row.index]==t.catalog.duplicate[e.index]){
+            ui::PushID(row.index);
+            if(ui::SmallButton(row.name.c_str())){
+                t.collection.clear();t.filter=t.scope=0;t.query.clear();t.selectedAsset=row.id;
+            }
+            ui::PopID();
+        }
+    }
     if(e.state==AssetHealth::Changed)ui::TextColored(amber,"磁盘  %s",e.diskHash.c_str());
     if(ui::SmallButton("复制 ID")){
         ui::SetClipboardText(e.id.c_str());a.s.say(L"资源 ID 已复制到剪贴板");
@@ -231,8 +261,34 @@ void assetInfo(App& a,const CatalogEntry& e){
 
 void App::refreshTools(){
     discoverPlugins(tools.host,automated?workspace/L"plugins":home/L".codex"/L"plugins");
-    if(tools.catalog.project!=s.document)tools.selectedAsset.clear();
-    scanCatalog(tools.catalog,s);
+    auto& cat=tools.catalog;
+    if(cat.project!=s.document){tools.selectedAsset.clear();tools.collection.clear();tools.scope=0;tools.editCollection.clear();}
+    // File-change notification handles are private to the editor thread. Large,
+    // idle catalogs do not read or stat every file on each watcher tick.
+    struct Watch {
+        fs::path path;HANDLE handle{INVALID_HANDLE_VALUE};
+        ~Watch(){if(handle!=INVALID_HANDLE_VALUE)FindCloseChangeNotification(handle);}
+        bool changed(const fs::path& folder){
+            if(path!=folder||handle==INVALID_HANDLE_VALUE){
+                if(handle!=INVALID_HANDLE_VALUE)FindCloseChangeNotification(handle);
+                path=folder;
+                handle=FindFirstChangeNotificationW(folder.c_str(),FALSE,
+                    FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_SIZE|FILE_NOTIFY_CHANGE_LAST_WRITE);
+                return true;
+            }
+            if(WaitForSingleObject(handle,0)==WAIT_TIMEOUT)return false;
+            if(!FindNextChangeNotification(handle)){FindCloseChangeNotification(handle);handle=INVALID_HANDLE_VALUE;}
+            return true;
+        }
+    };
+    static Watch watch;
+    bool changed=!s.document.empty()&&watch.changed(s.document.parent_path()/L"assets");
+    static bool dirty=false;
+    bool wasDirty=dirty;dirty=s.dirty;
+    if(changed||cat.entries.size()<256)s.watch();
+    if(changed||!cat.initialized||cat.project!=s.document||cat.revision!=s.assetRevision||
+       cat.reloads!=s.reloads||cat.entries.size()<256||!cat.error.empty())scanCatalog(cat,s);
+    else if(s.dirty||wasDirty)updateReferences(cat,s);
 }
 
 void App::pluginsPanel(){
@@ -299,7 +355,7 @@ void App::catalogPanel(){
     ui::SetNextItemWidth(std::clamp(width*.30f,110*scale,320*scale));
     ui::InputTextWithHint("##search","名称、引用、ID",&t.query);
     ui::SameLine();ui::SetNextItemWidth(103*scale);
-    ui::Combo("##filter",&t.filter,"全部资源\0待处理\0未引用\0未导入\0PNG\0WAV\0Lua\0模型\0");
+    ui::Combo("##filter",&t.filter,"全部资源\0待处理\0未引用\0未导入\0PNG\0WAV\0Lua\0模型\0重复内容\0未分组\0");
     if(width>375*scale)ui::SameLine();
     if(ui::Button("扫描"))scanCatalog(cat,s,true);
     hint("重新读取磁盘内容，检查指纹、大小与引用");
@@ -322,6 +378,50 @@ void App::catalogPanel(){
         if(ui::Button("导入文件")){go(Op::Import);scanCatalog(cat,s);}
         ui::EndDisabled();return;
     }
+    std::set<std::string> groups;
+    for(auto& pair:cat.collections)groups.insert(pair.second);
+    if(!groups.contains(t.collection))t.collection.clear();
+    if(t.scope&&!s.project.scene(t.scope))t.scope=0;
+    ui::SetNextItemWidth(108*scale);
+    if(ui::BeginCombo("##folder",t.collection.empty()?"全部集合":t.collection.c_str())){
+        if(ui::Selectable("全部集合",t.collection.empty()))t.collection.clear();
+        for(auto& group:groups)if(ui::Selectable(group.c_str(),group==t.collection))t.collection=group;
+        ui::EndCombo();
+    }
+    ui::SameLine();ui::SetNextItemWidth(126*scale);
+    if(ui::BeginCombo("##scope",t.scope?s.project.scene(t.scope)->sceneName.c_str():"所有场景")){
+        if(ui::Selectable("所有场景",!t.scope))t.scope=0;
+        for(auto* scene:s.orderedScenes()){
+            ui::PushID(scene->sceneId);
+            if(ui::Selectable(scene->sceneName.c_str(),scene->sceneId==t.scope))t.scope=scene->sceneId;
+            ui::PopID();
+        }
+        ui::EndCombo();
+    }
+    if(width>366*scale)ui::SameLine();
+    ui::SetNextItemWidth(96*scale);ui::Combo("##sort",&t.order,"默认顺序\0大小降序\0引用降序\0文件名\0");
+    ui::SameLine();
+    if(ui::Button("整理集合")){t.editCollection=t.collection;ui::OpenPopup("##groups");}
+    size_t count=0;double used=0;
+    for(auto& e:cat.entries)if(matches(e,t)){++count;used+=double(e.bytes);}
+    if(ui::BeginPopup("##groups")){
+        ui::Text("将文件归入本地集合   /   不移动源文件");
+        ui::SetNextItemWidth(276*scale);ui::InputTextWithHint("##name","集合名，留空则移出集合",&t.editCollection);
+        ui::BeginDisabled(t.editCollection.size()>96||count==0);
+        if(ui::Button("仅选中项")&&organizeAssets(cat,{t.selectedAsset},t.editCollection)){
+            t.collection=t.editCollection;ui::CloseCurrentPopup();
+        }
+        ui::SameLine();
+        if(ui::Button(std::format("全部筛选结果 ({})",count).c_str())){
+            std::vector<std::string> ids;
+            for(auto& e:cat.entries)if(matches(e,t))ids.push_back(e.id);
+            if(organizeAssets(cat,ids,t.editCollection)){t.collection=t.editCollection;ui::CloseCurrentPopup();}
+        }
+        ui::EndDisabled();ui::EndPopup();
+    }
+    if(width>829*scale)ui::SameLine();
+    ui::TextDisabled("%zu 项  %.1f MB    /    已导入 %.1f MB    重复 %.1f KB",count,used/1048576.,
+        double(cat.total)/1048576.,double(cat.redundant)/1024.);
     if(ui::BeginChild("##index",{wideLayout?width-std::clamp(width*.39f,257*scale,399*scale):0,
         wideLayout?0:147*scale}))catalogList(*this);
     ui::EndChild();

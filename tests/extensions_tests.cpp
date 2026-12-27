@@ -116,12 +116,16 @@ void catalogTests(const fs::path& folder){
     CHECK(db.find("ping.wav")->links.front().usage==Usage::Graph);
     CHECK(db.find("loose.obj")->state==AssetHealth::Loose&&db.find("missing.obj")->state==AssetHealth::Missing);
     CHECK(scanCatalog(db,s)&&!db.readCount&&!db.writes);
+    CHECK(db.duplicate[1]==1&&db.duplicate[2]==1&&db.redundant==tri.size()*2);
     const auto tile=*db.find("tile.obj");
     CHECK(tile.id.size()==36&&tile.state==AssetHealth::Ready&&tile.id!=db.find("missing.obj")->id);
+    CHECK(organizeAssets(db,{tile.id,db.find("sky.png")->id},"山林 / 秋"));
+    CHECK(!organizeAssets(db,{tile.id,"stale"},"bad")&&db.collections.at(tile.id)=="山林 / 秋");
     AssetCatalog again;
     CHECK(scanCatalog(again,s)&&again.find("tile.obj")->id==tile.id&&again.find("tile.obj")->version==1);
+    CHECK(again.collections.size()==2&&again.collections.at(tile.id)=="山林 / 秋");
     level.sceneName="更新";
-    CHECK(scanCatalog(db,s)&&db.writes==2&&db.readCount==0);
+    CHECK(updateReferences(db,s)&&db.writes==2&&db.readCount==0);
     write(dir/L"tile.obj","invalid");
     CHECK(scanCatalog(db,s)&&db.readCount==1&&db.writes==1);
     CHECK(db.find("tile.obj")->state==AssetHealth::Changed);
@@ -141,6 +145,29 @@ void catalogTests(const fs::path& folder){
     CHECK(scanCatalog(db,s,true)&&db.readCount==5&&db.writes==0);
     CHECK(scanCatalog(db,s)&&db.readCount==0&&db.writes==0);
 }
+void scaleTests(const fs::path& folder){
+    Session session;
+    session.document=folder/L"scale.fuya";
+    auto& p=session.project;
+    const std::string body="-- staged asset\n";
+    for(int i=0;i<4096;++i)p.assets.push_back({"test"+std::to_string(i)+".lua",Kind::Lua,body});
+    p.space.adventure=true;p.space.objects.emplace_back().role=Role3D::Player;
+    p.assets[100].name="slash.wav";p.assets[100].kind=Kind::Audio;
+    p.space.frontier.canopy=p.assets[3000].name;
+    auto& track=p.space.objects.emplace_back().tracks.emplace_back();
+    track.events.push_back({.5f,3,p.assets.back().name});
+    AssetCatalog catalog;
+    CHECK(scanCatalog(catalog,session)&&catalog.entries.size()==4096&&catalog.writes==4096);
+    CHECK(catalog.find("slash.wav")->links.size()==1);
+    CHECK(catalog.redundant==body.size()*4095&&catalog.find("test3000.lua")->links.size()==1);
+    CHECK(catalog.find("test4095.lua")->links.size()==1&&catalog.find("test3001.lua")->links.empty());
+    CHECK(scanCatalog(catalog,session)&&!catalog.readCount&&!catalog.writes);
+    std::vector<std::string> ids;
+    for(auto& row:catalog.entries)ids.push_back(row.id);
+    CHECK(organizeAssets(catalog,ids,"World")&&catalog.collections.size()==4096);
+    CHECK(organizeAssets(catalog,ids,"")&&catalog.collections.empty());
+    std::cout<<"4096 records indexed, "<<catalog.redundant<<" duplicate bytes, no rescan writes.\n";
+}
 } // namespace
 
 int main(){
@@ -148,7 +175,7 @@ int main(){
     try{
         auto path=fs::absolute(__FILE__).parent_path().parent_path()/L".codex"/L"tools7"/
             (L"test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
-        pluginTests(path/L"plugins");catalogTests(path/L"catalog");
+        pluginTests(path/L"plugins");catalogTests(path/L"catalog");scaleTests(path/L"scale");
         std::cout<<"Extension host and SQLite catalog checks passed.\n";
     }catch(const std::exception& e){
         std::cerr<<e.what()<<'\n';

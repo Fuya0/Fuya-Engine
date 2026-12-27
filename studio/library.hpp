@@ -19,7 +19,7 @@ struct LibraryState {
     unsigned revision{~0u};
     std::vector<WavePreview> waves;
     int folder{},sort{},type{},index{-1},lastAsset{-1};
-    bool rows{};
+    bool rows{},expandSurface{},focusLandscape{};
     std::string filter,prefabFilter;
     int scene{},entity{};
     std::string original,expression;

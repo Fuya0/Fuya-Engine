@@ -46,6 +46,29 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
     auto point=[&](V3 v){return Vec2{x+(.5f+v.x/m.terrain.span)*side,y+(.5f-v.z/m.terrain.span)*side};};
     title(L"N",x+16,y+4,16,cream);
     face(c,cream,{{x+22,y+27},{x+16,y+45},{x+22,y+41},{x+28,y+45}});
+    // Reserve symbols first, then try several label positions. Dense towns
+    // should never cover the hero, another label or a quest marker.
+    struct Area{float x,y,w,h;};
+    std::vector<Area> occupied;
+    auto reserve=[&](Vec2 p,float r){occupied.push_back({p.x-r,p.y-r,2*r,2*r});};
+    reserve(point(hero.pos),12);
+    for(auto& o:m.objects)if(o.role==Role3D::Pickup||o.role==Role3D::Beacon||o.role==Role3D::Exit||o.id==scene.story.boss)
+        reserve(point(o.pos),o.role==Role3D::Beacon?4.f:8.f);
+    auto caption=[&](Vec2 p,const std::wstring& tag,Color hue){
+        float width=12+13.f*tag.size();
+        for(auto delta:{Vec2{-width*.5f,12},Vec2{-width*.5f,-33},Vec2{13,-10},Vec2{-13-width,-10},
+                        Vec2{12,13},Vec2{-width-12,13},Vec2{12,-34},Vec2{-width-12,-34},Vec2{13,36},Vec2{-width-13,36}}){
+            float sx=p.x+delta.x,sy=p.y+delta.y;
+            if(sx<x||sy<y||sx+width>x+side||sy+21>y+side)continue;
+            if(std::any_of(occupied.begin(),occupied.end(),[&](const Area& area){
+                return sx<area.x+area.w+1&&sx+width+1>area.x&&sy<area.y+area.h+1&&sy+22>area.y;
+            }))continue;
+            occupied.push_back({sx,sy,width,21});
+            c.line(p.x,p.y,std::clamp(p.x,sx,sx+width),std::clamp(p.y,sy,sy+21),hue,1);
+            c.rect(sx,sy,width,21,ink,4);c.text(tag,sx,sy,width,21,12,hue,Align::Center,true);
+            break;
+        }
+    };
     for(auto& o:m.objects){
         bool boss=o.id==scene.story.boss;
         if(o.role!=Role3D::Pickup&&o.role!=Role3D::Beacon&&o.role!=Role3D::Exit&&!boss)continue;
@@ -55,9 +78,7 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
             c.circle(p.x,p.y,4,ink);c.circle(p.x,p.y,2.8f,rgb(0xff9e62));
             if(o.name.find("篝火")==std::string::npos){
                 auto tag=wide(o.name).substr(0,6);
-                float width=16+14.f*tag.size();
-                float sx=std::clamp(p.x-width*.5f,x,x+side-width),sy=p.y+12;
-                c.rect(sx,sy,width,21,ink,4);c.text(tag,sx,sy,width,21,12,cream,Align::Center,true);
+                caption(p,tag,cream);
             }
             continue;
         }
@@ -66,11 +87,15 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
         if(o.visible)face(c,tone,{{p.x,p.y-5},{p.x+3,p.y},{p.x,p.y+5},{p.x-3,p.y}});
         if(o.role==Role3D::Exit)continue; // The exit sits above the tower.
         auto label=wide(o.name.substr(0,o.name.find("  ·"))).substr(0,8);
-        float width=std::min(128.f,16+14.f*label.size());
-        float sx=std::clamp(p.x-width*.5f,x,x+side-width),sy=p.y+10;
-        c.rect(sx,sy,width,21,ink,5);c.text(label,sx,sy,width,21,12,tone,Align::Center,true);
+        caption(p,label,tone);
     }
     auto pos=point(hero.pos);
+    auto* destination=m.find(world.expedition.destination);
+    if(destination){
+        auto pin=point(destination->pos);
+        c.line(pos.x,pos.y,pin.x,pin.y,rgb(0x80fbe3,.8f),1.4f);
+        c.ring(pin.x,pin.y,11,jade,2.4f);
+    }
     float a=m.camera.yaw*.0174532925f;
     auto tip=[&](float r,float angle){return Vec2{pos.x+r*std::sin(angle),pos.y-r*std::cos(angle)};};
     c.circle(pos.x,pos.y,11,ink);c.ring(pos.x,pos.y,10,jade,1.5f);
@@ -90,7 +115,8 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
         c.text(std::to_wstring(int(std::round(d)))+L" m",rail+152,at,70,28,13,jade,Align::Right,true);
     }
     c.line(rail,y+354,rail+224,y+354,rgb(0x355260),1);
-    title(L"◆   目标      ●   营火      ▲   你",rail,y+364,14,gold);
-    title(std::to_wstring(int(m.terrain.span))+L" m     /     北向上",rail,y+394,13,mist);
+    title(L"Q / E   切换导航点",rail,y+362,14,gold);
+    if(destination)title(L"导航     "+wide(destination->name).substr(0,10),rail,y+390,14,jade);
+    else title(std::to_wstring(int(m.terrain.span))+L" m     /     北向上",rail,y+390,13,mist);
     title(L"松开 M   返回原野",rail,y+side-29,14,jade);
 }

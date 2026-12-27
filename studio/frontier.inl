@@ -1,6 +1,6 @@
 // The expedition is an editable project. There are no world coordinates in
 // the player. Routes, the logbook, character tracks and camps serialize normally.
-void frontierGame(Project& p){
+void frontierGame(Project& p,bool horizon){
     using T=Trigger;using P=Prize;
     p.title="雾海行纪";p.sceneName="序幕  /  风帆";p.onWin=2;
     p.assets.push_back({"eclipse.glb",Kind::Mesh,bossGlb()});
@@ -33,9 +33,18 @@ function update(self,dt)
             break
         end
     end
-    self.text=place.."    "..log.count.." / "..#places.."    ·    "..math.floor(log.metres).." m"
+    self.text=place.."  "..log.count.." / "..#places.."  ·  "..math.floor(log.metres).." m"
 end
 )lua"});
+    if(horizon){
+        p.title="苍岚远境";
+        auto& script=p.assets.back().data;
+        script.insert(script.find("function update"),R"lua(places[8]={-355,300,"白鲸岬"}
+places[9]={-350,-285,"朱砂关"}
+places[10]={344,-320,"鸣沙塔"}
+places[11]={352,300,"星坠谷"}
+)lua");
+    }
     for(int id:{1,4,5}){
         auto& card=id==1?static_cast<Scene&>(p):p.scenes.emplace_back();
         card.sceneId=id;
@@ -45,6 +54,11 @@ end
         if(id==1){
             title(1,"T H E    M I S T   /   A T L A S");
             title(2,"雾海行纪");title(3,"循着三枚风印的回声，绘完最后一张海图。");
+            if(horizon){
+                title(1,"F A R    H O R I Z O N S");
+                title(2,"苍岚远境");title(3,"点亮三座风庭，或循山脊去看四方奇境。");
+                m.post.enabled=true;
+            }
             title(4,"进入原野");title(5,"M  地图     Shift  疾跑     F  交谈");
             title(6,"C  继续旅程     F2  存档     F3  读档");
             m.camera={{-1.66f,1.36f,0},4,3,5.8f,44,false};
@@ -64,32 +78,56 @@ end
     Highlands v(s,1);v.initialize();
     auto& m=s.space;m.frontier={true,31415,24,2,"spruce.obj",true};m.clearEnemies=false;
     m.theme=3;m.speed=9;m.fall=-12;m.light=1.32f;m.sun={-.50f,.67f,.67f};m.camera={{0,.64f,0},0,9,6.35f,59,true};
-    auto& t=m.terrain;t.span=512;t.n=257;t.grass=mapNames[0];t.rock=mapNames[1];
+    auto& t=m.terrain;t.span=horizon?1024.f:512.f;
+    if(horizon){
+        s.sceneName="苍岚  /  四方境";m.post.enabled=true;
+        m.post.bloom=.18f;m.post.exposure=-.09f;m.post.antialias=.32f;
+        m.frontier.density=28;m.speed=10.4f;
+    }
+    t.n=257;t.grass=mapNames[0];t.rock=mapNames[1];
     t.heights.resize(t.n*t.n);t.paint.resize(t.n*t.n);
     // Each road is painted on the same triangle grid as physics and navigation.
     struct Way{float x,z;};
-    constexpr Way stops[]={{0,-40},{-130,-36},{127,34},{0,145},{0,202},{115,-110},{-130,125},{0,12}};
-    constexpr int roads[][2]={{0,7},{7,1},{7,2},{7,3},{1,6},{1,0},{6,3},{2,3},{3,4},{2,5},{0,5}};
-    auto strip=[](float x,float z,Way a,Way b){
+    constexpr Way stops[]={{0,-40},{-130,-36},{127,34},{0,145},{0,202},{115,-110},{-130,125},{0,12},{-355,300},{-350,-285},{344,-320},{352,300}};
+    constexpr int roads[][2]={{0,7},{7,1},{7,2},{7,3},{1,6},{1,0},{6,3},{2,3},{3,4},{2,5},{0,5},{6,8},{8,9},{1,9},{9,10},{5,10},{10,11},{11,8},{2,11},{4,11},{8,4}};
+    auto strip=[horizon](float x,float z,Way a,Way b){
         float dx=b.x-a.x,dz=b.z-a.z;
         float k=std::clamp(((x-a.x)*dx+(z-a.z)*dz)/(dx*dx+dz*dz),0.f,1.f);
-        return std::hypot(x-a.x-k*dx,z-a.z-k*dz);
+        float u=x-a.x-k*dx,v=z-a.z-k*dz;
+        if(horizon&&std::max({std::abs(a.x),std::abs(a.z),std::abs(b.x),std::abs(b.z)})>250){
+            // Bend only the longer trails, preserving all branches at their endpoints.
+            float bend=.043f*std::sin(k*6.2831853f)*std::sin(k*3.14159265f);
+            u+=bend*dz;v-=bend*dx;
+        }
+        return std::hypot(u,v);
     };
     for(int iz=0;iz<t.n;++iz)for(int ix=0;ix<t.n;++ix){
         auto [x,unused,z]=t.point(ix,iz);
         float d=1000;
-        for(auto& r:roads)d=std::min(d,strip(x,z,stops[r[0]],stops[r[1]]));
+        for(auto& r:roads)if(horizon||(r[0]<8&&r[1]<8))d=std::min(d,strip(x,z,stops[r[0]],stops[r[1]]));
         float valley=std::clamp((d-5)*.03f,0.f,1.f);
-        float rim=std::max(0.f,std::max(std::abs(x),std::abs(z))-223);
+        float rim=std::max(0.f,std::max(std::abs(x),std::abs(z))-(horizon?452:223));
         float basin=std::hypot(x-115,z+110);
+        if(horizon){
+            float inlet=5*std::sin(.113f*z)+3*std::sin(.09f*x+.08f*z);
+            basin=std::min({basin,std::hypot((x+297)*.79f,(z-190)*1.2f)-28+inlet,
+                            std::hypot((x-225)*1.18f,(z-343)*.86f)-16+inlet});
+        }
         float h=4.6f+1.5f*std::sin(z*.064f)+1.13f*std::cos(.063f*x+.026f*z)+
             .7f*std::cos(x*.12f-z*.042f)+.033f*std::max(0.f,z)+rim*.62f;
         h+=valley*(7+4.6f*std::cos(.054f*x+.061f*z)+2.85f*std::sin(x*.13f-z*.08f));
+        if(horizon){
+            float outer=std::clamp((std::hypot(x,z)-180)*.009f,0.f,1.f);
+            float ridges=std::cos(.021f*x-.032f*z+std::sin(.038f*z)*1.2f);
+            float peaks=std::sin(.032f*x+.015f*z+1.5f*std::cos(x*.023f));
+            h+=outer*(5+valley*(10+7*peaks+6*ridges));
+        }
         h=std::lerp(-.43f+.12f*std::sin(.18f*z),h,std::clamp((basin-42+3*std::cos(x*.16f))/26,0.f,1.f));
         auto i=iz*t.n+ix;t.heights[i]=h;
-        t.paint[i]=static_cast<unsigned char>(255*std::clamp(std::max(3.22f-d+.52f*std::cos(.64f*x-z*.75f),1.35f-h),0.f,1.f));
+        t.paint[i]=static_cast<unsigned char>(255*std::clamp(std::max((horizon?4.3f:3.22f)-d+.52f*std::cos(.64f*x-z*.75f),1.35f-h),0.f,1.f));
     }
     v.actor(0,-40,false,false,0);auto& hero=m.objects.front();hero.health=195;hero.name="绘图师  ·  砚";applyTrailPreset(hero);
+    hero.footing.enabled=horizon;
     s.lives=195;
     Entity log;log.id=1;log.name="越野手记";log.script="atlas.lua";log.shape=Shape::Label;log.ui=true;
     log.x=-350;log.y=-65;log.w=212;log.h=16;log.color=0xd5f8eb;s.entities.push_back(log);
@@ -168,6 +206,56 @@ end
             rim.rotation.y=j*60.f;
         }
     }
+    if(horizon){
+        // Reuse exactly the same per-vertex coverage masks as the editor brush.
+        t.foliage.resize(t.heights.size());
+        for(int z=0;z<t.n;++z)for(int x=0;x<t.n;++x){
+            auto q=t.point(x,z);
+            auto& value=t.foliage[z*t.n+x];
+            if(std::hypot(q.x+21,q.z+35)<15)value=39;
+            if(std::hypot(q.x-22,q.z+23)<14)value=54;
+            if(std::hypot(q.x-12,q.z+39)<8)value=79;
+            for(int j=0;j<4;++j){
+                auto a=stops[8+j];float r=std::hypot(q.x-a.x,q.z-a.z);
+                if(r<56)value=static_cast<unsigned char>(r<22?1:(j+1)*16+6);
+            }
+        }
+        const char* names[]{"白鲸岬","朱砂关","鸣沙塔","星坠谷"};
+        constexpr unsigned colors[]{0x80ffe9,0xff7454,0xffc34e,0x81aaff};
+        for(int j=0;j<4;++j){
+            auto [x,z]=stops[8+j];auto hue=colors[j];
+            v.fire(x,z);m.objects.back().name=names[j];v.lamp(x,2,z,hue,15,12);
+            v.add(R::Heal,M::Crystal,"远行露",{x+1.5f,1,z},{.83f,1.5f,.83f},hue,.47f);
+            for(int k=0;k<10;++k){
+                float a=k*.62831853f+.314159f,cx=std::cos(a),cz=std::sin(a);
+                float u=x+cx*17,w=z+cz*17;
+                if(j==0){ // Two rows of curved ivory ribs along the cape.
+                    u=x+(k<5?1:-1)*10.f;w=z+6.f*(k%5-2);
+                    float h=19.f-std::abs(k%5-2)*3.f;
+                    auto& rib=v.add(R::Decor,M::Crystal,"鲸骨",{u,h*.43f,w},{2.7f,h,3.5f},0xf9ecd0);
+                    rib.rotation.z=k<5?25.f:-25.f;
+                    detail(M::Crystal,"潮光",{u,h*.9f,w},{1.42f,2.8f,1.42f},hue,.53f);
+                }else if(j==1){
+                    float h=10+(k%2)*3.f;
+                    v.pillar(u,w,h,2.2f);detail(M::Box,"檐座",{u,h,w},{5.6f,.7f,5.6f},0xffbc66);
+                    v.add(R::Decor,M::Pyramid,"赤瓦",{u,h+1.7f,w},{6.8f,3.2f,6.8f},0xd33e1e);
+                    detail(M::Box,"赤帛",{u-cx*1.3f,h-3,w-cz*1.3f},{1.65f,5.45f,.22f},hue).rotation.y=90.f-a*57.29578f;
+                }else if(j==2){
+                    float h=k*3.1f+1.4f;
+                    auto& disc=v.add(R::Decor,M::Cylinder,"鸣沙盘",{x,h,z+14},{16-k*1.1f,1.65f,16-k*1.1f},k%2?hue:0xa66f4a,.08f);
+                    disc.rotation.z=4;
+                    detail(M::Crystal,"琥珀",{u,1.7f,w},{1.8f,4,1.8f},hue,.54f);
+                }else{
+                    float h=4.f+(k%3)*4;
+                    v.add(R::Decor,M::Crystal,"陨星",{u,h*.43f,w},{5,h,4},hue,.14f).rotation.x=20;
+                    detail(M::Crystal,"星屑",{u-cx*1.5f,h+2,w-cz*1.5f},{1,2,1},0xf1fdff,.62f);
+                }
+            }
+            auto& dial=v.add(R::Decor,M::Ring,names[j],{x,19,z},{16,16,1.2f},hue,.54f);
+            dial.rotation.y=j*40.f;dial.rotation.x=j*13.f;
+            v.add(R::Decor,M::Crystal,"天枢",{x,19,z},{3.2f,9,3.2f},0xffda88,.71f);
+        }
+    }
     v.actor(0,202,true,false,180,1.54f);auto& keeper=m.objects.back();
     keeper.name="悬日塔  ·  碎帆者";keeper.mesh="eclipse.glb";keeper.pace=3.86f;keeper.mass=440;
     keeper.vision=340;keeper.awareness=18;keeper.health=480;keeper.damage=24;keeper.reach=3;keeper.brain=sentryTree();
@@ -182,4 +270,15 @@ end
     v.portal(222);
     for(auto& o:m.objects)if(o.role==R::Exit)o.name="归航之门";v.place(); // Ground all authored landmarks.
     p.activate(2);
+    if(horizon){ // Bake once and share each finish across the map.
+        auto& world=p.space;
+        world.surfaces={surfacePreset(0),surfacePreset(1),surfacePreset(2)};
+        auto& jade=world.surfaces[0];jade.nodes[1].rgb={.25f,.52f,.48f};
+        jade.nodes[3].frequency=3;jade.metal=.24f;jade.depth=.2f;jade.rough=.58f;
+        for(auto& o:world.objects){
+            if(o.name=="断柱"&&o.pos.z<0&&std::abs(o.pos.x)<15)seedSurface(p,o,0);
+            if(o.name=="古驿山门"||o.name=="檐座")seedSurface(p,o,1);
+            if(o.name=="凌空栈道"||o.name=="鸣沙盘")seedSurface(p,o,2);
+        }
+    }
 }

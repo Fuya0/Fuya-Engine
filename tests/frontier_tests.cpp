@@ -9,11 +9,11 @@
 namespace {
 using namespace studio;
 void check(bool ok,const std::string& text){if(!ok)throw std::runtime_error(text);}
-void run(){
+void run(bool horizon){
     auto dir=fs::current_path()/".codex"/"qa"/("open-"+std::to_string(GetTickCount64()));
     Session editor;
-    auto file=dir/"Mist.fuya";
-    if(!editor.ruins(file,false,true,false,true))throw std::runtime_error(utf8(editor.message));
+    auto file=dir/(horizon?"Horizon.fuya":"Mist.fuya");
+    if(!editor.ruins(file,false,true,false,!horizon,horizon))throw std::runtime_error(utf8(editor.message));
     std::string error;
     Project p;
     if(!loadProject(p,file,error))throw std::runtime_error(error);
@@ -21,6 +21,23 @@ void run(){
     auto& m=p.space;
     check(m.frontier.enabled&&!m.find(1)->tracks.empty(),"missing world / layers");
     m.frontier.radius=6;check(!saveProject(p,file,error),"unbounded streaming radius");m.frontier.radius=2;
+    if(horizon){
+        check(m.post.enabled&&m.surfaces.size()==3&&m.find(1)->footing.enabled&&m.terrain.span==1024,"tools");
+        auto& mask=m.terrain.foliage;auto oldMask=mask;
+        mask.pop_back();check(!saveProject(p,file,error),"partial coverage mask");mask=oldMask;
+        mask[0]=95;check(!saveProject(p,file,error),"unknown biome");mask=oldMask;
+        m.post.bloom=42;check(!saveProject(p,file,error),"invalid bloom");m.post=editor.project.space.post;
+        Space patch;patch.frontier.enabled=true;patch.frontier.density=0;
+        patch.terrain.n=33;patch.terrain.span=128;patch.terrain.heights.resize(1089);patch.terrain.paint.resize(1089);
+        patch.terrain.foliage.assign(1089,31);previewRegion(patch,{});
+        auto initial=patch.scenery;check(initial&&initial->size()>500,"density override");
+        patch.terrain.foliage.assign(1089,1);previewRegion(patch,{});check(patch.scenery->empty(),"erase vegetation");
+        patch.terrain.foliage.assign(1089,31);previewRegion(patch,{});check(*initial==*patch.scenery,"stable brush");
+        patch.frontier.density=22;patch.terrain.foliage.clear();previewRegion(patch,{});initial=patch.scenery;
+        patch.terrain.foliage.assign(1089,0);patch.terrain.foliage[0]=1;previewRegion(patch,{});
+        auto eastHalf=[](const auto& v){std::vector<V3> result;for(auto& o:v)if(o.pos.x>0)result.push_back(o.pos);return result;};
+        check(eastHalf(*initial)==eastHalf(*patch.scenery),"unrelated foliage unchanged");
+    }
     auto& event=m.find(1)->tracks.front().events.front();
     auto old=event;event={.5f,3,"missing.wav"};check(!saveProject(p,file,error),"missing event audio");event=old;
     Game g;g.saveFolder(dir/"saves");
@@ -44,12 +61,12 @@ void run(){
     pages.view(p,p,live,{0,0,0}); // Obsolete request before it publishes.
     v=visit({127,0,34});
     check(v->asset("clan1.png")&&!v->asset("clan0.png")&&pages.profile().cellDrops>0,"evict far texture");
-    visit({255,0,255});check(pages.profile().cells==9,"finite world boundary");
+    visit({m.terrain.span*.5f-1,0,m.terrain.span*.5f-1});check(pages.profile().cells==9,"finite world boundary");
     visit({-130,0,-36});check(*live.scenery==*first,"stable regeneration");
     g.tick(.02f,{.interact=true});g.tick(.02f,{});
     check(g.world().journal.node==2,"opening");
     auto initial=g.world().entities.front().text;
-    check(initial.find("1 / 7")!=std::string::npos,"Lua logbook: "+initial);
+    check(initial.find(horizon?"1 / 11":"1 / 7")!=std::string::npos,"Lua logbook: "+initial);
     bool sprint=false;
     for(int t=0;t<1600;++t){
         g.tick(1.f/120,{.left=true,.sprint=true});
@@ -60,12 +77,12 @@ void run(){
     }
     auto here=live.find(1)->pos;
     check(here.x< -116&&sprint,"crossed four cells in one scene");
-    check(g.world().entities.front().text.find("2 / 7")!=std::string::npos,"second landmark");
+    check(g.world().entities.front().text.find(horizon?"2 / 11":"2 / 7")!=std::string::npos,"second landmark");
     if(!g.saveSlot(dir/"trip.sav",error))throw std::runtime_error(error);
     Game fresh;check(fresh.start(p,error),"restart");if(!fresh.loadSlot(dir/"trip.sav",error))throw std::runtime_error(error);
     check(fresh.world().space.find(1)->pos==here,"restored hero position");
     fresh.tick(.01f,{});
-    check(fresh.world().entities.front().text.find("2 / 7")!=std::string::npos,"persistent Lua exploration");
+    check(fresh.world().entities.front().text.find(horizon?"2 / 11":"2 / 7")!=std::string::npos,"persistent Lua exploration");
     survey_qa::Route trip;
     Game flight;if(!flight.start(p,error))throw std::runtime_error(error);
     flight.saveFolder(dir/"journey");
@@ -84,7 +101,8 @@ void run(){
     check(flight.world().sceneId==4&&flight.world().totalScore==3,"full survey ending");
     Game restart;check(restart.start(p,error),"restart after ending");
     restart.saveFolder(dir/"journey");restart.tick(.016f,{.resume=true});restart.tick(.016f,{});
-    check(restart.world().sceneId==2&&restart.world().entities.at(0).text.find("7 / 7")!=std::string::npos,"seven landmarks");
+    check(restart.world().sceneId==2&&restart.world().entities.at(0).text.find(horizon?"11 / 11":"7 / 7")!=std::string::npos,"all landmarks");
+    check(!restart.world().space.find(p.story.boss)->visible,"do not replay the defeated boss on restore");
     auto stat2=pages.profile();
     std::cout<<"OPEN OK "<<stat2.built<<" loaded "<<stat2.retired<<" retired, "
              <<stat2.cellImports<<" decoded "<<stat2.cellDrops<<" released, x="<<here.x<<"\n";
@@ -92,6 +110,6 @@ void run(){
 }
 int main(){
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    try{run();}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    try{run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     CoUninitialize();
 }

@@ -225,6 +225,53 @@ void layered(){
     verifyPalette(m,fading);
     std::cout<<"Layered motion: mask / curves / events / fade / CPU and GPU palette OK\n";
 }
+void footholds(){
+    GltfModel m;std::string why;
+    check(parseGltf(heroGlb(false),m,why),why);
+    Object3D hero;hero.mesh="ranger.glb";hero.size={.8f,1.9f,.8f};hero.role=Role3D::Player;hero.pos.y=.95f;
+    hero.footing.enabled=true;hero.footing.offset=0;
+    Space scene;auto& t=scene.terrain;
+    t.n=17;t.span=16;t.heights.resize(289);t.paint.resize(289);
+    GltfBlend state{"idle",0,true};
+    std::vector<GltfBone> bones;FootReport report;
+    bindFooting(state,hero,scene,&report);
+    auto sample=[&](const char* name){
+        check(gltfPalette(m,state,bones)&&report.mapped,"auto-map leg joints");
+        std::cout<<name<<"  pelvis "<<report.pelvisShift<<"  residual m";
+        for(auto& leg:report.legs)std::cout<<"  "<<leg.beforeError<<" -> "<<leg.afterError;
+        std::cout<<"\n";
+        for(auto& leg:report.legs){
+            check(leg.found&&leg.weight==1&&std::abs(leg.afterError)<.002f,"ground contact failed");
+            check(distance(leg.up,leg.normal)<.002f,"ankle slope alignment");
+            for(int k:{0,1})check(std::abs(distance(leg.before[k],leg.before[k+1])-
+                distance(leg.after[k],leg.after[k+1]))<.0001,"unstretched leg");
+        }
+        verifyPalette(m,state);
+    };
+    sample("level");
+    state.time=.65f;sample("breathing");
+    for(int j=0;j<t.n*t.n;++j)t.heights[j]=(j%17-8)*.55f;
+    sample("slope");hero.rotation.y=37;sample("turned");hero.rotation.y=0;
+    check(report.pelvisShift<-.015f,"pelvis compensation");
+    std::fill(t.heights.begin(),t.heights.end(),0.f);
+    auto& step=scene.objects.emplace_back();step.role=Role3D::Platform;step.pos={.35f,.1f,0};step.size={.7f,.2f,3};
+    sample("20 cm step");
+    auto& right=report.legs[1];
+    check(right.beforeError<-.16f&&distance(right.before[1],right.after[1])>.05f,"raised knee");
+    hero.footing.joints=report.nodes;
+    sample("explicit rig");
+    hero.footing.joints[1]=hero.footing.joints[3];
+    check(gltfPalette(m,state,bones)&&!report.mapped,"invalid mapping falls back to original pose");
+    hero.footing.joints.fill(-1);hero.footing.strength=0;
+    check(gltfPalette(m,state,bones)&&distance(right.before[2],right.after[2])<1e-6,"weight zero");
+    hero.footing.strength=1;hero.motion=Motion3D::Jump;
+    check(gltfPalette(m,state,bones)&&!right.found,"airborne bypass");
+    hero.motion=Motion3D::Run;state.clip="run";state.time=.165f;
+    check(gltfPalette(m,state,bones)&&std::min(right.weight,report.legs[0].weight)<.5f,"running swing preserved");
+    step.pos.y=3;hero.motion=Motion3D::Idle;state.clip="idle";state.time=0;
+    sample("overhead ignored");
+    hero.footing.tilt=80;check(!validFootRig(hero.footing),"invalid limits");
+}
 void basic(){
     check(gltfName("a.GLB")&&gltfName("a.gltf")&&!gltfName("asset.obj"),"file type");
     auto json=[](const std::string& uri){
@@ -242,6 +289,6 @@ void basic(){
 }
 }
 int main(){
-    try{basic();texturesAndMix();layered();skin(false);skin(true);return 0;}
+    try{basic();texturesAndMix();layered();footholds();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

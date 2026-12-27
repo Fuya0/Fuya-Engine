@@ -39,7 +39,7 @@ constexpr const char* mapTitles[]{"基色","法线","金属粗糙","遮蔽","自
 Object3D* paintTarget(App& app){
     auto& space=app.s.project.space;
     auto* obj=space.find(app.object3D);
-    return space.adventure&&obj&&obj->role!=Role3D::Light?obj:nullptr;
+    return space.enabled&&obj&&obj->role!=Role3D::Light?obj:nullptr;
 }
 void assignTexture(App& app,int slot,const std::string& name){
     auto* obj=paintTarget(app);
@@ -101,34 +101,6 @@ struct TileStyle {
     }
 };
 
-// WIC encodes in memory. The regular project save path writes new images
-// transactionally and includes them in both reimport and single-EXE builds.
-std::string pngTile(IWICImagingFactory& factory,std::vector<BYTE>& pixels,UINT n){
-    using Microsoft::WRL::ComPtr;
-    auto check=[](HRESULT hr){if(FAILED(hr))throw std::runtime_error("PNG encoder failed");};
-    ComPtr<IWICStream> stream;
-    check(factory.CreateStream(&stream));
-    std::string out(4u*n*n+16384,0);
-    check(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(out.data()),DWORD(out.size())));
-    ComPtr<IWICBitmapEncoder> encoder;
-    check(factory.CreateEncoder(GUID_ContainerFormatPng,nullptr,&encoder));
-    check(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache));
-    ComPtr<IWICBitmapFrameEncode> frame;
-    check(encoder->CreateNewFrame(&frame,nullptr));check(frame->Initialize(nullptr));
-    check(frame->SetSize(n,n));
-    WICPixelFormatGUID format=GUID_WICPixelFormat24bppBGR;
-    check(frame->SetPixelFormat(&format));
-    if(format!=GUID_WICPixelFormat24bppBGR)throw std::runtime_error("Unsupported PNG format");
-    check(frame->WritePixels(n,3*n,UINT(pixels.size()),pixels.data()));
-    check(frame->Commit());check(encoder->Commit());
-    ULARGE_INTEGER pos{};
-    check(stream->Seek({},STREAM_SEEK_CUR,&pos));
-    frame.Reset();encoder.Reset();stream.Reset();
-    if(!pos.QuadPart||pos.QuadPart>out.size())throw std::runtime_error("Invalid PNG size");
-    out.resize(size_t(pos.QuadPart));
-    return out;
-}
-
 std::array<Asset,3> makeTiles(const TileStyle& style,const std::string& id){
     using Microsoft::WRL::ComPtr;
     ComPtr<IWICImagingFactory> factory;
@@ -150,12 +122,13 @@ std::array<Asset,3> makeTiles(const TileStyle& style,const std::string& id){
     return result;
 }
 
-bool bakeTile(App& app,const TileStyle& style,bool apply){
+auto makeTiles(const SurfaceGraph& graph,const std::string& id){return bakeSurface(graph,id);}
+bool bakeTile(App& app,const auto& style,bool apply){
     auto& s=app.s;
     auto& p=s.project;
     auto* obj=paintTarget(app);
     if(s.running||(apply&&!obj))return false;
-    if(p.assets.size()>253)return s.say(L"至少需要 3 个空余资源位置",true);
+    if(p.assets.size()>4093)return s.say(L"至少需要 3 个空余资源位置",true);
     try{
         std::string id;
         auto taken=[&]{
@@ -236,7 +209,7 @@ void assignMaps(App& app){
     }
 }
 
-void materialStudio(App& app){
+void classicTiles(App& app){
     static TileStyle style;
     auto scale=app.scale;
     auto available=ui::GetContentRegionAvail();
@@ -282,3 +255,6 @@ void materialStudio(App& app){
     ui::EndDisabled();
     ui::PopStyleVar(2);
 }
+
+
+#include "surface_board.inl"

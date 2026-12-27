@@ -141,7 +141,7 @@ bool launch(App& a,const fs::path& file) {
         a.automated?LONG(H):std::min<LONG>(1040,desktop.bottom-desktop.top-86)};
     AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
     const int width=r.right-r.left,height=r.bottom-r.top;
-    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 1.1    /    Studio",WS_OVERLAPPEDWINDOW,
+    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 1.2    /    Studio",WS_OVERLAPPEDWINDOW,
         (desktop.right+desktop.left-width)/2,(desktop.top+desktop.bottom-height)/2,width,height,
         nullptr,nullptr,wc.hInstance,&a);
     if(!a.window)throw std::runtime_error("Cannot create editor window");
@@ -159,8 +159,8 @@ bool launch(App& a,const fs::path& file) {
     }
     DragAcceptFiles(a.window,TRUE);
     fs::create_directories(a.projects);
-    auto doc=file.empty()?a.projects/L"雾海行纪"/L"雾海行纪.fuya":file;
-    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.ruins(doc,false,true,false,true):a.s.open(doc);
+    auto doc=file.empty()?a.projects/L"苍岚远境"/L"苍岚远境.fuya":file;
+    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.ruins(doc,false,true,false,false,true):a.s.open(doc);
     if(!loaded) {
         MessageBoxW(a.window,a.s.message.c_str(),L"项目打开失败",MB_ICONWARNING);
         auto scratch=a.projects/(L"空白项目-"+std::to_wstring(GetTickCount64()))/L"空白项目.fuya";
@@ -188,7 +188,7 @@ bool launch(App& a,const fs::path& file) {
         const double elapsed=std::chrono::duration<double>(now-before).count();before=now;
         a.current.frame=float(elapsed*1000);
         a.watchTime+=elapsed;a.frameTime+=elapsed;
-        if(a.watchTime>.32){a.watchTime=0;a.s.watch();a.refreshTools();}
+        if(a.watchTime>.32){a.watchTime=0;a.refreshTools();}
         const bool live=a.s.running&&!a.s.paused;
         if(live!=lastRun){clock.reset();lastRun=live;}
         if(a.preview&&!live&&a.s.selected())

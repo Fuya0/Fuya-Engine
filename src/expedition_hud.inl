@@ -18,7 +18,7 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
         c.text(L"M",27,132,22,26,13,gold,Align::Center,true);
         std::wstring readout=L"按住打开地图";
         if(world)for(auto& e:world->entities)if(e.visible&&e.ui&&e.shape==Shape::Label&&!e.script.empty()&&e.x<0&&!e.text.empty()){readout=wide(e.text).substr(0,25);break;}
-        c.text(readout,56,132,174,26,13,mint,Align::Left,true);
+        c.text(readout,51,132,181,26,readout.size()>20?11.f:12.f,mint,Align::Left,true);
     }
     auto* state=world&&world->expedition.player?&world->expedition:nullptr;
     auto* pilot=state?&state->actors.front():nullptr;
@@ -106,6 +106,17 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
         case Role3D::Exit:c.ring(x,y,5,m.unlocked?mint:fog,2);break;
         case Role3D::Beacon:c.circle(x,y,2.4f,rgb(0xff9748));break;
         default:break;
+        }
+    }
+    if(state&&state->destination){
+        if(auto* destination=m.find(state->destination)){
+            auto d=destination->pos-hero->pos;
+            float r=std::hypot(d.x,d.z),k=53/std::max(.01f,r);
+            float x=rx+dot(d,right)*k,y=ry+(d.x*right.z-d.z*right.x)*k;
+            c.line(rx,ry,x,y,rgb(0x63ffe1,.52f),1.5f);c.circle(x,y,7,ink);diamond(x,y,5,mint);
+            c.rect(rx-71,ry+94,142,24,ink,8);
+            auto label=wide(destination->name).substr(0,6)+L"   "+std::to_wstring(int(r))+L" m";
+            c.text(label,rx-70,ry+94,140,24,13,mint,Align::Center,true);
         }
     }
     face(c,fog,{{rx,ry-7},{rx+5,ry+5},{rx,ry+3},{rx-5,ry+5}});

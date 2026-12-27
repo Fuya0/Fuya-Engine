@@ -89,6 +89,8 @@ F4 sampleTrack(const Track& t,float seconds){
 }
 struct GltfPoseData {
     std::vector<Node> nodes;
+    std::vector<Mat> rest;
+    std::array<int,6> legNodes{};
     std::vector<unsigned> order,indices;
     std::vector<Bone> bones;
     std::vector<Point> points;
@@ -193,13 +195,8 @@ std::vector<Node> mixedPose(const GltfModel& model,const GltfBlend& state){
     return pose;
 }
 
-// glTF matrices are column-major. Reading the bytes as row-major DirectX
-// matrices transposes them, so a local-to-parent matrix multiplies on the left.
-struct PoseBone {XMMATRIX position,normal;};
-bool matrices(const GltfModel& model,const GltfBlend& state,std::vector<PoseBone>& palette){
-    if(!model.pose)return false;
-    auto& data=*model.pose;
-    auto pose=mixedPose(model,state);
+#include "foot_ik.inl"
+std::vector<XMMATRIX> worldPose(const GltfPoseData& data,const std::vector<Node>& pose){
     std::vector<XMMATRIX> world(pose.size());
     for(auto i:data.order){
         auto& n=pose[i];
@@ -207,10 +204,21 @@ bool matrices(const GltfModel& model,const GltfBlend& state,std::vector<PoseBone
             XMMatrixRotationQuaternion(unit(XMLoadFloat4(&n.q)))*XMMatrixTranslationFromVector(XMLoadFloat4(&n.t));
         world[i]=n.parent<0?m:m*world[n.parent];
     }
+    return world;
+}
+// glTF matrices are column-major. Reading the bytes as row-major DirectX
+// matrices transposes them, so a local-to-parent matrix multiplies on the left.
+struct PoseBone {XMMATRIX position,normal;};
+bool matrices(const GltfModel& model,const GltfBlend& state,std::vector<PoseBone>& palette){
+    if(!model.pose)return false;
+    auto& data=*model.pose;
+    auto pose=mixedPose(model,state);
+    auto world=worldPose(data,pose);
     auto flip=XMMatrixScaling(1,1,-1);
     auto centre=data.centre;
     auto normalize=flip*XMMatrixTranslation(-centre.x,-centre.y,-centre.z)*
                    XMMatrixScaling(data.scale,data.scale,data.scale);
+    if(state.actor)foot::solve(data,state,world,normalize);
     palette.reserve(data.bones.size());
     for(auto& b:data.bones){
         auto m=XMLoadFloat4x4(&b.inverseBind)*world[b.node];
@@ -581,6 +589,12 @@ void parse(const cgltf_data& d,GltfModel& model){
     check(span>1e-6f,"glTF 缺少有效尺寸");
     data.scale=1/span;
     data.centre=(high+low)*.5f;
+    data.legNodes=foot::autoMap(model.nodeNames);
+    if(model.joints){
+        auto rest=worldPose(data,data.nodes);
+        data.rest.resize(rest.size());
+        for(size_t i=0;i<rest.size();++i)XMStoreFloat4x4(&data.rest[i],rest[i]);
+    }
     model.extent=size*data.scale;
 }
 }

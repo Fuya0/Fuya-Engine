@@ -164,6 +164,9 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
                 !(std::abs(o.pos.x)<1e5f&&std::abs(o.pos.y)<1e5f&&std::abs(o.pos.z)<1e5f&&std::abs(o.rotation.y)<1e7f))return false;
             if(o.id==f.player&&(!o.visible||o.pos.y<=w.space.fall))return false;
         }
+        // Snap defeated actors to the end of their death animation. Saves
+        // can be triggered on the lethal hit, before the visual fade completes.
+        for(auto& a:f.actors)if(a.hp==0){a.death=1;w.space.find(a.id)->visible=false;}
         ScriptBank bank;
         if(!legacy&&!readScripts(in,*p,bank,error))return false;
         in>>std::ws;if(!in.eof())return false;

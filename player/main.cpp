@@ -366,7 +366,7 @@ int run(HINSTANCE instance, const Options& options) {
                 if(window.held[vk]!=down)SendMessageW(window.handle,down?WM_KEYDOWN:WM_KEYUP,vk,0);
             };
             key(VK_LEFT,p.left);key(VK_RIGHT,p.right);key(VK_UP,p.up);key(VK_DOWN,p.down);key(VK_SPACE,p.action);key('J',p.attack);
-            key(VK_SHIFT,p.sprint);key('M',p.atlas);
+            key(VK_SHIFT,p.sprint);key('M',p.atlas);key('E',p.rightCam);key('Q',p.leftCam);
             key('F',p.interact);key('1',p.storm);key('2',p.ward);
         }
         if(options.blank3D&&frame==20)SendMessageW(window.handle,WM_KEYDOWN,VK_UP,0);
@@ -419,7 +419,7 @@ int run(HINSTANCE instance, const Options& options) {
             if(++frame==24){
                 auto& live=game.world();
                 if(live.sceneId!=2||live.score!=3||live.journal.gear!=15||live.entities.empty()||
-                   live.entities.front().text.find("7 / 7")==std::string::npos||!stage.streaming().cells)
+                   live.entities.front().text.find(live.space.terrain.span>900?"11 / 11":"7 / 7")==std::string::npos||!stage.streaming().cells)
                     throw std::runtime_error("Lost exploration after process exit");
                 canvas.savePng(L".codex/qa/resume11.png");complete=true;
             }
@@ -427,13 +427,18 @@ int run(HINSTANCE instance, const Options& options) {
             auto& live=game.world();auto info=stage.streaming();
             if(survey.frame==12)canvas.savePng(L".codex/qa/title11.png");
             if(survey.frame==39)canvas.savePng(L".codex/qa/intro11.png");
-            if(survey.frame==79&&live.atlas){canvas.savePng(L".codex/qa/atlas11.png");survey.mapped=true;}
+            if(survey.frame==79&&live.atlas&&live.expedition.destination){canvas.savePng(L".codex/qa/atlas11.png");survey.mapped=true;}
             if(survey.frame==113)canvas.savePng(L".codex/qa/meadow11.png");
             if(live.expedition.player&&!survey.lake){
                 auto pos=live.space.find(live.expedition.player)->pos;
                 if(std::hypot(pos.x-115,pos.z+110)<35){
                     canvas.savePng(L".codex/qa/lake11.png");survey.lake=true;
                 }
+            }
+            if(live.expedition.player&&survey.detour==0&&live.space.terrain.span>900){
+                auto pos=live.space.find(live.expedition.player)->pos;
+                float d=std::hypot(pos.x+355,pos.z-300);
+                if(d>36&&d<50)canvas.savePng(L".codex/qa/cape12.png");
             }
             if(live.journal.windup>0&&!survey.boss){
                 canvas.savePng(L".codex/qa/boss11.png");survey.boss=true;
