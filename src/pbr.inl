@@ -9,6 +9,9 @@ float3 film(float3 x){
 float3 toLinear(float3 s){
     return lerp(s/12.92,pow(max(0.,(s+.055)/1.055),2.4),step(.04045,s));
 }
+)sh"
+#include "live_material.inl"
+R"sh(
 float3 schlick(float3 f0,float cosine){
     float r=saturate(1-cosine);
     return f0+(1-f0)*(r*r*r*r*r);
@@ -74,7 +77,7 @@ float3 lightSum(float3 p,float3 n,float3 v,float3 albedo,float metal,float nv,fl
     }
     return total;
 }
-float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest){
+float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest,bool live){
     float3 pos=p.world;
     if(mat==13&&dot(n,v)<0)n=-n; // two-sided cloth and imported open surfaces
     float metal=mat==18?0.:saturate(p.material.x);
@@ -149,7 +152,11 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
     float3 albedo=toLinear(saturate(base));
     float3 emissive=(albedo+base*.211)*max(0.,emission);
     float2 uv=p.uvPaint.xy*repeatUV;
-    [branch] if(mat==18){
+    [branch] if(live){
+        if(alphaTest&&(flags&1))clip(albedoTex.Sample(tile,uv).a-alphaCutoff);
+        liveSurface(p,v,n,albedo,rough,metal,ao,emissive);
+        edgeLight=0;
+    }else if(mat==18){
         // Hand-painted rock weight plus automatic steep-face coverage. The
         // irregular stone edge breaks up the grid at the width of a footstep.
         float2 atlas=pos.xz*.246;
@@ -257,18 +264,34 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         color=lerp(lum,color,1.09);
         color=saturate((color-.424)*1.13+.418);
     }
+    float3 finalColor=color;
     if(FRONTIER){
-        float layer=1.-smoothstep(-4.,14.,pos.y-EYE.y);
-        float path=max(0.,dist-rightRay.w);
-        fog=1.-exp2(-path*(.0057+.0059*layer));
-        float silver=pow(saturate(dot(-v,keyDirection())),12.);
-        float3 air=lerp(vapor(),sunColor,.224*silver);
-        if(mat==13)color+=float3(.147,.102,.07)*rim*silver;
-        return float4(lerp(color,air,fog),1);
+#ifdef ATMOSPHERE
+        if(ATMOSPHERE)finalColor=aerialPerspective(color,pos,-v,dist);
+        else
+#endif
+        {
+            float layer=1.-smoothstep(-4.,14.,pos.y-EYE.y);
+            float path=max(0.,dist-rightRay.w);
+            fog=1.-exp2(-path*(.0057+.0059*layer));
+            float silver=pow(saturate(dot(-v,keyDirection())),12.);
+            float3 air=lerp(vapor(),sunColor,.224*silver);
+            if(mat==13)color+=float3(.147,.102,.07)*rim*silver;
+            finalColor=lerp(color,air,fog);
+        }
+    }else{
+        if(mat==14)fog=max(fog,saturate(.25+dist*.007));
+        float3 hazeColor=lerp(haze(),sunColor,.14*saturate(dot(SUN,-v)));
+        finalColor=lerp(color,hazeColor,saturate(fog));
     }
-    if(mat==14)fog=max(fog,saturate(.25+dist*.007));
-    float3 hazeColor=lerp(haze(),sunColor,.14*saturate(dot(SUN,-v)));
-    color=lerp(color,hazeColor,saturate(fog));
-    return float4(color,1);
+    return float4(finalColor,1);
+}
+float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest){
+    return shadeMaterial(p,n,v,dist,base,q,mat,emission,rough,alphaTest,false);
+}
+float4 graphPS(Pixel p):SV_TARGET{
+    float3 v=EYE-p.world;
+    return shadeMaterial(p,normalize(p.norm),normalize(v),length(v),p.base.rgb,p.local,
+                         (int)p.base.a,p.params.x,p.params.y,alphaCutoff>0,true);
 }
 )sh"

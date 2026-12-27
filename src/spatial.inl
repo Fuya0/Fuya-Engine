@@ -16,6 +16,9 @@ cbuffer Camera : register(b0) {
     float4 scene; // local light count, terrain mode, inverse shadow map size
     PointLight lights[16];
     float4 contactOrigin;
+    float4 weather; // turbidity, cloud cover, mist density, wind multiplier
+    float4 lake;    // wave amplitude, clarity and screen pixel size
+    float4 waterInfo,wakes[10];
 };
 cbuffer Surface : register(b1){
     uint flags;
@@ -41,6 +44,7 @@ SamplerComparisonState shadowFilter : register(s0);
 #define ADVENTURE (upRay.w > .5)
 #define VALLEY (scene.y > .5)
 #define FRONTIER (scene.w > .5)
+#define ATMOSPHERE (weather.x > 0.)
 
 struct Vertex {
     float3 p: POSITION;
@@ -96,7 +100,7 @@ float3 worldPos(Vertex v){
         bool tree=round(v.base.w*255.)==83.;
         float tip=max(0.,pos.y-v.y.w+(tree?.48*length(v.y.xyz):0.));
         float gust=dot(float2(v.x.w,v.z.w),tree?float2(.243,.177):float2(.73,.414));
-        float bend=sin(gust+TIME*(tree?1.41:2.257))*tip*(tree?.0142:.146);
+        float bend=sin(gust+TIME*(ATMOSPHERE?weather.w:1.)*(tree?1.41:2.257))*tip*(tree?.0142:.146);
         pos.xz+=float2(bend,.51*bend);
     }
     return pos;
@@ -134,10 +138,42 @@ Pixel worldVS(Vertex v){
     return p;
 }
 // The water and terrain passes address the very same immutable buffer.
+// Directional waves use deep-water dispersion (angular speed sqrt(g*k)).
+// The value and both partial derivatives share one phase calculation.
+float3 waveSurface(float2 p){
+    float4 phase=p.x*float4(.527,-.938,.213,1.325)+p.y*float4(.374,.328,-1.266,-.891);
+    phase-=TIME*weather.w*float4(2.518,3.122,3.549,3.958);
+    float4 weights=lake.x*float4(.51,.266,.137,.087);
+    float4 slope=cos(phase)*weights;
+    return float3(dot(sin(phase),weights),dot(slope,float4(.527,-.938,.213,1.325)),
+                  dot(slope,float4(.374,.328,-1.266,-.891)));
+}
+float crestHeight(float3 p){
+    if(!ATMOSPHERE)return 0.;
+    float damp=smoothstep(.0,.31,-p.y)*(1.-smoothstep(48.,134.,length(p.xz-EYE.xz)));
+    return waveSurface(p.xz).x*damp;
+}
 Pixel lakeVS(Vertex v){
     v.pbr.z=-v.p.y;
-    v.p.y=0;
+    v.p.y=crestHeight(v.p);
     return worldVS(v);
+}
+struct PageVertex { float3 pos:POSITION;float3 normal:NORMAL;float weight:MATERIAL; };
+float4 pageShadowVS(PageVertex v):SV_POSITION {
+    return mul(float4(v.pos,1.),shadowVP);
+}
+Pixel pageVS(PageVertex v){
+    Pixel p=(Pixel)0;
+    p.pos=mul(float4(v.pos,1.),viewProj);
+    p.world=v.pos;
+    p.norm=v.normal;
+    p.uvPaint.z=v.weight;
+    return p;
+}
+Pixel pageWaterVS(PageVertex v){
+    v.weight=-v.pos.y;
+    v.pos.y=crestHeight(v.pos);
+    return pageVS(v);
 }
 struct SkyVertex{float4 pos: SV_POSITION; float3 ray: TEXCOORD0;};
 SkyVertex skyVS(uint id: SV_VertexID){
@@ -258,6 +294,7 @@ float visibility(float3 p,float3 n,float NoL){
 }
 )sh"
 #include "frontier_sky.inl"
+#include "lake_optics.inl"
 #include "pbr.inl"
 R"sh(
 float4 landscapePS(Pixel p):SV_TARGET{
@@ -272,10 +309,12 @@ float4 shadeWorld(Pixel p,bool alphaTest){
     float3 q=p.local;
     int mat=(int)p.base.a;
     float emission=p.params.x,rough=p.params.y;
-    [branch] if(mat>=19)return grove(p,n,V,dist,mat);
+    float4 result=0;
+    [branch] if(mat>=19)result=grove(p,n,V,dist,mat);
+    else if(flags!=0||scene.x>0||ADVENTURE||mat>=10||p.material.x>.0001||p.material.y>.0001)
+        result=pbrShade(p,n,V,dist,base,q,mat,emission,rough,alphaTest);
+    else{
     float nl=saturate(dot(n,SUN)),nv=saturate(dot(n,V));
-    if(flags!=0||scene.x>0||ADVENTURE||mat>=10||p.material.x>.0001||p.material.y>.0001)
-        return pbrShade(p,n,V,dist,base,q,mat,emission,rough,alphaTest);
     float lit=mat==5?1:visibility(p.world,n,nl);
     float fresnel=pow(1-nv,3);
     float3 extra=0;
@@ -341,7 +380,9 @@ float4 shadeWorld(Pixel p,bool alphaTest){
     if(p.params.z>.5)c=lerp(c,float3(1,.684,.181),.245+fresnel*.734);
     float fog=mat==5?min(.9,.352+dist*.0083):1-exp2(-max(0.,dist-rightRay.w)*.022);
     c=lerp(c,haze(),fog);
-    return float4(c,1);
+    result=float4(c,1);
+    }
+    return result;
 }
 float4 worldPS(Pixel p):SV_TARGET{return shadeWorld(p,true);}
 float4 solidPS(Pixel p):SV_TARGET{return shadeWorld(p,false);}
@@ -444,7 +485,8 @@ struct Camera {
     XMFLOAT4 eyeTime{},sunLight{},rightRay{},upRay{},forward{};
     XMFLOAT4 scene{};
     std::array<Lamp,16> lights{};
-    XMFLOAT4 contactOrigin{};
+    XMFLOAT4 contactOrigin{},weather{},lake{},waterInfo{};
+    std::array<XMFLOAT4,10> wakes{};
     XMMATRIX billboard{XMMatrixIdentity()};
 };
 constexpr unsigned cameraBytes=offsetof(Camera,billboard);
@@ -615,13 +657,14 @@ struct Surface {
     bool operator==(const Surface&) const=default;
 };
 struct Section {
-    UINT first{},count{};
+    UINT first{},count{},liveSurface{};
     Surface surface;
     std::array<ID3D11ShaderResourceView*,5> maps{};
     void bind(UINT i,ID3D11ShaderResourceView* srv){
         if(srv){surface.flags|=1u<<i;maps[i]=srv;}
     }
     void overrides(MapPool& cache,const studio::Project& p,const Object3D& o){
+        liveSurface=o.liveSurface;
         surface.uvScale=o.uvScale;
         bind(0,cache.projectMap(p,o.albedoMap,true));
         bind(1,cache.projectMap(p,o.normalMap,false));
@@ -631,7 +674,7 @@ struct Section {
     }
 };
 bool painted(const Object3D& o){
-    return !o.albedoMap.empty()||!o.normalMap.empty()||!o.metalRoughMap.empty()||
+    return o.liveSurface||!o.albedoMap.empty()||!o.normalMap.empty()||!o.metalRoughMap.empty()||
            !o.aoMap.empty()||!o.emissiveMap.empty();
 }
 // Conservative world-space boxes and Direct3D frusta. The perspective and
@@ -641,6 +684,9 @@ struct Bounds {
     void include(V3 v){
         lo={std::min(lo.x,v.x),std::min(lo.y,v.y),std::min(lo.z,v.z)};
         hi={std::max(hi.x,v.x),std::max(hi.y,v.y),std::max(hi.z,v.z)};
+    }
+    Bounds atWater(float amplitude) const{
+        return {{lo.x,-amplitude,lo.z},{hi.x,amplitude,hi.z}};
     }
     Bounds transformed(FXMMATRIX m) const{
         auto c=(lo+hi)*.5f,h=(hi-lo)*.5f;
@@ -748,7 +794,7 @@ struct DrawList{
     // into draw ranges separately for the sun and view, with no frame uploads.
     struct Range { unsigned offset{},count{}; };
     struct Block {
-        Bounds bounds;
+        Bounds bounds,wetBounds;
         int x{},z{};
         bool refine{};
         std::array<Range,3> ranges{};
@@ -771,7 +817,7 @@ struct DrawList{
     studio::Terrain cached;
     std::vector<studio::GltfBone> stream,palette;
     // Repeated scenery with identical map bindings shares a single draw.
-    using MaterialKey=std::tuple<std::uintptr_t,float,std::array<std::string,5>>;
+    using MaterialKey=std::tuple<std::uintptr_t,float,unsigned,std::array<std::string,5>>;
     std::map<MaterialKey,Mesh> overrides;
     unsigned instances{},paletteBase{},skinned{};
     void begin(ID3D11Device* device,ID3D11DeviceContext* commands,const Camera& camera){
@@ -834,6 +880,7 @@ struct DrawList{
                 state.blend=item.blend;
                 studio::bindTracks(state,item);
                 if(scene)studio::bindFooting(state,item,*scene);
+                studio::bindRetarget(state,item,project);
                 if(!studio::gltfPalette(m.imported,state,palette)||palette.empty()||
                    stream.size()+palette.size()>524288)return primitives[0];
                 paletteBase=UINT(stream.size());
@@ -846,7 +893,7 @@ struct DrawList{
     Mesh& surface(Mesh& sourceMesh,const studio::Project& p,const Object3D& item){
         if(!painted(item)&&(item.uvScale==1||sourceMesh.sections.empty()))return sourceMesh;
         auto [it,added]=overrides.try_emplace(MaterialKey{
-            reinterpret_cast<std::uintptr_t>(sourceMesh.geometry.Get()),item.uvScale,
+            reinterpret_cast<std::uintptr_t>(sourceMesh.geometry.Get()),item.uvScale,item.liveSurface,
             {item.albedoMap,item.normalMap,item.metalRoughMap,item.aoMap,item.emissiveMap}});
         auto& result=it->second;
         if(!added)return result;
@@ -857,7 +904,7 @@ struct DrawList{
         for(auto& sec:result.sections)sec.overrides(images,p,item);
         return result;
     }
-    void terrain(ID3D11Device* d,const studio::Project& project,const studio::Terrain& t,bool ocean){
+    void terrain(ID3D11Device* d,const studio::Project& project,const studio::Terrain& t,bool ocean,float amplitude){
         if(!t.valid())return;
         if(!ground.geometry||lakeEnabled!=ocean||cached!=t){
             cached=t;ground={};lake={};lakeEnabled=ocean;
@@ -929,7 +976,10 @@ struct DrawList{
                     for(int z=b.z;z<endZ;++z)for(int x=b.x;x<endX;++x){
                         int i=z*t.n+x;
                         if(std::min({t.heights[i],t.heights[i+1],t.heights[i+t.n],t.heights[i+t.n+1]})>=0)continue;
-                        for(int k:{i,i+t.n,i+1,i+1,i+t.n,i+t.n+1})indices.push_back(k);
+                        for(int k:{i,i+t.n,i+1,i+1,i+t.n,i+t.n+1}){
+                            indices.push_back(k);
+                            b.wetBounds.include(grid[k].pos);
+                        }
                     }
                     b.wet.count=UINT(indices.size())-b.wet.offset;
                     wet|=b.wet.count>0;
@@ -937,8 +987,6 @@ struct DrawList{
                 if(wet){
                     lake.geometry=ground.geometry;
                     lake.vertices=ground.vertices;
-                    lake.bounds=ground.bounds;
-                    lake.bounds.lo.y=lake.bounds.hi.y=0;
                 }
             }
             D3D11_BUFFER_DESC desc{};
@@ -954,7 +1002,13 @@ struct DrawList{
         material.bind(1,images.projectMap(project,t.rock,true));
         ground.sections={material};
         add(ground,XMMatrixIdentity(),0xffffff,18,0,.88f,0);
-        if(ocean&&lake.vertices)add(lake,XMMatrixIdentity(),0xffffff,21,0,.22f,0);
+        if(ocean&&lake.vertices){
+            for(const auto& b:blocks)if(b.wet.count&&eyeFrustum.sees(b.wetBounds.atWater(amplitude))){
+                lake.bounds=ground.bounds.atWater(amplitude);
+                add(lake,XMMatrixIdentity(),0xffffff,21,0,.22f,0);
+                break;
+            }
+        }
     }
     void add(Mesh& mesh,FXMMATRIX world,unsigned rgb,float kind,float glow,float rough,float sel,float seed=0,float metallic=0,float flash=0,bool authored=false){
         if(!mesh.vertices||instances>=49152)return;
@@ -1251,7 +1305,8 @@ struct World {
         list.begin(device,dc,data);
         for(const auto& o:space.objects)object(device,project,o,focused);
         if(space.scenery)for(const auto& o:*space.scenery)object(device,project,o,focused);
-        list.terrain(device,project,space.terrain,space.frontier.enabled&&space.frontier.lake);
+        if(!space.pages||space.pages->empty())
+            list.terrain(device,project,space.terrain,space.frontier.enabled&&space.frontier.lake,space.weather.waveHeight);
         selected=0;
         root=XMMatrixIdentity();
         for(const auto& s:space.sparks){
@@ -1266,10 +1321,13 @@ struct World {
     }
 };
 
+#include "terrain_gpu.inl"
+#include "weather_gpu.inl"
 #include "instance_cache.inl"
 #include "postprocess.inl"
 struct Target {
     InstanceCache instances;
+    LakeView water;
     FilmFrame film;
     unsigned width{},height{};
     ComPtr<ID3D11Texture2D> color,resolved;
@@ -1295,24 +1353,30 @@ struct Target {
         if(samples>1)check(device->CreateTexture2D(&desc,nullptr,&color),"Create 3D color buffer");
         else color=resolved;
         check(device->CreateRenderTargetView(color.Get(),nullptr,&target),"Create 3D render view");
-        desc.Format=DXGI_FORMAT_D32_FLOAT;
-        desc.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+        desc.Format=DXGI_FORMAT_R32_TYPELESS;
+        desc.BindFlags=D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE;
         ComPtr<ID3D11Texture2D> z;
         check(device->CreateTexture2D(&desc,nullptr,&z),"Create depth buffer");
-        check(device->CreateDepthStencilView(z.Get(),nullptr,&depth),"Create depth view");
+        D3D11_DEPTH_STENCIL_VIEW_DESC view{};
+        view.Format=DXGI_FORMAT_D32_FLOAT;
+        view.ViewDimension=samples>1?D3D11_DSV_DIMENSION_TEXTURE2DMS:D3D11_DSV_DIMENSION_TEXTURE2D;
+        check(device->CreateDepthStencilView(z.Get(),&view,&depth),"Create depth view");
         width=w;height=h;
     }
 };
 class Renderer {
     DrawList list_;
+    TerrainGPU terrain_;
+    CloudField clouds_;
     FilmChain film_;
     std::array<Target,2> targets_{};
     ComPtr<ID3D11DeviceContext> deferred_;
     ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_,lakeVS_;
-    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_,waterPS_;
+    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_,waterPS_,graphPS_,livingWaterPS_;
     ComPtr<ID3D11ShaderResourceView> noiseField_;
-    ComPtr<ID3D11InputLayout> layout_,skinLayout_;
-    ComPtr<ID3D11Buffer> constants_,bones_,surface_;
+    ComPtr<ID3D11InputLayout> layout_,skinLayout_,pageLayout_;
+    ComPtr<ID3D11VertexShader> pageVS_,pageShadowVS_,pageWaterVS_;
+    ComPtr<ID3D11Buffer> constants_,bones_,surface_,liveBuffer_;
     ComPtr<ID3D11ShaderResourceView> palette_;
     ComPtr<ID3D11SamplerState> tile_;
     ComPtr<ID3D11RasterizerState> state_;
@@ -1347,6 +1411,16 @@ class Renderer {
             auto blob=compile(entry,"ps_4_0");
             check(d->CreatePixelShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&shader),entry);
         };
+        auto page=vs("pageVS",pageVS_);
+        vs("pageShadowVS",pageShadowVS_);
+        vs("pageWaterVS",pageWaterVS_);
+        constexpr auto vector3=DXGI_FORMAT_R32G32B32_FLOAT;
+        const D3D11_INPUT_ELEMENT_DESC landLayout[]={
+            {"POSITION",0,vector3,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"NORMAL",0,vector3,0,12,D3D11_INPUT_PER_VERTEX_DATA,0},
+            {"MATERIAL",0,DXGI_FORMAT_R32_FLOAT,0,24,D3D11_INPUT_PER_VERTEX_DATA,0}
+        };
+        check(d->CreateInputLayout(landLayout,3,page->GetBufferPointer(),page->GetBufferSize(),&pageLayout_),"Create page layout");
         auto world=vs("worldVS",worldVS_);
         auto skin=vs("worldVS",skinVS_,true);
         vs("shadowVS",skinDepthVS_,true);
@@ -1354,6 +1428,7 @@ class Renderer {
         vs("shadowVS",depthVS_);vs("skyVS",skyVS_);vs("lakeVS",lakeVS_);
         ps("worldPS",worldPS_);ps("skyPS",skyPS_);ps("auraPS",auraPS_);
         ps("landscapePS",landscapePS_);ps("solidPS",solidPS_);ps("shallows",waterPS_);
+        ps("graphPS",graphPS_);ps("livingWater",livingWaterPS_);
         static_assert(sizeof(studio::GltfSkinVertex)==80&&sizeof(studio::GltfBone)==128);
         static_assert(sizeof(Surface)==32);
         static_assert(sizeof(GltfVertex)==48&&offsetof(GltfVertex,color)==24&&offsetof(GltfVertex,metallic)==28);
@@ -1382,6 +1457,8 @@ class Renderer {
         check(d->CreateBuffer(&uniform,nullptr,&constants_),"Create camera buffer");
         uniform.ByteWidth=sizeof(Surface);
         check(d->CreateBuffer(&uniform,nullptr,&surface_),"Create material parameters");
+        uniform.ByteWidth=sizeof(studio::LiveShader);
+        check(d->CreateBuffer(&uniform,nullptr,&liveBuffer_),"Create shader graph parameters");
 
         D3D11_TEXTURE2D_DESC depth{};
         depth.Width=depth.Height=mapSize;
@@ -1584,9 +1661,28 @@ public:
         image.create(device,painter,roundUp(w*scale),roundUp(h*scale),samples_);
         auto camera=cameraFor(space,time,w/h);
         World{list_,camera,space,time}.build(device,deferred_.Get(),project,selected);
+        terrain_.sync(device,pass,timer.current().frame,space.pages);
+        bool paged=space.pages&&!space.pages->empty();
+        Section earth;
+        if(paged){
+            earth.bind(0,list_.images.projectMap(project,space.terrain.grass,true));
+            earth.bind(1,list_.images.projectMap(project,space.terrain.rock,true));
+        }
         skinCount=list_.skinned;textureCount=0;lightCount=unsigned(camera.scene.x);
         updateContacts(device,space,camera);
         binLights(device,camera);
+        const auto& weather=space.weather;
+        bool atmosphere=space.frontier.enabled&&weather.enabled;
+        bool lakeVisible=space.frontier.enabled&&space.frontier.lake&&
+            (paged?terrain_.waterVisible(list_.eyeFrustum,weather.waveHeight):!list_.lake.empty());
+        bool optics=atmosphere&&lakeVisible;
+        if(atmosphere){
+            camera.weather={weather.turbidity,weather.cloudCover,weather.mist,weather.wind};
+            camera.lake={weather.waveHeight,weather.clarity,1.f/image.width,1.f/image.height};
+            camera.waterInfo.y=float(samples_);
+            clouds_.bind(device,deferred_.Get());
+        }
+        image.water.update(space,camera,time);
         upload(device,camera);
         image.instances.stage(device,list_.batches);
         auto* dc=deferred_.Get();
@@ -1595,10 +1691,13 @@ public:
         dc->VSSetConstantBuffers(0,1,constants_.GetAddressOf());
         dc->PSSetConstantBuffers(0,1,constants_.GetAddressOf());
         dc->PSSetConstantBuffers(1,1,surface_.GetAddressOf());
+        dc->PSSetConstantBuffers(2,1,liveBuffer_.GetAddressOf());
+        unsigned activeGraph=0;
         dc->PSSetSamplers(1,1,tile_.GetAddressOf());
         dc->PSSetShaderResources(9,1,noiseField_.GetAddressOf());
         UINT draws=0,triangles=0;
         auto* glow=&list_.primitives[aura];
+        auto* waterProgram=optics?livingWaterPS_.Get():waterPS_.Get();
         bool depthPass=true;
         auto draw=[&](Mesh* m){
             UINT instances=UINT(m->batch.size()+(depthPass?m->shadows.size():m->colors.size()));
@@ -1615,8 +1714,14 @@ public:
             dc->IASetVertexBuffers(0,2,streams,stride,offsets);
             auto section=[&](const Section& s){
                 bool mask=(s.surface.flags&1)&&s.surface.alphaCutoff>0;
+                bool live=s.liveSurface&&s.liveSurface<=space.surfaces.size();
+                if(!depthPass&&live&&s.liveSurface!=activeGraph){
+                    auto packet=studio::compileSurface(space.surfaces[s.liveSurface-1]);
+                    dc->UpdateSubresource(liveBuffer_.Get(),0,nullptr,&packet,0,0);
+                    activeGraph=s.liveSurface;
+                }
                 if(depthPass)dc->PSSetShader(mask?cutoutPS_.Get():nullptr,nullptr,0);
-                else dc->PSSetShader(m==&list_.ground?landscapePS_.Get():m==&list_.lake?waterPS_.Get():
+                else dc->PSSetShader(live?graphPS_.Get():m==&list_.ground?landscapePS_.Get():m==&list_.lake?waterProgram:
                                     mask?worldPS_.Get():
                                     m==glow?auraPS_.Get():solidPS_.Get(),nullptr,0);
                 if(!depthPass||mask){
@@ -1638,7 +1743,7 @@ public:
                         auto range=b.wet;
                         if(m==&list_.lake){
                             if(!range.count)continue;
-                            bounds.lo.y=bounds.hi.y=0;
+                            bounds=b.wetBounds.atWater(weather.waveHeight);
                         }else range=b.choose(camera.eyeTime,space.frontier.enabled&&!depthPass);
                         if(!frustum.sees(bounds)){emit();continue;}
                         if(span&&start+span!=range.offset)emit();
@@ -1656,6 +1761,17 @@ public:
             if(m->sections.empty())section(Section{});
             else for(auto& s:m->sections)section(s);
         };
+        auto land=[&](bool water){
+            dc->IASetInputLayout(pageLayout_.Get());
+            dc->VSSetShader(depthPass?pageShadowVS_.Get():water?pageWaterVS_.Get():pageVS_.Get(),nullptr,0);
+            dc->PSSetShader(depthPass?nullptr:water?waterProgram:landscapePS_.Get(),nullptr,0);
+            if(!depthPass&&!water){
+                dc->UpdateSubresource(surface_.Get(),0,nullptr,&earth.surface,0,0);
+                dc->PSSetShaderResources(1,UINT(earth.maps.size()),earth.maps.data());
+                if(earth.surface.flags)++textureCount;
+            }
+            terrain_.draw(dc,depthPass?list_.lightFrustum:list_.eyeFrustum,water,space.weather.waveHeight,draws,triangles);
+        };
         D3D11_VIEWPORT shadowPort{0,0,float(mapSize),float(mapSize),0,1};
         dc->RSSetViewports(1,&shadowPort);
         dc->ClearDepthStencilView(shadow_.Get(),D3D11_CLEAR_DEPTH,1,0);
@@ -1663,6 +1779,7 @@ public:
         // Both passes share the packed stream and joint palette.
         for(auto* m:list_.batches)if(m!=glow)draw(m);
 
+        if(paged)land(false);
         depthPass=false;
         D3D11_VIEWPORT port{0,0,float(image.width),float(image.height),0,1};
         dc->RSSetViewports(1,&port);
@@ -1671,12 +1788,22 @@ public:
         dc->VSSetShader(worldVS_.Get(),nullptr,0);
         dc->PSSetSamplers(0,1,sampler_.GetAddressOf());
         dc->PSSetShaderResources(0,1,shadowView_.GetAddressOf());
-        for(auto* m:list_.batches)if(m!=glow)draw(m);
+        for(auto* m:list_.batches)if(m!=glow&&(!optics||m!=&list_.lake))draw(m);
+        if(paged){
+            land(false);
+            if(lakeVisible&&!optics)land(true);
+        }
         dc->OMSetDepthStencilState(noWrite_.Get(),0);
         dc->IASetInputLayout(nullptr);
         dc->VSSetShader(skyVS_.Get(),nullptr,0);
         dc->PSSetShader(skyPS_.Get(),nullptr,0);
         dc->Draw(3,0);++draws;++triangles;
+        if(optics){
+            image.water.begin(device,dc,samples_,image.color.Get(),image.target.Get(),image.depth.Get());
+            if(paged)land(true);
+            else draw(&list_.lake);
+            image.water.end(dc,image.target.Get(),image.depth.Get());
+        }
         dc->IASetInputLayout(layout_.Get());
         dc->VSSetShader(worldVS_.Get(),nullptr,0);
         dc->OMSetBlendState(addLight_.Get(),nullptr,0xffffffffu);
@@ -1692,6 +1819,7 @@ public:
         check(dc->FinishCommandList(FALSE,&commands),"Finish 3D pass");
         UINT updates=image.instances.updated;
         timer.geometry(list_.instances,list_.instances-updates,updates*UINT(sizeof(Instance)),postPasses);
+        terrain_.report(timer);
         timer.beginSpatial(gpu,draws,triangles);
         image.instances.submit(gpu);
         gpu->ExecuteCommandList(commands.Get(),TRUE);

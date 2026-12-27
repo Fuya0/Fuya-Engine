@@ -133,13 +133,14 @@ void saveHistory(App& app) {
         std::ofstream csv;
         csv.exceptions(std::ios::failbit|std::ios::badbit);
         csv.open(path,std::ios::binary);
-        csv<<"frame,interval_ms,logic_cpu_ms,views_cpu_ms,ui_cpu_ms,working_set_mib,steps,contacts,particles,ui_triangles,physics_cpu_ms,lua_cpu_ms,lua_calls,lua_instances,lua_heap_bytes,gpu_frame_id,gpu_status,frame_gpu_ms,viewport_gpu_ms,geometry_gpu_ms,ui_gpu_ms,spatial_draws,spatial_triangles,spatial_passes,instances,cached_instances,instance_bytes,post_passes\r\n";
+        csv<<"frame,interval_ms,logic_cpu_ms,views_cpu_ms,ui_cpu_ms,working_set_mib,steps,contacts,particles,ui_triangles,physics_cpu_ms,lua_cpu_ms,lua_calls,lua_instances,lua_heap_bytes,gpu_frame_id,gpu_status,frame_gpu_ms,viewport_gpu_ms,geometry_gpu_ms,ui_gpu_ms,spatial_draws,spatial_triangles,spatial_passes,instances,cached_instances,instance_bytes,post_passes,terrain_pages,page_uploads,page_releases,terrain_bytes,page_draws\r\n";
         int frame{};
-        for(const auto& v:app.samples)csv<<std::format("{},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{},{},{},{},{:.5f},{:.5f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+        for(const auto& v:app.samples)csv<<std::format("{},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{},{},{},{},{:.5f},{:.5f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
             ++frame,v.frame,v.logic,v.views,v.render,v.resident,v.steps,int(v.contacts),int(v.particles),v.triangles,
             v.physics,v.script,v.calls,v.scripts,v.luaBytes,v.gpu.frame,gpuStatus(v.gpu.status),
             gpuCell(v.gpu.totalMs),gpuCell(v.gpu.viewMs),gpuCell(v.gpu.spatialMs),gpuCell(v.gpu.uiMs),
-            v.gpu.draws,v.gpu.triangles,v.gpu.passes,v.gpu.instances,v.gpu.cachedInstances,v.gpu.instanceBytes,v.gpu.postPasses);
+            v.gpu.draws,v.gpu.triangles,v.gpu.passes,v.gpu.instances,v.gpu.cachedInstances,v.gpu.instanceBytes,v.gpu.postPasses,
+            v.gpu.terrainPages,v.gpu.pageUploads,v.gpu.pageReleases,v.gpu.terrainBytes,v.gpu.pageDraws);
         csv.close();
         app.s.say(L"已导出帧采样  "+path.wstring());
     }catch(const std::exception&){
@@ -268,6 +269,8 @@ void frameTip(const Sample& v,int index) {
     ui::Text("3D 视图 %u   绘制 %u   三角形 %u",v.gpu.passes,v.gpu.draws,v.gpu.triangles);
     ui::Text("实例 %u   复用 %u   上传 %.1f KB   后处理 %u",v.gpu.instances,v.gpu.cachedInstances,
         v.gpu.instanceBytes/1024.f,v.gpu.postPasses);
+    if(v.gpu.terrainPages)ui::Text("地形 %u 页   %u Draw   +%u / -%u   %.2f MiB",v.gpu.terrainPages,
+        v.gpu.pageDraws,v.gpu.pageUploads,v.gpu.pageReleases,v.gpu.terrainBytes/1048576.f);
     ui::TextDisabled("视口包含 3D，耗时为 GPU 时间戳区间，含队列空闲");
     ui::TextDisabled("3D 空值表示未提交网格或采样不可用");
     ui::TextDisabled("单击冻结，拖动查看历史帧");
@@ -513,6 +516,8 @@ void App::profiler() {
     }
     if(s.running&&s.game.world().space.enabled){
         auto flow=stage.streaming();
+        if(flow.terrainBytes)ui::Text("LOD  近 %d  中 %d  远 %d    更新 %u   复用 %u    %.2f MiB",
+            flow.levels[0],flow.levels[1],flow.levels[2],flow.terrainIn,flow.terrainReused,flow.terrainBytes/1048576.f);
         if(flow.cells){
             ui::TextColored({.98f,.78f,.42f,1},"分区 [%d, %d]    %d 格    %d 实例    %s",flow.cellX,flow.cellZ,flow.cells,flow.instances,flow.streaming?"预取中":"就绪");
             ui::SetItemTooltip("生成 %u 格   回收 %u 格    分区资源载入 %u / 释放 %u",flow.built,flow.retired,flow.cellImports,flow.cellDrops);

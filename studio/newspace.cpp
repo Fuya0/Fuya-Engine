@@ -28,6 +28,7 @@ float dot(V3 a,V3 b){return a.x*b.x+a.y*b.y+a.z*b.z;}
 V3 cross(V3 a,V3 b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 V3 axisVector(int i,float amount=1){return {i==0?amount:0.f,i==1?amount:0.f,i==2?amount:0.f};}
 }
+#include "set_dressing.inl"
 void App::resetOrbit(){
     cachedFoliage.reset();
     auto& m=s.project.space;orbit=m.camera;lastScene3D=s.project.sceneId;
@@ -41,6 +42,7 @@ void App::resetOrbit(){
     drag3D=0;
 }
 void App::select3D(int id){
+    group3D.clear();if(id)group3D.insert(id);
     sculpt=sculptStroke=false;previewPose8=-1;object3D=id;s.selection=0;extras.clear();stopPreview();drag3D=0;
 }
 void App::spaceAdd(int i){
@@ -140,9 +142,11 @@ void App::spaceTree(){
     ui::BeginDisabled(s.running);
     if(ui::Selectable((p.sceneName+"###world").c_str(),!object3D&&!s.selection))select3D(0);
     ui::SetItemTooltip("编辑关卡、环境与相机");
-    if(ui::Button("环境 / 相机"))select3D(0);
+    if(ui::Button(ui::GetContentRegionAvail().x<265*scale?"环境":"环境 / 相机"))select3D(0);
+    if(p.space.terrain.valid()){ui::SameLine();if(ui::Button("造景"))openSet=true;}
     if(p.space.adventure){ui::SameLine();if(ui::Button("地形")){select3D(0);sculpt=true;tool=0;library.focusLandscape=true;revealPanel(Properties);}}
-    ui::SameLine();if(ui::Button("逻辑图"))revealPanel(GraphView);
+    if(ui::GetContentRegionAvail().x>206*scale)ui::SameLine();
+    if(ui::Button("逻辑图"))revealPanel(GraphView);
     ui::Separator();
     auto row=[&](Object3D& o){
         if(o.name.find(treeQuery)==std::string::npos&&std::string_view(roles[int(o.role)]).find(treeQuery)==std::string::npos)return;
@@ -155,8 +159,8 @@ void App::spaceTree(){
         ui::SameLine(0,7*scale);
         auto at=ui::GetCursorScreenPos();
         auto* d=ui::GetWindowDrawList();
-        if(ui::Selectable("##node",object3D==o.id,ImGuiSelectableFlags_AllowDoubleClick,{0,ui::GetFrameHeight()})){
-            select3D(o.id);if(ui::IsMouseDoubleClicked(0))spaceOp(Op::Center);
+        if(ui::Selectable("##node",object3D==o.id||group3D.contains(o.id),ImGuiSelectableFlags_AllowDoubleClick,{0,ui::GetFrameHeight()})){
+            chooseProp(o.id,ui::GetIO().KeyCtrl);if(ui::IsMouseDoubleClicked(0))spaceOp(Op::Center);
         }
         if(ui::IsItemHovered())ui::SetTooltip("%s    /    %s   #%d",o.name.c_str(),roles[int(o.role)],o.id);
         auto y=at.y+ui::GetFrameHeight()*.5f;
@@ -253,11 +257,12 @@ void App::spaceInspector(){
     };
     auto section=[](const char* label){ui::Spacing();return ui::CollapsingHeader(label,ImGuiTreeNodeFlags_DefaultOpen);};
     auto texture=[&](const char* title,std::string& key){
+        auto replaceMap=[&](){s.mark();if(auto* o=m.find(object3D))o->liveSurface=0;};
         ui::PushID(title);line(title);
         if(ui::BeginCombo("##texture",key.empty()?"默认":key.c_str())){
-            if(ui::Selectable("默认",key.empty())){s.mark();key.clear();}
+            if(ui::Selectable("默认",key.empty())){replaceMap();key.clear();}
             for(auto& a:p.assets)if(a.kind==Kind::Image&&ui::Selectable(a.name.c_str(),a.name==key)){
-                s.mark();key=a.name;
+                replaceMap();key=a.name;
             }
             ui::EndCombo();
         }
@@ -325,6 +330,11 @@ void App::spaceInspector(){
             ui::BeginDisabled(gltfName(o->mesh)&&o->authoredMaterial);
             number("金属度",o->metallic,.01f,0,1);number("粗糙度",o->roughness,.01f,0,1);
             ui::EndDisabled();number("自发光",o->glow,.01f,0,4);
+        }
+        if(o->liveSurface&&o->liveSurface<=m.surfaces.size()){
+            ui::TextColored({.28f,.88f,.83f,1},"实时着色  /  %s",m.surfaces[o->liveSurface-1].name.c_str());
+            if(ui::Button("编辑材质图")){revealPanel(Materials);library.expandSurface=true;}
+            ui::SameLine();if(ui::Button("解绑")){s.mark();o->liveSurface=0;}
         }
         if(o->role==R::Light&&section("动态光源    Light")){
             ui::TextDisabled(o->cone>0?"聚光灯  /  旋转 X 俯仰，Y 偏航":"点光源  /  调大半角切换聚光灯");
@@ -422,6 +432,20 @@ void App::spaceInspector(){
     }else{
         ui::TextColored({.41f,.75f,1,1},"3D    /    %zu 个对象",m.objects.size());
         name(p.sceneName);
+        if(m.terrain.valid()&&ui::Button("场景制作   /   区域、路径与机位",{-1,0}))openSet=true;
+        if(m.frontier.enabled&&section("大气与水体    Environment")){
+            auto& env=m.weather;
+            toggle("实时散射",env.enabled);
+            if(env.enabled){
+                ui::SameLine();if(ui::SmallButton("晴朗")){s.mark();env=Weather3D{true};}
+                ui::SameLine();if(ui::SmallButton("风暴")){s.mark();env={true,6.3f,.94f,1.76f,3.4f,.35f,.31f};}
+                number("浑浊度",env.turbidity,.04f,1,8);number("云量",env.cloudCover,.01f,0,1);
+                number("雾密度",env.mist,.02f,.05f,3);number("风速",env.wind,.02f,0,4);
+                if(m.frontier.enabled&&m.frontier.lake){
+                    number("波高 m",env.waveHeight,.003f,0,.45f);number("清澈度",env.clarity,.01f,0,1);
+                }else ui::TextDisabled("世界分区中开启零米水面");
+            }
+        }
         if(section("画面后处理    Post FX")){
             auto& fx=m.post;toggle("启用后处理",fx.enabled);
             if(fx.enabled){
@@ -437,6 +461,15 @@ void App::spaceInspector(){
             if(!cfg.enabled&&m.theme==3)m.theme=0;
             if(cfg.enabled){
                 ui::SameLine();toggle("零米水面",cfg.lake);
+                toggle("多级地形分页",m.paging);
+                if(m.paging){
+                    integer("近景 m",m.pageRange,32,320);
+                    if(editPages){
+                        int levels[3]{};
+                        for(auto& page:*editPages)++levels[page->level];
+                        ui::TextDisabled("页数   近 %d   中 %d   远 %d",levels[0],levels[1],levels[2]);
+                    }
+                }
                 integer("预读半径",cfg.radius,1,4);integer("植被密度",cfg.density,0,60);
                 integer("随机种子",cfg.seed,0,999999);
                 line("树冠");
@@ -587,7 +620,7 @@ void App::spaceInspector(){
             number("偏航",cam.yaw,.4f,-360,360);number("俯仰",cam.pitch,.3f,-89,89);
             number("距离",cam.distance,.1f,.5f,500);number("视野",cam.fov,.2f,15,110);
             if(ui::Button("对齐到当前视角")){
-                s.mark();cam=orbit;cam.follow=false;
+                s.mark();cam=orbit;cam.distance=std::min(cam.distance,500.f);cam.follow=false;
             }
             ui::SameLine();if(ui::Button("预览"))revealPanel(GameView);
         }
@@ -692,10 +725,11 @@ void App::spaceView(){
         }
     }
     if(m.adventure&&width>575*scale){ui::SameLine();if(button("导航",navDebug))navDebug=!navDebug;}
-    if(width>782*scale){
+    if(m.terrain.valid()&&width>735*scale){ui::SameLine();if(button("造景",openSet))openSet=true;}
+    if(width>836*scale){
         ui::SameLine();if(button("材质图",false)){revealPanel(Materials);library.expandSurface=true;}
     }
-    if(!compact){
+    if(width>965*scale){
         ui::SameLine();ui::TextDisabled("   透视    /    %s",p.sceneName.c_str());
     }
     ui::PopStyleVar();ui::SetCursorPosY(ui::GetCursorPosY()+2*scale);
@@ -763,9 +797,12 @@ void App::spaceView(){
     if(!s.running&&!drawing&&clicked&&tool!=3){
         if(hot>=0&&obj){
             drag3D=obj->id;axis3D=hot;moved=false;
+            poses.clear();
+            if(!tool&&group3D.contains(obj->id))for(auto& item:m.objects)
+                if(group3D.contains(item.id)&&item.id!=obj->id)poses.push_back({item.id,item.pos,item.rotation,item.size});
             start={mousePos.x,mousePos.y};origin3D=tool==0?obj->pos:tool==1?obj->rotation:obj->size;
             map3D={ends[hot].x-center.x,ends[hot].y-center.y,0};range3D=axisLength;
-        }else{select3D(lens.pick(mousePos,m));gizmo=false;}
+        }else{chooseProp(lens.pick(mousePos,m),io.KeyCtrl);gizmo=false;}
     }
     if(!ui::IsMouseDown(0)||s.running||!active)drag3D=0;
     if(drag3D&&obj&&ui::IsMouseDragging(0)){
@@ -779,6 +816,11 @@ void App::spaceView(){
         editing=origin3D+axisVector(axis3D,v-f);
         if(m.terrain.valid()&&snapSurface&&!tool&&axis3D!=1)
             editing.y+=m.terrain.height(editing.x,editing.z)-m.terrain.height(origin3D.x,origin3D.z);
+        if(!tool)for(auto& pose:poses)if(auto* other=m.find(pose.id)){
+            other->pos=pose.pos+axisVector(axis3D,v-f);
+            if(m.terrain.valid()&&snapSurface&&axis3D!=1)
+                other->pos.y+=m.terrain.height(other->pos.x,other->pos.z)-m.terrain.height(pose.pos.x,pose.pos.z);
+        }
     }
     auto started=Clock::now();
     unsigned w=unsigned(std::clamp(size.x,1.f,4096.f)),h=unsigned(std::clamp(size.y,1.f,4096.f));
@@ -791,12 +833,16 @@ void App::spaceView(){
         previewChoreography(previewSpace);
         if(m.frontier.enabled&&m.terrain.valid()){
             int tile=int(std::floor(orbit.target.x/32))+256*int(std::floor(orbit.target.z/32));
-            if(!cachedFoliage||tile!=foliageTile||foliageConfig!=m.frontier||foliageField!=m.terrain){
-                previewRegion(previewSpace,orbit.target);
-                cachedFoliage=previewSpace.scenery;
+            bool rebuild=!cachedFoliage||foliageConfig!=m.frontier||foliageField!=m.terrain||
+                         editPaging!=m.paging||editRange!=m.pageRange;
+            if(rebuild||tile!=foliageTile){
+                previewSpace.pages=editPages;
+                previewRegion(previewSpace,orbit.target,&foliageField,foliageConfig.lake);
+                cachedFoliage=previewSpace.scenery;editPages=previewSpace.pages;
+                editPaging=m.paging;editRange=m.pageRange;
                 foliageConfig=m.frontier;foliageField=m.terrain;foliageTile=tile;
             }
-            previewSpace.scenery=cachedFoliage;
+            previewSpace.scenery=cachedFoliage;previewSpace.pages=editPages;
         }
         c.spatial(p,previewSpace,artClock,object3D);c.unclip();
     });
@@ -805,6 +851,10 @@ void App::spaceView(){
     auto* d=ui::GetWindowDrawList();
     d->AddImage((ImTextureID)(uintptr_t)tex,at,{at.x+size.x,at.y+size.y});
     d->PushClipRect({b.x,b.y},{b.x+b.w,b.y+b.h},true);
+    if(group3D.size()>1)for(auto& item:m.objects)if(item.visible&&group3D.contains(item.id)){
+        ImVec2 pixel;
+        if(lens.screen(item.pos,pixel))d->AddCircle(pixel,8*scale,IM_COL32(255,197,79,234),12,2);
+    }
     if(grid){
         float cx=std::floor(orbit.target.x),cz=std::floor(orbit.target.z);
         for(int i=-15;i<=15;++i)for(int j=-15;j<15;++j)for(int a:{0,2}){

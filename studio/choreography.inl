@@ -252,6 +252,7 @@ void liveMotion(App& a){
     }else ui::TextColored(muted,"此状态仅使用主动作");
 }
 #include "foot_panel.inl"
+#include "body_panel.inl"
 void rigPanel(App& a){
     auto& s=a.s;
     if(s.running){liveMotion(a);return;}
@@ -285,7 +286,7 @@ void rigPanel(App& a){
         if(asset->parsedGltf)model=*asset->parsedGltf;
         else parseGltf(asset->data,model,error);
     }
-    if(model.clips.empty()){ui::TextColored(muted,"%s",error.empty()?"当前模型没有动画片段":error.c_str());return;}
+    if(model.clips.empty()&&!model.joints){ui::TextColored(muted,"%s",error.empty()?"当前模型没有动画片段":error.c_str());return;}
     if(rig.scene!=s.project.sceneId||rig.object!=o->id){
         rig.scene=s.project.sceneId;rig.object=o->id;rig.state=1;rig.reset();rig.playing=true;rig.solo=false;
     }
@@ -301,18 +302,25 @@ void rigPanel(App& a){
     }
     ui::SetItemTooltip("近距离查看骨骼与分层效果");
     ui::SameLine();
-    ui::Checkbox("足部 IK",&a.showFootIK);
+    if(ui::Checkbox("足部 IK",&a.showFootIK)&&a.showFootIK)a.showBodyIK=false;
+    if(total>33*fs)ui::SameLine();
+    if(ui::Checkbox("全身 IK",&a.showBodyIK)&&a.showBodyIK)a.showFootIK=false;
+    if(model.clips.empty()&&!a.showFootIK)a.showBodyIK=true;
+    if(a.showBodyIK!=motionLab.active){
+        motionLab.active=a.showBodyIK;motionLab.bypass=false;rig.reset();rig.playing=true;
+    }
     if(a.showFootIK!=feet.active){
         feet.active=a.showFootIK;rig.reset();rig.playing=true;
     }
-    if(!a.showFootIK){
-        if(total>=34*fs)ui::SameLine();
+    if(!a.showFootIK&&!a.showBodyIK){
+        if(total>=40*fs)ui::SameLine();
         ui::Checkbox("仅主层",&rig.solo);
     }
-    if(total>=48*fs){
+    if(total>=53*fs){
         ui::SameLine();ui::TextColored(mint,"%02u 关节    %zu 片段",model.joints,model.clips.size());
     }
     if(a.showFootIK){footPanel(a,*o,model);return;}
+    if(a.showBodyIK){bodyPanel(a,*o,model);return;}
     const int cols=total>33.f*fs?8:4;
     const float bw=slot(cols);
     for(int i=0;i<8;++i){
@@ -406,10 +414,17 @@ void App::previewChoreography(Space& scene){
     auto* o=scene.find(rig.object);
     if(!o||o->mesh!=rig.mesh)return;
     if(showFootIK){
+        o->body.enabled=false;
         o->motion=Motion3D::Idle;o->clip=stateName(*o,0);
         o->animTime=rig.clock;o->animationSpeed=1;
         if(feet.bypass)o->footing.enabled=false;
         footingStand(*o,scene);return;
+    }
+    if(showBodyIK){
+        o->motion=Motion3D(o->body.state);o->clip=stateName(*o,o->body.state);
+        o->animTime=rig.clock;o->animationSpeed=1;
+        if(motionLab.bypass)o->body.enabled=false;
+        return;
     }
     o->motion=Motion3D(rig.state);
     o->clip=stateName(*o,rig.state);

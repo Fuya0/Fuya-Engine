@@ -35,7 +35,7 @@ Names references(const Scene& scene) {
         if(scene.space.frontier.enabled)add(scene.space.frontier.canopy);
         for (const auto& o : scene.space.objects) {
             if(scene.space.frontier.enabled&&o.streamed&&o.role==Role3D::Decor)continue;
-            add(o.mesh);
+            add(o.mesh);add(o.body.source);
             add(o.albedoMap);
             add(o.normalMap);
             add(o.metalRoughMap);
@@ -147,7 +147,7 @@ struct SceneStream::Impl {
             return active;
         }
 
-        regions.reset();stats.streaming=false;stats.cells=stats.instances=0;
+        regions.reset();stats.levels={};stats.terrainBytes=0;stats.streaming=false;stats.cells=stats.instances=0;
         const bool predicted=stats.next==scene.sceneId;
         if (!predicted && cancel) cancel->store(true);
         poll(true);
@@ -217,7 +217,7 @@ const Project& SceneStream::view(const Project& p,const Scene& scene,const Space
         auto& pages=impl_->regions;
         if(!pages)pages=std::make_unique<RegionStream>(p,scene.space,impl_->current);
         pages->update(focus,live,impl_->active.assets,impl_->stats);
-    }else live.scenery.reset();
+    }else{live.scenery.reset();live.pages.reset();}
     return assets;
 }
 

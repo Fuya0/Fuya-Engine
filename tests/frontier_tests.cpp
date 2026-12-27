@@ -9,11 +9,38 @@
 namespace {
 using namespace studio;
 void check(bool ok,const std::string& text){if(!ok)throw std::runtime_error(text);}
-void run(bool horizon){
+void verifyPages(const Space& live,const StreamProfile& stats){
+    auto view=live.pages;
+    check(view&&view->size()==64&&stats.levels[0]&&stats.levels[1]&&stats.levels[2],"missing terrain tiers");
+    size_t triangles=0,waves=0;
+    for(auto& ptr:*view){
+        auto& p=*ptr;
+        check(!p.indices.empty()&&p.indices.size()%3==0&&p.water.size()%3==0,"page topology");
+        triangles+=p.indices.size()/3;waves+=p.water.size()/3;
+        for(auto i:p.water)check(i<p.vertices.size(),"invalid water vertex");
+        for(size_t j=0;j<p.indices.size();j+=3){
+            auto a=p.vertices.at(p.indices[j]).pos;
+            auto b=p.vertices.at(p.indices[j+1]).pos-a;
+            auto c=p.vertices.at(p.indices[j+2]).pos-a;
+            check(b.z*c.x>b.x*c.z,"reversed surface");
+        }
+        int border=0;
+        for(auto& v:p.vertices){
+            int x=int(std::round((v.pos.x+512)/4)),z=int(std::round((v.pos.z+512)/4));
+            check(v.pos==live.terrain.point(x,z)&&v.normal.y>0,"lost terrain sample");
+            if(x%32==0||z%32==0)++border;
+        }
+        check(border==128,"missing seam vertices");
+    }
+    check(triangles<2*256*256&&waves>0&&stats.terrainBytes>0,"no reduction or shore");
+    std::cout<<"land "<<triangles<<" triangles, "<<waves<<" water, LOD "<<stats.levels[0]<<"/"
+             <<stats.levels[1]<<"/"<<stats.levels[2]<<", payload "<<stats.terrainBytes<<" bytes\n";
+}
+void run(bool horizon,bool tides=false){
     auto dir=fs::current_path()/".codex"/"qa"/("open-"+std::to_string(GetTickCount64()));
     Session editor;
-    auto file=dir/(horizon?"Horizon.fuya":"Mist.fuya");
-    if(!editor.ruins(file,false,true,false,!horizon,horizon))throw std::runtime_error(utf8(editor.message));
+    auto file=dir/(tides?"Tides.fuya":horizon?"Horizon.fuya":"Mist.fuya");
+    if(!editor.ruins(file,false,true,false,!horizon,horizon&&!tides,tides))throw std::runtime_error(utf8(editor.message));
     std::string error;
     Project p;
     if(!loadProject(p,file,error))throw std::runtime_error(error);
@@ -22,7 +49,7 @@ void run(bool horizon){
     check(m.frontier.enabled&&!m.find(1)->tracks.empty(),"missing world / layers");
     m.frontier.radius=6;check(!saveProject(p,file,error),"unbounded streaming radius");m.frontier.radius=2;
     if(horizon){
-        check(m.post.enabled&&m.surfaces.size()==3&&m.find(1)->footing.enabled&&m.terrain.span==1024,"tools");
+        check(m.post.enabled&&m.surfaces.size()==(tides?5:3)&&m.find(1)->footing.enabled&&m.terrain.span==1024,"tools");
         auto& mask=m.terrain.foliage;auto oldMask=mask;
         mask.pop_back();check(!saveProject(p,file,error),"partial coverage mask");mask=oldMask;
         mask[0]=95;check(!saveProject(p,file,error),"unknown biome");mask=oldMask;
@@ -37,6 +64,25 @@ void run(bool horizon){
         patch.terrain.foliage.assign(1089,0);patch.terrain.foliage[0]=1;previewRegion(patch,{});
         auto eastHalf=[](const auto& v){std::vector<V3> result;for(auto& o:v)if(o.pos.x>0)result.push_back(o.pos);return result;};
         check(eastHalf(*initial)==eastHalf(*patch.scenery),"unrelated foliage unchanged");
+    }
+    if(tides){
+        check(m.marks.size()==6&&m.weather.enabled&&m.paging&&m.find(1)->body.source=="mentor.glb","coast settings");
+        Space edit;edit.terrain=m.terrain;edit.frontier=m.frontier;edit.paging=true;
+        previewRegion(edit,{});auto snapshot=edit.pages;Terrain before=edit.terrain;
+        edit.terrain.heights[32*257+32]+=1;
+        previewRegion(edit,{},&before,true);
+        int dirty=0;
+        for(size_t index=0;index<snapshot->size();++index)dirty+=snapshot->at(index)!=edit.pages->at(index);
+        check(dirty==4,"only four neighbours changed on a corner brush");
+        before=edit.terrain;snapshot=edit.pages;edit.terrain.foliage.clear();
+        previewRegion(edit,{},&before,true);check(*edit.pages==*snapshot,"foliage must not re-upload terrain");
+        edit.frontier.lake=false;previewRegion(edit,{},&before,true);
+        for(auto& page:*edit.pages)check(page->water.empty(),"stale water on toggling lake");
+        auto& rig=m.find(1)->body;rig.source="missing.glb";check(!saveProject(p,file,error),"donor");rig.source="mentor.glb";
+        m.find(1)->liveSurface=15;check(!saveProject(p,file,error),"dangling graph");m.find(1)->liveSurface=0;
+        m.weather.wind=9;check(!saveProject(p,file,error),"wind range");m.weather=editor.project.space.weather;
+        m.pageRange=9;check(!saveProject(p,file,error),"page radius");m.pageRange=96;
+        m.marks.front().camera.distance=9000;check(!saveProject(p,file,error),"camera range");m.marks=editor.project.space.marks;
     }
     auto& event=m.find(1)->tracks.front().events.front();
     auto old=event;event={.5f,3,"missing.wav"};check(!saveProject(p,file,error),"missing event audio");event=old;
@@ -57,9 +103,12 @@ void run(bool horizon){
     check(v->asset("clan0.png")&&v->asset("clan0.png")->decoded&&!v->asset("clan1.png"),"cold cell texture");
     auto first=live.scenery;
     auto stat=pages.profile();check(stat.cells==25&&stat.instances>150&&stat.built==25,"fixed page budget");
+    if(tides)verifyPages(live,stat);
+    else check(!live.pages&&!stat.terrainBytes,"legacy paging");
     visit({-123,0,-36});check(pages.profile().built==30&&pages.profile().retired==5,"edge reuse");
     pages.view(p,p,live,{0,0,0}); // Obsolete request before it publishes.
     v=visit({127,0,34});
+    if(tides)check(pages.profile().terrainOut&&pages.profile().terrainReused,"land retirement and reuse");
     check(v->asset("clan1.png")&&!v->asset("clan0.png")&&pages.profile().cellDrops>0,"evict far texture");
     visit({m.terrain.span*.5f-1,0,m.terrain.span*.5f-1});check(pages.profile().cells==9,"finite world boundary");
     visit({-130,0,-36});check(*live.scenery==*first,"stable regeneration");
@@ -110,6 +159,6 @@ void run(bool horizon){
 }
 int main(){
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    try{run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    try{run(true,true);run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     CoUninitialize();
 }

@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 using namespace fuya;
@@ -316,6 +317,9 @@ int run(HINSTANCE instance, const Options& options) {
     GetClientRect(window.handle, &client);
     Canvas canvas;
     canvas.open(window.handle, client.right, client.bottom);
+    std::vector<float> surveyGpu;
+    unsigned changes=0,releases=0,quiet=0,payload=0;
+    if(options.mist)canvas.profileGpu(true);
     Stage stage;
     stage.load(project);
     const float w = float(project.width), h = float(project.height);
@@ -399,7 +403,7 @@ int run(HINSTANCE instance, const Options& options) {
             });
         }
         // Keep input and fixed steps at full frequency in the unattended route.
-        // Render key frames and every eighth frame to bound software-GPU time.
+        // Subsample rendering after the intro, retaining the full simulation.
         if(options.mist&&survey.frame>120&&!survey.end&&survey.frame%36!=0&&
            (survey.boss||game.world().journal.windup<=0))continue;
         if(options.ruins&&expedition.frame>35&&expedition.frame%(options.valley?19:8)!=0&&
@@ -511,6 +515,18 @@ int run(HINSTANCE instance, const Options& options) {
             canvas.savePng(L".codex/qa/player.png");
         }
         canvas.end(!smoke);
+        if(options.mist){
+            for(auto& v:canvas.resolvedTimings())if(v.status==GpuStatus::Valid&&v.terrainPages){
+                surveyGpu.push_back(v.totalMs);changes+=v.pageUploads;releases+=v.pageReleases;
+                quiet+=!v.pageUploads;payload=std::max(payload,v.terrainBytes);
+            }
+            if(complete&&!surveyGpu.empty()){
+                std::sort(surveyGpu.begin(),surveyGpu.end());
+                auto n=surveyGpu.size();
+                std::fprintf(stderr,"Terrain GPU %ld x %ld, %zu samples, P50 %.3f ms P95 %.3f ms, peak %u bytes, %u uploads %u retired, %u stable frames.\n",
+                    client.right,client.bottom,n,surveyGpu[n/2],surveyGpu[(n-1)*95/100],payload,changes,releases,quiet);
+            }
+        }
         if (complete) return 0;
     }
     return smoke ? 3 : 0;

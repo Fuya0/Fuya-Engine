@@ -1,4 +1,5 @@
 #include "fuya/gltf.hpp"
+#include "fuya/project.hpp"
 #include <DirectXMath.h>
 #include <array>
 #include <cctype>
@@ -19,6 +20,7 @@
 namespace fuya::studio {
 namespace {
 using namespace DirectX;
+using DirectX::operator*; // Do not hide SIMD overloads behind fuya::Vec2.
 using F4=XMFLOAT4;
 using Mat=XMFLOAT4X4;
 struct Node {
@@ -91,6 +93,7 @@ struct GltfPoseData {
     std::vector<Node> nodes;
     std::vector<Mat> rest;
     std::array<int,6> legNodes{};
+    JointMap humanoid{inferJoints};
     std::vector<unsigned> order,indices;
     std::vector<Bone> bones;
     std::vector<Point> points;
@@ -206,6 +209,7 @@ std::vector<XMMATRIX> worldPose(const GltfPoseData& data,const std::vector<Node>
     }
     return world;
 }
+#include "body_ik.inl"
 // glTF matrices are column-major. Reading the bytes as row-major DirectX
 // matrices transposes them, so a local-to-parent matrix multiplies on the left.
 struct PoseBone {XMMATRIX position,normal;};
@@ -218,7 +222,7 @@ bool matrices(const GltfModel& model,const GltfBlend& state,std::vector<PoseBone
     auto centre=data.centre;
     auto normalize=flip*XMMatrixTranslation(-centre.x,-centre.y,-centre.z)*
                    XMMatrixScaling(data.scale,data.scale,data.scale);
-    if(state.actor)foot::solve(data,state,world,normalize);
+    if(state.actor)body::evaluate(data,state,world,normalize);
     palette.reserve(data.bones.size());
     for(auto& b:data.bones){
         auto m=XMLoadFloat4x4(&b.inverseBind)*world[b.node];
@@ -590,6 +594,7 @@ void parse(const cgltf_data& d,GltfModel& model){
     data.scale=1/span;
     data.centre=(high+low)*.5f;
     data.legNodes=foot::autoMap(model.nodeNames);
+    data.humanoid=body::infer(model,data);
     if(model.joints){
         auto rest=worldPose(data,data.nodes);
         data.rest.resize(rest.size());
@@ -597,6 +602,26 @@ void parse(const cgltf_data& d,GltfModel& model){
     }
     model.extent=size*data.scale;
 }
+}
+void bindRetarget(GltfBlend& state,const Object3D& actor,const Project& project){
+    state.actor=&actor;state.donor=nullptr;
+    auto& key=actor.body.source;
+    if(key.empty()||(!state.bodyReport&&!body::active(actor)))return;
+    auto* file=project.asset(key);
+    if(!file||file->kind!=Kind::Mesh)return;
+    if(file->parsedGltf){state.donor=file->parsedGltf.get();return;}
+    // Studio may hold only the source bytes. The renderer consumes the
+    // borrowed pointer immediately, before preparing the next actor.
+    thread_local std::string previous;
+    thread_local GltfModel parsed;
+    auto bytes=file->mapped.empty()?std::string_view(file->data):file->mapped;
+    if(bytes.empty())return;
+    if(previous!=bytes){
+        std::string why;
+        previous=bytes;
+        parseGltf(bytes,parsed,why);
+    }
+    if(parsed.pose)state.donor=&parsed;
 }
 const GltfClip* resolvedClip(const GltfModel& m,std::string_view request){
     auto name=resolveMotion(m,request);

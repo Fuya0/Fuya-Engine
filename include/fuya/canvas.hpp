@@ -23,6 +23,7 @@ struct GpuTiming {
     // Packed instance records submitted across all views. Shared geometry
     // submitted to both sun and eye is counted only once per view.
     unsigned instances{},cachedInstances{},instanceBytes{},postPasses{};
+    unsigned terrainPages{},pageUploads{},pageReleases{},terrainBytes{},pageDraws{};
 };
 
 struct Color {

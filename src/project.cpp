@@ -21,7 +21,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4 * 4096 + 16;
-constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 10;
+constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 11;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -415,7 +415,18 @@ void validate(const Project& p) {
         const auto& fx=m.post;
         require(fx.bloom>=0&&fx.bloom<=2&&std::abs(fx.exposure)<=2&&fx.contrast>=.5f&&fx.contrast<=1.5f&&
             fx.saturation>=0&&fx.saturation<=2&&fx.vignette>=0&&fx.vignette<=1&&fx.antialias>=0&&fx.antialias<=1,"后处理参数越界");
+        const auto& w=m.weather;
+        require(w.turbidity>=1&&w.turbidity<=8&&w.cloudCover>=0&&w.cloudCover<=1&&
+            w.mist>=.05f&&w.mist<=3&&w.wind>=0&&w.wind<=4&&w.waveHeight>=0&&w.waveHeight<=.45f&&
+            w.clarity>=0&&w.clarity<=1,"大气或水面参数越界");
+        require(m.pageRange>=32&&m.pageRange<=320&&m.marks.size()<=24,"地形分页或机位数量无效");
+        for(auto& mark:m.marks){
+            auto& v=mark.camera;
+            require(checkText(mark.name,128)>0&&vectorOK(v.target)&&finiteValue(v.yaw)&&std::abs(v.pitch)<=89&&
+                v.distance>=.5f&&v.distance<=4096&&v.fov>=15&&v.fov<=110,"相机书签无效");
+        }
         require(validSurfaces(m.surfaces),"材质节点图无效");
+        for(const auto& graph:m.surfaces)checkText(graph.name,96);
         const auto& grid=m.frontier;
         require(!grid.enabled||t.valid(),"世界分区需要有效地形");
         require(grid.seed>=0&&grid.seed<=999999&&grid.density>=0&&grid.density<=60&&grid.radius>=1&&grid.radius<=4,"世界分区参数无效");
@@ -443,6 +454,13 @@ void validate(const Project& p) {
                 "行为参数无效");
             for(auto& b:o.brain)require(unsigned(b.when)<8&&unsigned(b.task)<8,"行为树节点无效");
             require(validFootRig(o.footing),"足部 IK 配置无效");
+            require(validBodyRig(o.body),"全身 IK 配置无效");
+            checkText(o.body.source,1024);checkText(o.body.clip,1024);
+            if(!o.body.source.empty()){
+                auto* donor=resolve(o.body.source);
+                require(donor&&donor->kind==Kind::Mesh&&gltfName(o.body.source),"动作源模型无效 "+o.body.source);
+            }
+            require(o.liveSurface<=m.surfaces.size(),"实时材质索引无效");
             require(validTracks(o.tracks),"动画分层轨道无效 "+o.name);
             for(auto& track:o.tracks){
                 checkText(track.layer,1024);
@@ -584,6 +602,7 @@ void writeScene(Writer& out, const Scene& s) {
         out.real(o.uvScale);out.real(o.intensity);out.real(o.radius);out.real(o.cone);out.real(o.pulse);
         for(auto& st:o.states){out.blob(st.name);out.real(st.fade);out.real(st.rate);}
         writeTracks(out,o.tracks);out.word(o.streamed);writeFootRig(out,o.footing);
+        writeBodyRig(out,o.body);out.word(o.liveSurface);
         out.real(o.patrol);out.real(o.memory);out.real(o.vision);
         out.word(unsigned(o.brain.size()));
         for(auto& b:o.brain){out.word(unsigned(b.when));out.word(unsigned(b.task));}
@@ -599,6 +618,15 @@ void writeScene(Writer& out, const Scene& s) {
     out.real(fx.saturation);out.real(fx.vignette);out.real(fx.antialias);
     out.blob(t.foliage.empty()?View{}:View(reinterpret_cast<const char*>(t.foliage.data()),t.foliage.size()));
     writeSurfaces(out,m.surfaces);
+    const auto& w=m.weather;
+    out.word(w.enabled);out.real(w.turbidity);out.real(w.cloudCover);out.real(w.mist);
+    out.real(w.wind);out.real(w.waveHeight);out.real(w.clarity);
+    out.word(m.paging);out.word(m.pageRange);out.word(unsigned(m.marks.size()));
+    for(const auto& mark:m.marks){
+        auto& v=mark.camera;
+        out.blob(mark.name);vec(v.target);out.real(v.yaw);out.real(v.pitch);
+        out.real(v.distance);out.real(v.fov);out.word(v.follow);
+    }
     out.word(s.story.entry);out.word(s.story.boss);out.word(unsigned(s.story.nodes.size()));
     for(auto& q:s.story.nodes){
         out.word(q.id);out.real(q.x);out.real(q.y);out.word(unsigned(q.trigger));out.word(q.count);
@@ -696,6 +724,7 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
                 for(auto& st:o.states){st.name=in.text();st.fade=in.real();st.rate=in.real();}
                 if(format>=9){readTracks(in,o.tracks);o.streamed=in.flag();}
                 if(format>=10)readFootRig(in,o.footing);
+                if(format>=11){readBodyRig(in,o.body);o.liveSurface=in.count(surfaceLimit);}
                 o.patrol=in.real();o.memory=in.real();o.vision=in.real();
                 o.brain.resize(in.count(16));
                 for(auto& b:o.brain){b.when=Condition3D(in.count(7));b.task=Task3D(in.count(7));}
@@ -723,7 +752,18 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
         auto& terrain=s.space.terrain;
         auto mask=in.blob(terrain.heights.size());
         terrain.foliage.assign(mask.begin(),mask.end());
-        readSurfaces(in,s.space.surfaces);
+        readSurfaces(in,s.space.surfaces,format);
+    }
+    if(format>=11){
+        auto& m=s.space;auto& w=m.weather;
+        w.enabled=in.flag();w.turbidity=in.real();w.cloudCover=in.real();w.mist=in.real();
+        w.wind=in.real();w.waveHeight=in.real();w.clarity=in.real();
+        m.paging=in.flag();m.pageRange=in.integer();m.marks.resize(in.count(24));
+        for(auto& mark:m.marks){
+            auto& v=mark.camera;
+            mark.name=in.text();v.target={in.real(),in.real(),in.real()};v.yaw=in.real();v.pitch=in.real();
+            v.distance=in.real();v.fov=in.real();v.follow=in.flag();
+        }
     }
     if(format>=8){
         s.story.entry=in.integer();s.story.boss=in.integer();s.story.nodes.resize(in.count(64));

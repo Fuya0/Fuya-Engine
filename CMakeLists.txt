@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FuyaEngine VERSION 1.2.0 LANGUAGES CXX)
+project(FuyaEngine VERSION 1.3.0 LANGUAGES CXX)
 include(CTest)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)

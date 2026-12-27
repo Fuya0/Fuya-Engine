@@ -29,6 +29,15 @@ struct FootReport {
     std::array<int,6> nodes{-1,-1,-1,-1,-1,-1};
     std::array<FootContact,2> legs;
 };
+struct GltfModel;
+struct Project;
+struct BodyReport {
+    JointMap target{inferJoints},source{inferJoints};
+    std::array<V3,15> before{},after{},reference{}; // normalized per character
+    std::array<bool,5> solved{};
+    bool transferred{};
+    unsigned matched{};
+};
 struct GltfBlend {
     std::string_view clip;
     float time{};
@@ -42,6 +51,8 @@ struct GltfBlend {
     const Object3D* actor{};
     const Space* ground{};
     FootReport* footReport{};
+    const GltfModel* donor{};
+    BodyReport* bodyReport{};
 };
 inline void bindFooting(GltfBlend& state,const Object3D& actor,const Space& space,FootReport* report=nullptr){
     state.actor=&actor;state.ground=&space;state.footReport=report;
@@ -87,4 +98,6 @@ bool gltfPalette(const GltfModel&,const GltfBlend&,std::vector<GltfBone>&);
 void sampleGltf(const GltfModel&,const GltfBlend&,std::vector<GltfVertex>&);
 std::string heroGlb(bool enemy);
 std::string bossGlb();
+std::string mentorGlb();
+void bindRetarget(GltfBlend&,const Object3D&,const Project&);
 }

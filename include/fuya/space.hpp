@@ -1,6 +1,7 @@
 #pragma once
 #include "fuya/choreography.hpp"
 #include "fuya/footing.hpp"
+#include "fuya/body_rig.hpp"
 #include "fuya/surface_graph.hpp"
 #include <memory>
 #include <algorithm>
@@ -86,6 +87,8 @@ struct Object3D {
     bool streamed{}; // Optional cell-local decoration. Interactive objects remain authoritative.
     std::vector<ChoreoTrack> tracks;
     FootRig footing;
+    BodyRig body;
+    unsigned liveSurface{};
     Motion3D lastMotion{Motion3D::Idle};
     // Transient pose of the two playing clips.
     std::string previousClip;
@@ -119,6 +122,23 @@ struct PostFX {
     float bloom{.26f}, exposure{0.f}, contrast{1.04f}, saturation{1.08f}, vignette{.16f}, antialias{.4f};
     bool operator==(const PostFX&) const=default;
 };
+struct Weather3D {
+    bool enabled{};
+    float turbidity{2.6f},cloudCover{.52f},mist{1.f},wind{1.f},waveHeight{.13f},clarity{.7f};
+    bool operator==(const Weather3D&) const=default;
+};
+struct LandVertex {V3 pos,normal;float paint{};};
+struct TerrainPage {
+    int x{},z{},level{};
+    std::vector<LandVertex> vertices;
+    std::vector<unsigned> indices,water;
+};
+using TerrainView=std::shared_ptr<const std::vector<std::shared_ptr<const TerrainPage>>>;
+struct ViewMark {
+    std::string name;
+    Camera3D camera;
+    bool operator==(const ViewMark&) const=default;
+};
 struct Space {
     bool enabled{};
     bool adventure{};
@@ -131,8 +151,13 @@ struct Space {
     std::vector<Object3D> objects;
     Frontier frontier;
     PostFX post;
+    Weather3D weather;
+    bool paging{};
+    int pageRange{96};
+    std::vector<ViewMark> marks;
     std::vector<SurfaceGraph> surfaces;
     // Transient rendering state, never saved in the project.
+    mutable TerrainView pages;
     mutable std::shared_ptr<const std::vector<Object3D>> scenery;
     std::vector<Spark3D> sparks;
     bool unlocked{};

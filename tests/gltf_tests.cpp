@@ -272,6 +272,55 @@ void footholds(){
     sample("overhead ignored");
     hero.footing.tilt=80;check(!validFootRig(hero.footing),"invalid limits");
 }
+void bodyRig(){
+    GltfModel avatar,donor;std::string why;
+    check(parseGltf(heroGlb(false),avatar,why),why);
+    check(parseGltf(mentorGlb(),donor,why),why);
+    check(donor.nodeNames!=avatar.nodeNames&&avatar.nodeNames.size()!=donor.nodeNames.size(),"different hierarchy");
+    Object3D hero;hero.role=Role3D::Player;hero.size.y=1.9f;hero.pos.y=.95f;
+    Space room;auto& terrain=room.terrain;terrain.n=17;terrain.span=16;
+    terrain.heights.resize(289);terrain.paint.resize(289);
+    hero.footing.enabled=true;
+    BodyReport report;FootReport ground;
+    auto& cfg=hero.body;applyBodyPreset(cfg);
+    GltfBlend state{"idle",.42f,true};state.donor=&donor;state.bodyReport=&report;
+    bindFooting(state,hero,room,&ground);
+    std::vector<GltfBone> bones;
+    auto sample=[&](){check(gltfPalette(avatar,state,bones),"full body palette");};
+    sample();check(report.matched==15&&report.transferred,"humanoid mapping and transfer");
+    check(ground.mapped&&ground.legs[0].found&&std::abs(ground.legs[0].afterError)<.001,"ground retained");
+    check(report.solved[0]&&report.solved[1]&&report.solved[2],"torso and arms");
+    auto wrist=report.before[5];
+    cfg.mix=0;sample();
+    check(distance(wrist,report.before[5])>.03,"driver changes wrist");
+    cfg.mix=1;cfg.strength=0;sample();
+    auto lengths=[](auto& p,int i){return distance(p[i],p[i+1]);};
+    auto reference=report.before;
+    check(std::abs(lengths(reference,3)-lengths(report.reference,3))>.01,"distinct upper arm lengths");
+    for(int j=0;j<15;++j)check(distance(report.after[j],report.before[j])<1e-6,"zero weight");
+    cfg.strength=1;
+    cfg.goals[1]={-.19f,.035f,.16f,1};cfg.goals[2]={.19f,.03f,.155f,1};
+    cfg.goals[3]={-.079f,-.306f,.05f,1};cfg.goals[4]={.075f,-.32f,.029f,1};
+    sample();
+    check(distance(report.before[2],report.after[2])>.001,"spine follows gaze and reach");
+    double worst=0;
+    for(int i=1;i<5;++i){
+        auto g=cfg.goals[i];int j=i*3;
+        worst=std::max(worst,distance({g.x,g.y,g.z},report.after[j+2]));
+        check(report.solved[i],"limb solved");
+        for(int k:{j,j+1})check(std::abs(lengths(reference,k)-lengths(report.after,k))<.0001,
+            "no limb stretching across different body proportions");
+    }
+    std::cout<<"Full body: "<<report.matched<<" matched, 4 endpoint max error "<<worst<<" heights\n";
+    check(worst<.001,"reachable whole body targets");verifyPalette(avatar,state);
+    cfg.goals[2]={1,1,1,1};sample();
+    check(distance(report.after[6],report.after[8])<=lengths(reference,6)+lengths(reference,7)+.0001,
+       "unreachable hand clamped to reach");
+    hero.motion=Motion3D::Attack;sample();check(!report.transferred&&!report.solved[2],"idle does not lock attack");
+    hero.motion=Motion3D::Idle;cfg.targetMap[4]=999;sample();
+    check(!report.solved[1],"invalid elbow ignored");
+    cfg.targetMap[4]=2048;check(!validBodyRig(cfg),"out of range map rejected");
+}
 void basic(){
     check(gltfName("a.GLB")&&gltfName("a.gltf")&&!gltfName("asset.obj"),"file type");
     auto json=[](const std::string& uri){
@@ -289,6 +338,6 @@ void basic(){
 }
 }
 int main(){
-    try{basic();texturesAndMix();layered();footholds();skin(false);skin(true);return 0;}
+    try{basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

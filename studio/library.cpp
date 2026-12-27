@@ -1,5 +1,6 @@
 #include "library.hpp"
 #include "surface_tiles.hpp"
+#include "surface_preview.hpp"
 #include "editor.hpp"
 #include "fuya/gltf.hpp"
 
@@ -343,7 +344,7 @@ void locate(App& app,const Entry& entry,Command& command) {
             ui::PopID();
         }
         if(entry.type==Meshes||entry.type==Images)for(const auto& o:sc->space.objects){
-            if(o.mesh!=entry.name&&o.albedoMap!=entry.name&&o.normalMap!=entry.name&&o.aoMap!=entry.name&&
+            if(o.mesh!=entry.name&&o.body.source!=entry.name&&o.albedoMap!=entry.name&&o.normalMap!=entry.name&&o.aoMap!=entry.name&&
                o.metalRoughMap!=entry.name&&o.emissiveMap!=entry.name)continue;
             ui::PushID(++count);
             const auto text=sc->sceneName+"  /  "+o.name;

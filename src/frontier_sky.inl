@@ -10,6 +10,9 @@ float3 keyDirection(){
     axis=normalize(axis);
     return normalize(axis+float3(0,lerp(.286,.166,saturate(THEME)),0));
 }
+)sh"
+#include "atmosphere.inl"
+R"sh(
 float3 frontierSky(float3 d,bool mirror) {
     float3 light=keyDirection();
     float sun=saturate(dot(d,light)),nearSun=sun*sun;
@@ -20,6 +23,11 @@ float3 frontierSky(float3 d,bool mirror) {
     float3 sky=lerp(top,mist,exp2(-max(0.,d.y)*6.15));
     float night=smoothstep(1.,2.,THEME);
     float2 dir=d.xz*rsqrt(max(.0001,dot(d.xz,d.xz)));
+    float body;
+    [branch] if(ATMOSPHERE){
+        sky=clearSky(d,light);
+        sky=cloudBanks(sky,d,light,sun,body);
+    }else{
     float2 q=d.xz*(3.15/max(.112,d.y+.12))+EYE.xz*.0078;
     float air=TIME*.011;
     float h=cloud(q*.725+float2(-air,air*.62));
@@ -27,11 +35,12 @@ float3 frontierSky(float3 d,bool mirror) {
     float crag=h+.252*(wisps-.53)+.083*(noise(q*5.3-air)-.5);
     float3 ivory=palette(float3(1,1,.971),float3(1,.759,.541),float3(.235,.372,.635));
     float3 undersky=palette(float3(.55,.684,.834),float3(.666,.336,.474),float3(.083,.146,.306));
-    float body=smoothstep(.499,.557,crag);
+    body=smoothstep(.499,.557,crag);
     float edge=1.-smoothstep(.0,.046,abs(crag-.546));
     float3 cloudTop=lerp(undersky,ivory,saturate(.07+.61*wisps+.34*nearSun+1.57*(crag-.5)));
     cloudTop+=ivory*edge*(.12+.26*nearSun);
     sky=lerp(sky,cloudTop,body*(1.-night*.57));
+    }
     if(night>0.&& !mirror){
         // Stars flicker in clear sky. Narrow aurora pleats drift above the summits.
         float2 uv=(d.xz/(1.+abs(d.y)))*250.;
@@ -45,8 +54,9 @@ float3 frontierSky(float3 d,bool mirror) {
         float rays=.37+.57*noise(dir*134.+phase)+.19*noise(dir*370.-phase);
         sky+=night*lerp(float3(.021,.684,.512),float3(.216,.145,.668),saturate(band*7+.16))*fade*rays;
     }
-    float starDisc=smoothstep(.9983,.99858,sun);
-    sky+=tint*(.155*nearSun+.396*pow(nearSun,9)+.87*starDisc)*(1.-.61*body);
+    float starDisc=ATMOSPHERE?smoothstep(.99922,.99935,sun):smoothstep(.9983,.99858,sun);
+    if(ATMOSPHERE)sky+=tint*(.056*nearSun+.194*pow(nearSun,9)+.94*starDisc)*(1.-.984*body);
+    else sky+=tint*(.155*nearSun+.396*pow(nearSun,9)+.87*starDisc)*(1.-.61*body);
     // Low, layered fog. A second domain at a shifted longitude approximates
     // a signed ridge slope, separating sunlit faces from blue rock shadows.
     float3 ice=palette(float3(.934,.987,1),float3(1,.702,.55),float3(.317,.472,.724));
@@ -64,6 +74,10 @@ float3 frontierSky(float3 d,bool mirror) {
         float snow=smoothstep(.14,.176,d.y+.038*flecks+.021*folds-.07*delta);
         float3 relief=lerp(rock,ice,saturate(snow*(.37+.47*face)+.16*face));
         float haze=.644-.208*j+.298*saturate(delta*6.22);
+        if(ATMOSPHERE){
+            haze=saturate(haze+.086*weather.z);
+            relief*=1.-.128*(1.-face);
+        }
         sky=lerp(sky,lerp(relief,mist,haze),fade);
     }
     sky+=tint*nearSun*(.07+.16*exp2(-19*abs(d.y-.064)));
@@ -110,8 +124,13 @@ float4 grove(Pixel p,float3 n,float3 v,float dist,int mat){
         glow+=base*p.params.x;
     }
     float3 color=base*(ambient+light*sunLight.w*nl*.676*shadows)+glow;
-    float fog=1.-exp2(-max(0.,dist-rightRay.w)*.017);
-    return float4(lerp(saturate(color),vapor(),lerp(fog,.86,p.params.w)),1);
+    float3 result=saturate(color);
+    if(ATMOSPHERE)result=lerp(aerialPerspective(result,pos,-v,dist),vapor(),.79*p.params.w);
+    else{
+        float fog=1.-exp2(-max(0.,dist-rightRay.w)*.017);
+        result=lerp(result,vapor(),lerp(fog,.86,p.params.w));
+    }
+    return float4(result,1);
 }
 float4 shallows(Pixel p):SV_TARGET {
     float3 v=EYE-p.world;

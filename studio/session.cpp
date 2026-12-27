@@ -269,7 +269,7 @@ bool Session::removeResource(std::size_t i) {
         for(auto& o:scene.space.objects)for(auto& track:o.tracks)for(auto& event:track.events)
             if(event.sound==name)return true;
         for(auto& o:scene.space.objects)
-            if(o.mesh==name||o.albedoMap==name||o.normalMap==name||o.aoMap==name||
+            if(o.mesh==name||o.body.source==name||o.albedoMap==name||o.normalMap==name||o.aoMap==name||
                o.metalRoughMap==name||o.emissiveMap==name)return true;
         for(auto& sound:graphSounds(scene.graph))if(sound==name)return true;
         return uses(scene.entities);

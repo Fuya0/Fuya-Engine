@@ -237,7 +237,37 @@ void App::smokeHighlands(const fs::path& dir){
     fs::copy_file(s.exported,dir/"Horizon.exe",fs::copy_options::overwrite_existing);
     auto subject=std::find_if(scene12.objects.begin(),scene12.objects.end(),[](auto& o){return o.albedoMap=="surface-1-base.png";});
     check(subject!=scene12.objects.end(),"baked stone material");select3D(subject->id);
-    revealPanel(Materials);draw(4);library.expandSurface=true;draw(8);paint(dir/"nodes12.png");
+    revealPanel(Materials);draw(4);paint(dir/"nodes12.png");
+    auto shore=root/"Tides"/"Tides.fuya";
+    check(s.ruins(shore,false,true,false,false,false,true)&&s.open(shore),"create Tides");
+    defaults();setup=0;selectedLayout=0;messages.clear();select3D(0);resetOrbit();draw(5);
+    auto& coast=s.project.space;
+    check(coast.weather.enabled&&coast.paging&&coast.marks.size()==6&&coast.surfaces.size()==5,"environment configuration");
+    check(recallView(0),"coast view");revealPanel(Materials);draw(6);paint(dir/"world13.png");
+    auto stamp=std::find_if(coast.objects.begin(),coast.objects.end(),[](auto& o){return o.liveSurface==4&&o.role==Role3D::Decor;});
+    check(stamp!=coast.objects.end(),"live graph on coastal mesh");
+    int id=stamp->id;size_t sourceCount=coast.objects.size();
+    select3D(id);routeNodes={{-56,0,-100},{-112,0,-124},{-170,0,-60}};
+    check(scatterPath(7,1,true)&&group3D.size()==7&&coast.objects.size()==sourceCount+7,"stamp a path");
+    check(moveSet({1,2,3},30,.8f,true),"edit group");
+    s.undo();s.undo();check(coast.objects.size()==sourceCount,"undo path stroke");
+    select3D(id);check(scatterPath(8,0,true,true),"stamp a circle");s.undo();
+    check(storeView("测试机位")&&coast.marks.size()==7,"record camera");s.undo();check(coast.marks.size()==6,"undo camera");
+    select3D(id);pathMode=true;openSet=true;draw(6);paint(dir/"layout13.png");
+    openSet=pathMode=false;routeNodes.clear();draw(3);
+    select3D(1);auto* lead=coast.find(1);check(lead&&lead->body.enabled,"body IK");
+    orbit.target=lead->pos;orbit.pitch=7;orbit.yaw=lead->rotation.y-147;orbit.distance=lead->size.y*1.53f;
+    showBodyIK=true;revealPanel(Timeline);draw(9);paint(dir/"ik13.png");showBodyIK=false;
+    resetOrbit();select3D(0);recallView(1);draw(6);paint(dir/"sails13.png");
+    recallView(2);draw(5);paint(dir/"beacon13.png");recallView(0);
+    go(Op::PlayHere);draw(6);pad={};pad.interact=true;tick();pad={};tick();
+    for(int i=0;i<146;++i){pad.up=true;pad.sprint=true;tick();if(i%12==0)draw(1);}
+    pad={};revealPanel(Monitor);draw(14);paint(dir/"profile13.png");
+    check(s.running&&s.game.world().journal.node==2&&stage.streaming().terrainBytes,"Tides game");
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export Tides");
+    fs::copy_file(s.exported,dir/"Tides.exe",fs::copy_options::overwrite_existing);
+    select3D(id);revealPanel(Materials);draw(5);library.expandSurface=true;draw(9);paint(dir/"nodes13.png");
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }

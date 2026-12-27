@@ -16,7 +16,10 @@ struct Atlas {
     std::map<std::string,Asset> files;
     std::vector<V3> clearings;
     int edge{};
+    bool paging{};
+    float range{};
     explicit Atlas(const Space& s):ground(s.terrain),settings(s.frontier),edge(int(std::ceil(ground.span/(2*cellSize)))){
+        paging=s.paging;range=float(s.pageRange);
         for(auto& o:s.objects){
             if(o.streamed&&o.role==Role3D::Decor&&o.visible)
                 authored[cellKey(index(o.pos.x),index(o.pos.z))].push_back(o);
@@ -86,7 +89,9 @@ struct Atlas {
         return props;
     }
 };
+#include "terrain_pages.inl"
 struct Region {
+    TerrainView pages;
     int x{},z{};
     Cells cells;
     Page flat;
@@ -95,8 +100,9 @@ struct Region {
     unsigned added{},removed{};
 };
 using Sizes=std::map<std::string,std::size_t>;
-Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Sizes& have){
+Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Sizes& have,const TerrainView& oldPages={}){
     Region next;next.x=x;next.z=z;
+    next.pages=makeLand(atlas,x,z,oldPages);
     const int r=atlas.settings.radius;
     auto draw=std::make_shared<Props>();
     for(int j=std::max(-atlas.edge,z-r);j<=std::min(atlas.edge-1,z+r);++j)
@@ -111,7 +117,7 @@ Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Si
             page=std::make_shared<Props>(std::move(items));++next.added;
         }
         for(const auto& o:*page)if(o.id>0)
-            for(auto* name:{&o.mesh,&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})
+            for(auto* name:{&o.mesh,&o.body.source,&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})
                 if(!name->empty()&&atlas.files.contains(*name))next.needed.insert(*name);
         draw->insert(draw->end(),page->begin(),page->end());
     }
@@ -135,7 +141,7 @@ struct RegionStream {
     std::future<Region> task;
     RegionStream(const Project& p,const Space& s,const Names& base):atlas(std::make_shared<Atlas>(s)){
         for(auto& [key,items]:atlas->authored)for(auto& o:items)
-            for(auto* name:{&o.mesh,&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})
+            for(auto* name:{&o.mesh,&o.body.source,&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})
                 if(!name->empty()&&!base.contains(*name)&&!atlas->files.contains(*name))
                     atlas->files.emplace(*name,snapshot(p,*name));
     }
@@ -153,6 +159,7 @@ struct RegionStream {
         stats.built+=result.added;stats.retired+=result.removed;
         stats.cells=int(result.cells.size());stats.instances=int(result.flat->size());
         stats.cellX=result.x;stats.cellZ=result.z;
+        recordLand(stats,current.pages,result.pages);
         current=std::move(result);
     }
     void update(V3 focus,const Space& live,Batch& batch,StreamProfile& stats){
@@ -165,20 +172,28 @@ struct RegionStream {
         if(!task.valid()&&(!current.flat||x!=current.x||z!=current.z)){
             Sizes have;
             for(auto& a:batch)have.emplace(a.name,a.decoded?a.decoded->rgba.size():0);
-            auto work=[data=atlas,x,z,old=current.cells,have=std::move(have)](){return buildRegion(*data,x,z,old,have);};
+            auto work=[data=atlas,x,z,old=current.cells,pages=current.pages,have=std::move(have)](){
+                return buildRegion(*data,x,z,old,have,pages);
+            };
             try{task=std::async(std::launch::async,work);}
             catch(const std::system_error&){publish(work(),batch,stats);}
         }
         stats.streaming=task.valid();
-        live.scenery=current.flat;
+        live.scenery=current.flat;live.pages=current.pages;
     }
 };
 } // namespace
 
 void previewRegion(Space& space,V3 focus){
-    if(!space.frontier.enabled||!space.terrain.valid()){space.scenery.reset();return;}
+    previewRegion(space,focus,nullptr,false);
+}
+void previewRegion(Space& space,V3 focus,const Terrain* previous,bool previousLake){
+    if(!space.frontier.enabled||!space.terrain.valid()){space.scenery.reset();space.pages.reset();return;}
     Atlas a(space);
     // Authored decoration is already in the editor's selectable object list.
     a.authored.clear();
-    space.scenery=buildRegion(a,a.index(focus.x),a.index(focus.z),{},{}).flat;
+    auto clean=previousLake==space.frontier.lake&&space.paging?
+        cleanLand(space.terrain,previous,space.pages):TerrainView{};
+    auto view=buildRegion(a,a.index(focus.x),a.index(focus.z),{},{},clean);
+    space.scenery=std::move(view.flat);space.pages=std::move(view.pages);
 }

@@ -181,7 +181,7 @@ void indexReferences(std::vector<CatalogEntry>& rows,const Session& s){
         const auto label=scene->sceneName+"  /  ";
         for(const auto& e:scene->entities)entity(e,scene->sceneId,label+e.name);
         for(const auto& o:scene->space.objects)
-            for(auto* key:{&o.mesh,&o.albedoMap,&o.normalMap,&o.aoMap,&o.metalRoughMap,&o.emissiveMap})
+            for(auto* key:{&o.mesh,&o.body.source,&o.albedoMap,&o.normalMap,&o.aoMap,&o.metalRoughMap,&o.emissiveMap})
                 link(*key,Usage::Spatial,scene->sceneId,o.id,label+o.name);
         // Adventure cues are addressed by their conventional filenames in
         // expedition.cpp and quest.inl. Keep them out of "unreferenced".

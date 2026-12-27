@@ -91,6 +91,13 @@ public:
         current_.instanceBytes+=bytes;
         current_.postPasses+=postPasses;
     }
+    void terrain(unsigned pages,unsigned uploads,unsigned releases,unsigned bytes,unsigned draws){
+        current_.terrainPages=pages;
+        current_.pageUploads+=uploads;
+        current_.pageReleases+=releases;
+        current_.terrainBytes=bytes;
+        current_.pageDraws+=draws;
+    }
     void beginSpatial(ID3D11DeviceContext* gpu,unsigned draws,unsigned triangles) {
         current_.draws+=draws;current_.triangles+=triangles;
         if(active_&&current_.passes<maxPasses)gpu->End(active_->stamp[4+2*current_.passes].Get());

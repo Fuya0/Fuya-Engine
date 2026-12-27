@@ -1,6 +1,7 @@
 // The expedition is an editable project. There are no world coordinates in
 // the player. Routes, the logbook, character tracks and camps serialize normally.
-void frontierGame(Project& p,bool horizon){
+#include "tide_coast.inl"
+void frontierGame(Project& p,bool horizon,bool tides){
     using T=Trigger;using P=Prize;
     p.title="雾海行纪";p.sceneName="序幕  /  风帆";p.onWin=2;
     p.assets.push_back({"eclipse.glb",Kind::Mesh,bossGlb()});
@@ -45,6 +46,10 @@ places[10]={344,-320,"鸣沙塔"}
 places[11]={352,300,"星坠谷"}
 )lua");
     }
+    if(tides){
+        p.title="潮汐之境";p.sceneName="序幕  /  潮声";
+        p.assets.push_back({"mentor.glb",Kind::Mesh,mentorGlb()});
+    }
     for(int id:{1,4,5}){
         auto& card=id==1?static_cast<Scene&>(p):p.scenes.emplace_back();
         card.sceneId=id;
@@ -59,7 +64,12 @@ places[11]={352,300,"星坠谷"}
                 title(2,"苍岚远境");title(3,"点亮三座风庭，或循山脊去看四方奇境。");
                 m.post.enabled=true;
             }
-            title(4,"进入原野");title(5,"M  地图     Shift  疾跑     F  交谈");
+            if(tides){
+                title(1,"T I D E S    /    O F    D A W N");
+                title(2,"潮汐之境");title(3,"潮水淹没了旧港，沿海堤找回三枚风印。");
+                m.weather.enabled=true;
+            }
+            title(4,tides?"踏上海堤":"进入原野");title(5,"M  地图     Shift  疾跑     F  交谈");
             title(6,"C  继续旅程     F2  存档     F3  读档");
             m.camera={{-1.66f,1.36f,0},4,3,5.8f,44,false};
             m.light=1.26f;m.sun={-.6f,.75f,-.5f};
@@ -83,6 +93,12 @@ places[11]={352,300,"星坠谷"}
         s.sceneName="苍岚  /  四方境";m.post.enabled=true;
         m.post.bloom=.18f;m.post.exposure=-.09f;m.post.antialias=.32f;
         m.frontier.density=28;m.speed=10.4f;
+    }
+    if(tides){
+        s.sceneName="潮汐  /  海岬湾";m.paging=true;
+        m.weather={true,2.65f,.41f,.87f,1.13f,.16f,.73f};
+        m.camera.pitch=8;m.camera.distance=7.3f;m.camera.fov=62;
+        m.frontier.density=24;m.post.bloom=.23f;m.sun={-.47f,.56f,.62f};
     }
     t.n=257;t.grass=mapNames[0];t.rock=mapNames[1];
     t.heights.resize(t.n*t.n);t.paint.resize(t.n*t.n);
@@ -123,11 +139,13 @@ places[11]={352,300,"星坠谷"}
             h+=outer*(5+valley*(10+7*peaks+6*ridges));
         }
         h=std::lerp(-.43f+.12f*std::sin(.18f*z),h,std::clamp((basin-42+3*std::cos(x*.16f))/26,0.f,1.f));
+        if(tides)h=tidalShelf(x,z,h);
         auto i=iz*t.n+ix;t.heights[i]=h;
         t.paint[i]=static_cast<unsigned char>(255*std::clamp(std::max((horizon?4.3f:3.22f)-d+.52f*std::cos(.64f*x-z*.75f),1.35f-h),0.f,1.f));
     }
     v.actor(0,-40,false,false,0);auto& hero=m.objects.front();hero.health=195;hero.name="绘图师  ·  砚";applyTrailPreset(hero);
     hero.footing.enabled=horizon;
+    if(tides)applyBodyPreset(hero.body);
     s.lives=195;
     Entity log;log.id=1;log.name="越野手记";log.script="atlas.lua";log.shape=Shape::Label;log.ui=true;
     log.x=-350;log.y=-65;log.w=212;log.h=16;log.color=0xd5f8eb;s.entities.push_back(log);
@@ -166,9 +184,10 @@ places[11]={352,300,"星坠谷"}
     };
     for(int k=0;k<3;++k)sanctuary(stops[k+1].x,stops[k+1].z,k);
     v.fire(-4,-35);m.objects.back().name="望风台";v.lamp(-4,1.8f,-35,0xfa7535,10,7);
-    v.shrine(0,-22,1.22f);v.shrine(0,167,1.66f);
+    if(!tides)v.shrine(0,-22,1.22f);
+    v.shrine(0,167,1.66f);
     for(float side:{-1.f,1.f}){
-        v.grove(side*8,-29,10);v.grove(side*11,-20,8);
+        if(!tides){v.grove(side*8,-29,10);v.grove(side*11,-20,8);}
         for(int j=0;j<4;++j){
             float x=side*(3.52f+j*.18f),z=-35+j*3.4f;
             v.pillar(x,z,1.15f,.63f);
@@ -178,16 +197,26 @@ places[11]={352,300,"星坠谷"}
     // An aqueduct frames the first fork in the road.
     for(int i=-6;i<=6;++i){
         float x=i*9.f+4.5f,z=12+.22f*x;
-        if(i==3||i==-4)continue;
+        if(i==3||i==-4||(tides&&(i< -3||i>2)))continue;
         float height=16-t.height(x,z);
         v.pillar(x,z,height,1.63f);
         for(float f:{.36f,.86f,.98f})detail(M::Cylinder,"铜箍",{x,height*f,z},{2.24f,.46f,2.24f},0xeab363);
-        auto& beam=v.add(R::Decor,M::Box,"凌空栈道",{x,height,z},{9.45f,1.17f,2.4f},0xf4dbaf);
+        if(tides&&(i==-1||i==0))continue;
+        auto& beam=v.add(R::Decor,M::Box,tides?"潮汐飞桥":"凌空栈道",{x,height,z},{9.45f,1.17f,2.4f},0xf4dbaf);
         beam.rotation.y=-12.4f;
         detail(M::Box,"风帆",{x,height-2.56f,z-1},{1.29f,4.3f,.14f},i%2?0x167381:0xc74531);
         detail(M::Pyramid,"望楼",{x,height+1.48f,z},{3.1f,2.13f,3.1f},0x216f82);
     }
-    v.add(R::Decor,M::Ring,"悬日",{0,14,12},{9,9,.8f},0xffcb57,.55f);
+    v.add(R::Decor,M::Ring,"悬日",{0,tides?12.f:14.f,12},{9,9,.8f},0xffcb57,.55f);
+    if(tides){
+        v.add(R::Decor,M::Ring,"流金",{0,12,12},{7.55f,7.55f,.43f},0xffc357,.58f);
+        for(int j=0;j<12;++j){
+            float a=j*.52359878f;
+            auto& gem=v.add(R::Decor,M::Crystal,"十二刻",{3.36f*std::cos(a),12+3.36f*std::sin(a),11.86f},
+                            {.48f,j%3?.77f:1.45f,.48f},0xffcb57,.63f);
+            gem.rotation.z=j*30.f-90;
+        }
+    }
     for(int i=0;i<14;++i){
         float a=i*.448799f;
         for(auto pos:{stops[4],stops[6],stops[5]}){
@@ -269,13 +298,25 @@ places[11]={352,300,"星坠谷"}
         {6,472,145,T::Talk,1,"绘图师  ·  砚","有回音了！穿过北方的金环，就能把海图带回港口。",P::None,0}};
     v.portal(222);
     for(auto& o:m.objects)if(o.role==R::Exit)o.name="归航之门";v.place(); // Ground all authored landmarks.
+    if(tides){
+        s.story.nodes[0].text="上一轮大潮吞没了旧港。找回三枚风印，点亮北境的引航灯。";
+        buildHarbour(p,v,m);
+    }
     p.activate(2);
     if(horizon){ // Bake once and share each finish across the map.
         auto& world=p.space;
         world.surfaces={surfacePreset(0),surfacePreset(1),surfacePreset(2)};
+        if(tides){
+            world.surfaces.push_back(surfacePreset(3));
+            world.surfaces.push_back(surfacePreset(4));
+        }
         auto& jade=world.surfaces[0];jade.nodes[1].rgb={.25f,.52f,.48f};
         jade.nodes[3].frequency=3;jade.metal=.24f;jade.depth=.2f;jade.rough=.58f;
         for(auto& o:world.objects){
+            if(tides){
+                if(o.name=="泊灯"||o.name=="观星石"||o.name=="天球仪"||o.name=="潮光")o.liveSurface=4;
+                if(o.name=="悬日"||o.name=="琥珀"||o.name=="天枢")o.liveSurface=5;
+            }
             if(o.name=="断柱"&&o.pos.z<0&&std::abs(o.pos.x)<15)seedSurface(p,o,0);
             if(o.name=="古驿山门"||o.name=="檐座")seedSurface(p,o,1);
             if(o.name=="凌空栈道"||o.name=="鸣沙盘")seedSurface(p,o,2);

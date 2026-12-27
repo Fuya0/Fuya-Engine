@@ -2,13 +2,19 @@
 // live here. A drag is one undo step, irrespective of the number of frames.
 namespace surface_ui {
 using O=SurfaceOp;
-constexpr const char* opNames[]{"PBR 输出","颜色","标量","矿脉","砖缝","年轮","噪波","混合","相乘","相加","反相","对比度"};
-constexpr const char* presetNames[]{"星金岩脉","青瓷地砖","霜叶年轮"};
-constexpr const char* portNames[]{"基色","高度","粗糙度","金属度","遮蔽"};
+constexpr const char* opNames[]{"PBR 输出","颜色","标量","矿脉","砖缝","年轮","噪波","混合","相乘","相加","反相","对比度",
+                                "时间","UV 坐标","世界坐标","潮汐波","流焰","边缘光"};
+constexpr auto& presetNames=surfaceNames;
+static_assert(std::size(opNames)==unsigned(O::Count));
+constexpr const char* portNames[]{"基色","高度","粗糙度","金属度","遮蔽","自发光"};
+constexpr const char* flowNames[]{"坐标","时间","扰动"};
+constexpr bool flow(O op){return op==O::Wave||op==O::Corona;}
 constexpr ImU32 amber=IM_COL32(245,189,99,255),violet=IM_COL32(180,156,255,255);
 constexpr float card=166,slot=25;
 ImU32 tint(O op){
     if(op==O::Output)return mint;
+    if(flow(op))return IM_COL32(247,146,126,255);
+    if(op>=O::Time)return IM_COL32(92,215,241,255);
     if(op==O::Color||op==O::Value)return blue;
     return op<=O::Noise?amber:violet;
 }
@@ -19,26 +25,47 @@ struct Board {
     float zoom{1};
     ImVec2 pan{},size{};
     bool fit{true},sliding{},panning{};
-    int scene{-1};
+    int scene{-1},object{-1};
+    SurfacePreview swatch;
+    float angle{},frozen{};
+    bool hold{};
     fs::path doc;
     SurfaceGraph last;
     std::vector<ImU32> preview;
     int shown{-1};
+    char pendingName[97]{};
 
     void choose(int index){
         page=index;selected=0;drag=-1;panning=sliding=false;fit=true;
     }
-    void image(const SurfaceGraph& g,float side){
+    void image(App& app,const SurfaceGraph& g,float side){
+        if(side<4)return;
+        auto* d=static_cast<ID3D11Device*>(app.c.device());
+        auto* texture=swatch.draw(d,g,hold?frozen:app.artClock,angle,channel);
+        if(texture){
+            auto p=ui::GetCursorScreenPos();
+            ui::InvisibleButton("##swatch",{side,side});
+            auto* draw=ui::GetWindowDrawList();
+            draw->AddImageRounded((ImTextureID)(uintptr_t)texture,p,{p.x+side,p.y+side},
+                                  {0,0},{1,1},IM_COL32_WHITE,7);
+            if(channel==0){
+                if(ui::IsItemActive())angle+=ui::GetIO().MouseDelta.x*.022f;
+                if(ui::IsItemHovered())ui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+                ui::SetItemTooltip("左右拖动查看球面 UV；世界坐标固定在空间中");
+            }
+            return;
+        }
+        ui::TextDisabled("CPU 静态预览");
         constexpr int n=60;
         if(last!=g||shown!=channel){
             last=g;shown=channel;preview.resize(n*n);
-            SurfaceProgram(g).raster(n,[&](int x,int y,SurfaceRGB c,SurfaceRGB normal,SurfaceRGB orm){
+            SurfaceProgram(g).raster(n,[&](int x,int y,SurfaceRGB c,SurfaceRGB normal,SurfaceRGB orm,SurfaceRGB emissive){
                 if(channel==0){
                     const float d=std::max(0.f,.72f*(normal[2]*2-1)-.48f*(normal[0]*2-1)+.5f*(normal[1]*2-1));
                     float spec=std::pow(d,3+(1-orm[1])*32)*(.55f-.45f*orm[1]);
                     for(auto& value:c)value=std::clamp(value*(.36f+.84f*d)*orm[0]+spec*(.25f+.75f*orm[2]),0.f,1.f);
                 }
-                preview[y*n+x]=rgbColor(channel==2?normal:channel==3?orm:c);
+                preview[y*n+x]=rgbColor(channel==2?normal:channel==3?orm:channel==4?emissive:c);
             });
         }
         auto p=ui::GetCursorScreenPos();
@@ -152,12 +179,21 @@ struct Board {
                 dl->AddRectFilled(point(n,12,38),point(n,57,58),c,3*z);
                 label(64,41,ink,std::format("#{:02X}{:02X}{:02X}",c&255,(c>>8)&255,(c>>16)&255).c_str(),13);
             }else if(n.op==O::Value)label(12,40,ink,std::format("{:.3f}",n.value).c_str());
+            else if(n.op==O::Time)label(12,40,ink,std::format("速度    {:.2f} ×",1.5f*n.value).c_str(),14);
+            else if(n.op==O::World)label(12,40,ink,std::format("XYZ    {:.2f} ×",.025f+1.975f*n.value*n.value).c_str(),14);
+            else if(n.op==O::UV)label(12,40,ink,std::format("UV     {:.2f} ×",g.repeat).c_str(),14);
+            else if(n.op==O::Rim)label(12,40,ink,std::format("指数    {:.2f}",.3f+7*n.value).c_str(),14);
             else if(surfaceInputs(n.op)==0)
                 label(12,40,ink,std::format("周期  {:02}     {:.2f}",n.frequency,n.value).c_str(),14);
             for(int k=i?-1:0;k<surfaceInputs(n.op);++k){
                 auto p=pin(i,k);
                 ImU32 c=k<0?color:n.links[k]?tint(nodes[n.links[k]].op):muted;
-                if(k>=0)label(14,39+slot*k,ink,i?(k==0?"A":k==1?"B":"权重"):portNames[k]);
+                if(k>=0){
+                    const char* desc=!i?portNames[k]:flow(n.op)?flowNames[k]:k==0?"A":k==1?"B":"权重";
+                    label(14,39+slot*k,!i&&k==5?amber:ink,desc);
+                    if(!i&&k==5&&n.links[k])label(95,39+slot*k,amber,std::format("{:.2f} ×",g.emission).c_str(),14);
+                    if(flow(n.op)&&!k)label(71,39+slot*k,muted,std::format("{} 周期",n.frequency).c_str(),13);
+                }
                 dl->AddCircleFilled(p,7*z,canvas);
                 dl->AddCircle(p,5*z,c,14,1.6f*z);
                 if(k<0||n.links[k]||(hit==i&&socket==k))dl->AddCircleFilled(p,3*z,c);
@@ -170,16 +206,26 @@ struct Board {
         auto next=g;
         auto& n=next.nodes[selected];
         const float width=ui::GetContentRegionAvail().x;
+        ui::SetNextItemWidth(std::max(30.f,width-51*scale));
+        ui::Combo("##display",&channel,"GPU 材质球\0基色   RGB\0切线法线\0遮蔽 / 粗糙 / 金属\0自发光\0平面预览\0");
+        ui::SameLine();
+        if(ui::Button(hold?"继续":"暂停")){hold=!hold;frozen=app.artClock;}
+        ui::SetItemTooltip("仅暂停预览，游戏时间不变");
+        float side=std::max(0.f,std::min(width,(expanded?222.f:106.f)*scale));
+        ui::SetCursorPosX(ui::GetCursorPosX()+(width-side)*.5f);
+        image(app,g,side);
+        ui::Separator();
         ui::TextColored(ui::ColorConvertU32ToFloat4(tint(n.op)),"%02d    %s",selected,opNames[int(n.op)]);
         ui::PushItemWidth(-65*scale);
         if(n.op==O::Color||(n.op==O::Output&&!n.links[0]))
             ui::ColorEdit3("颜色",n.rgb.data(),ImGuiColorEditFlags_DisplayHex);
-        if(n.op>=O::Veins&&n.op<=O::Noise)
+        if((n.op>=O::Veins&&n.op<=O::Noise)||flow(n.op))
             ui::SliderInt("周期",&n.frequency,1,32,"%d",ImGuiSliderFlags_AlwaysClamp);
         auto slider=[](const char* label,float& v,float lo=0,float hi=1){
             ui::SliderFloat(label,&v,lo,hi,"%.2f",ImGuiSliderFlags_AlwaysClamp);
         };
         if(n.op==O::Output){
+            if(n.links[5])slider("发光",next.emission,0,8);
             slider("浮雕",next.depth);
             if(!n.links[2])slider("粗糙度",next.rough);
             if(!n.links[3])slider("金属度",next.metal);
@@ -191,7 +237,9 @@ struct Board {
                 if(!n.links[2])slider("权重",n.value);
             }else if(n.op==O::Add||n.op==O::Multiply){
                 if(!n.links[1])slider("B",n.value);
-            }else if(n.op!=O::Color&&n.op!=O::Invert)slider(n.op==O::Value?"数值":"强度",n.value);
+            }else if(n.op==O::Time)slider("速度",n.value);
+            else if(n.op==O::World)slider("缩放",n.value);
+            else if(n.op!=O::Color&&n.op!=O::Invert&&n.op!=O::UV)slider(n.op==O::Value?"数值":"强度",n.value);
             if(ui::SmallButton("删除节点")){
                 eraseSurfaceNode(next,selected);selected=0;
             }
@@ -205,11 +253,6 @@ struct Board {
         }
         if(!ui::IsMouseDown(0))sliding=false;
         ui::Separator();
-        ui::SetNextItemWidth(-1);
-        ui::Combo("##display",&channel,"材质预览\0基色   RGB\0切线法线\0遮蔽 / 粗糙 / 金属\0");
-        float side=std::min(width,(expanded?227.f:118.f)*scale);
-        ui::SetCursorPosX(ui::GetCursorPosX()+(width-side)*.5f);
-        image(g,side);
         ui::TextDisabled("%d px    /    %zu 个节点",g.resolution,g.nodes.size());
         if(expanded){
             ui::Separator();
@@ -217,31 +260,59 @@ struct Board {
                 ui::TextDisabled("应用到");
                 ui::TextWrapped("%s",obj->name.c_str());
             }else ui::TextWrapped("选择场景中的 3D 对象后可应用。");
-            ui::TextDisabled("图保存在场景中");
-            ui::TextWrapped("每次烘焙生成一套新贴图。修改节点后请重新烘焙并应用。");
+            ui::TextWrapped("实时绑定会同步更新所有引用此图的对象。烘焙使用零秒的平面采样。");
         }
     }
     void edit(App& app,bool expanded){
         auto& s=app.s;
-        auto& graphs=s.project.space.surfaces;
+        auto& space=s.project.space;
+        auto& graphs=space.surfaces;
+        auto* target=paintTarget(app);
         float scale=app.scale;
         auto width=ui::GetContentRegionAvail().x/scale;
         if(scene!=s.project.sceneId||doc!=s.document||page>=int(graphs.size())){
-            choose(0);doc=s.document;scene=s.project.sceneId;
+            choose(0);doc=s.document;scene=s.project.sceneId;object=-1;
         }
-        auto title=[](int i){return std::format("材质 {:02}",i+1);};
+        if(object!=app.object3D){
+            object=app.object3D;
+            if(target&&target->liveSurface&&target->liveSurface<=graphs.size())choose(int(target->liveSurface)-1);
+        }
+        auto title=[&](int i){return std::format("{:02}  {}",i+1,graphs[i].name);};
         if(!graphs.empty()){
-            ui::SetNextItemWidth(103*scale);
+            ui::SetNextItemWidth((width>450?158.f:113.f)*scale);
             if(ui::BeginCombo("##surfaceList",title(page).c_str())){
                 for(int i=0;i<int(graphs.size());++i)if(ui::Selectable(title(i).c_str(),i==page))choose(i);
                 ui::EndCombo();
+            }
+            if(width>435){
+                ui::SameLine();
+                if(ui::Button("改名")){
+                    const auto& original=graphs[page].name;
+                    std::memcpy(pendingName,original.c_str(),original.size()+1);
+                    ui::OpenPopup("##surfaceName");
+                }
+            }
+            if(ui::BeginPopup("##surfaceName")){
+                if(ui::IsWindowAppearing())ui::SetKeyboardFocusHere();
+                bool enter=ui::InputText("材质名称",pendingName,sizeof(pendingName),ImGuiInputTextFlags_EnterReturnsTrue);
+                const std::string nextName=pendingName;
+                const bool valid=!nextName.empty()&&nextName.find("##")==std::string::npos&&
+                    std::none_of(nextName.begin(),nextName.end(),[](unsigned char c){return c<32;});
+                ui::BeginDisabled(!valid);
+                if((ui::Button("确定")||enter)&&valid){
+                    if(nextName!=graphs[page].name){s.mark();graphs[page].name=nextName;}
+                    ui::CloseCurrentPopup();
+                }
+                ui::EndDisabled();
+                ui::SameLine();if(ui::Button("取消"))ui::CloseCurrentPopup();
+                ui::EndPopup();
             }
             ui::SameLine();
         }
         if(ui::Button("新建"))ui::OpenPopup("##newGraph");
         if(ui::BeginPopup("##newGraph")){
             ui::BeginDisabled(graphs.size()>=surfaceLimit);
-            for(int i=0;i<3;++i)if(ui::MenuItem(presetNames[i])){
+            for(int i=0;i<int(std::size(presetNames));++i)if(ui::MenuItem(presetNames[i])){
                 s.mark();graphs.push_back(surfacePreset(i));choose(int(graphs.size())-1);
             }
             if(!graphs.empty()&&ui::MenuItem("复制当前材质")){
@@ -251,7 +322,12 @@ struct Board {
             if(!graphs.empty()){
                 ui::Separator();
                 if(ui::MenuItem("删除当前图", "Ctrl+Z 撤销")){
-                    s.mark();graphs.erase(graphs.begin()+page);choose(0);
+                    s.mark();
+                    for(auto& obj:space.objects){
+                        if(obj.liveSurface==unsigned(page+1))obj.liveSurface=0;
+                        else if(obj.liveSurface>unsigned(page+1))--obj.liveSurface;
+                    }
+                    graphs.erase(graphs.begin()+page);choose(0);
                 }
             }
             ui::EndPopup();
@@ -259,8 +335,8 @@ struct Board {
         if(graphs.empty()){
             ui::SameLine();
             ui::TextDisabled("选择预设开始制作材质");
-            for(int i=0;i<3;++i){
-                if(i&&width>330)ui::SameLine();
+            for(int i=0;i<int(std::size(presetNames));++i){
+                if(i&&(width>570||(width>340&&i%3)))ui::SameLine();
                 if(ui::Button(presetNames[i],{98*scale,44*scale})){
                     s.mark();graphs.push_back(surfacePreset(i));choose(0);
                 }
@@ -269,12 +345,12 @@ struct Board {
         }
         auto& g=graphs[page];
         if(selected>=int(g.nodes.size()))selected=0;
-        ui::SameLine();
+        if(width>300)ui::SameLine();
         ui::BeginDisabled(g.nodes.size()>=surfaceNodeLimit);
         if(ui::Button("+ 节点"))ui::OpenPopup("##surfaceAdd");
         if(ui::BeginPopup("##surfaceAdd")){
             for(int i=1;i<int(O::Count);++i){
-                if(i==3||i==7)ui::Separator();
+                if(i==3||i==7||i==12)ui::Separator();
                 if(ui::MenuItem(opNames[i])){
                     s.mark();
                     SurfaceNode n{O(i)};
@@ -290,17 +366,36 @@ struct Board {
         ui::EndDisabled();
         ui::SameLine();
         if(ui::Button("居中"))fit=true;
-        if(width>560)ui::SameLine();
-        if(ui::Button("烘焙"))bakeTile(app,g,false);
-        ui::SetItemTooltip("输出基色、切线法线与 ORM 三张 PNG 到项目");
+        if(width>755)ui::SameLine();
+        const bool bound=target&&target->liveSurface==unsigned(page+1);
+        ui::BeginDisabled(!target);
+        ui::PushStyleColor(ImGuiCol_Button,bound?IM_COL32(31,99,85,255):IM_COL32(31,100,168,255));
+        if(ui::Button(bound?"解除实时":"实时绑定")&&target){
+            s.mark();target->liveSurface=bound?0:unsigned(page+1);
+            s.say(bound?L"已恢复物体原有材质":L"实时材质已绑定，所有节点修改会立即生效");
+        }
+        ui::PopStyleColor();
+        ui::EndDisabled();
+        if(ui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ui::SetTooltip("%s",target?"启用后保留原有贴图，解绑即恢复":"请先在层级树中选中一个 3D 对象");
         ui::SameLine();
-        ui::BeginDisabled(!paintTarget(app));
+        if(ui::Button("烘焙"))bakeTile(app,g,false);
+        ui::SetItemTooltip("输出基色、切线法线、ORM 及已连接的自发光 PNG");
+        if(width>310)ui::SameLine();
+        ui::BeginDisabled(!target);
         if(ui::Button("烘焙并应用"))bakeTile(app,g,true);
         ui::EndDisabled();
+        ui::SetItemTooltip("应用静态贴图并解除实时绑定");
         if(expanded){
             ui::SameLine();if(ui::Button("返回"))ui::CloseCurrentPopup();
         }
-        if(width>904){
+        if(width>889){
+            int linked=0;
+            for(auto& obj:space.objects)if(obj.liveSurface==unsigned(page+1))++linked;
+            ui::SameLine();
+            ui::TextColored(ui::ColorConvertU32ToFloat4(linked?mint:muted),"GPU   /   %d 绑定",linked);
+        }
+        if(width>1240){
             ui::SameLine();ui::TextDisabled("拖动端口连线    右键输入断开    滚轮缩放    拖空白平移");
         }
         auto avail=ui::GetContentRegionAvail();

@@ -11,14 +11,14 @@ namespace {
 // code depends on their bone names or on the construction helpers below.
 using namespace DirectX;
 constexpr float tau=2*std::numbers::pi_v<float>;
-enum Part { Hip,Body,Head,ArmR,HandR,ArmL,HandL,LegR,FootR,LegL,FootL,Cape,Hem,Blade,Crest,AnkleR,AnkleL,Total };
+enum Part { Hip,Body,Head,ArmR,HandR,ArmL,HandL,LegR,FootR,LegL,FootL,Cape,Hem,Blade,Crest,AnkleR,AnkleL,WristR,WristL,Total };
 enum Finish { Ink,Cloth,Steel,Gold,Ivory,Sash,Light,Shade,Flash };
 struct Paint {unsigned color;float metal,rough,emission;};
 struct Slice {float y,rx,rz,dx{},dz{};};
 struct Bone {const char* name;int parent;V3 pivot;};
 struct MeshPoint {V3 p,n;unsigned char joint[4]{};float weight[4]{1,0,0,0};};
 struct Actor {
-    bool guard{};
+    bool guard{},mentor{};
     std::array<Bone,Total> bones;
     std::array<Paint,9> palette;
     std::array<std::vector<MeshPoint>,9> faces;
@@ -41,8 +41,9 @@ struct Actor {
             {"R.thigh",Hip,{lx,.83f,0}},{"R.knee",LegR,{lx,.45f,.02f}},
             {"L.thigh",Hip,{-lx,.83f,0}},{"L.knee",LegL,{-lx,.45f,.02f}},
             {"Mantle",Body,{0,1.36f,-.18f}},{"Train",Cape,{0,.91f,-.31f}},
-            {"Weapon",HandR,{hand,.79f,.14f}},{"Crest",Head,{0,1.85f,-.08f}},
-            {"R.ankle",FootR,{lx,.152f,0}},{"L.ankle",FootL,{-lx,.152f,0}}
+            {"Weapon",WristR,{hand,.79f,.14f}},{"Crest",Head,{0,1.85f,-.08f}},
+            {"R.ankle",FootR,{lx,.152f,0}},{"L.ankle",FootL,{-lx,.152f,0}},
+            {"R.hand",HandR,{hand,enemy?.615f:.792f,.14f}},{"L.hand",HandL,{-hand,enemy?.615f:.792f,.14f}}
         }};
         torso();limbs();
         if(!guard){cloak();sword();}
@@ -141,7 +142,7 @@ struct Actor {
     void limbs(){
         for(float d:{-1.f,1.f}){
             int arm=d>0?ArmR:ArmL,hand=arm+1,thigh=d>0?LegR:LegL,foot=thigh+1;
-            int ankle=d>0?AnkleR:AnkleL;
+            int ankle=d>0?AnkleR:AnkleL,wrist=d>0?WristR:WristL;
             float x=bones[arm].pivot.x,h=bones[hand].pivot.x,l=bones[thigh].pivot.x;
             if(guard){
                 loft(arm,Steel,x,0,7,{{.94f,.151f,.168f,d*.136f},{1.34f,.251f,.274f}});
@@ -151,7 +152,7 @@ struct Actor {
                 loft(hand,Steel,h,.11f,7,{{.49f,.182f,.215f},{.69f,.26f,.315f},{.951f,.224f,.228f}});
                 band(hand,Gold,h,.11f,.91f,.263f,.255f,.103f);
                 band(hand,Light,h,.111f,.66f,.255f,.301f,.048f,7);
-                for(int k=-1;k<=1;++k)shard(hand,Cloth,{h+k*.126f,.596f,.349f},{.083f,.143f,.082f});
+                for(int k=-1;k<=1;++k)shard(wrist,Cloth,{h+k*.126f,.596f,.349f},{.083f,.143f,.082f});
                 band(thigh,Cloth,l,0,.635f,.195f,.192f,.45f,6);
                 band(foot,Sash,l,0,.427f,.199f,.202f,.065f);
                 loft(ankle,Steel,l,.051f,7,{{0,.237f,.312f},{.139f,.25f,.321f},{.212f,.222f,.269f}});
@@ -169,7 +170,7 @@ struct Actor {
             loft(arm,Ivory,x,0,8,{{1.248f,.186f,.23f},{1.387f,.172f,.196f},{1.438f,.071f,.115f}});
             loft(hand,Steel,h,0,8,{{.812f,.089f,.089f,0,.134f},{1.052f,.125f,.126f}});
             band(hand,Gold,h,.098f,.887f,.107f,.114f,.047f);
-            band(hand,Ink,h,.142f,.789f,.106f,.116f,.136f);
+            band(wrist,Ink,h,.142f,.789f,.106f,.116f,.136f);
             if(d<0){
                 // Forearm buckler.
                 loft(hand,Gold,h-.072f,.12f,8,{{.66f,.036f,.033f},{.843f,.057f,.211f},{1.086f,.048f,.174f}});
@@ -363,12 +364,19 @@ struct Writer {
             inv.push_back(m);
             auto t=bone.parent<0?p:p-actor.bones[bone.parent].pivot;
             std::vector<std::string> kids;
-            for(int k=0;k<Total;++k)if(actor.bones[k].parent==j)kids.push_back(std::to_string(k));
+            for(int k=0;k<Total;++k)if(actor.bones[k].parent==j){
+                if(actor.mentor&&(k==ArmR||k==ArmL))continue;
+                kids.push_back(std::to_string(k));
+            }
+            if(actor.mentor&&j==Body)kids.push_back(std::to_string(int(Total)+1));
             std::string children=kids.empty()?"":R"(,"children":)"+array(kids);
             nodes.push_back(format(R"({{"name":"{}","translation":[{},{},{}]{}}})",bone.name,t.x,t.y,-t.z,children));
             joints.push_back(std::to_string(j));
         }
         nodes.push_back(R"({"mesh":0,"skin":0,"name":"BodyMesh"})");
+        // An extra chest control between spine and upper arms exercises
+        // transfers across different hierarchies as well as different sizes.
+        if(actor.mentor)nodes.push_back(format(R"({{"name":"ChestControl","children":[{},{}]}})",int(ArmR),int(ArmL)));
         return format(R"({{"inverseBindMatrices":{},"skeleton":0,"joints":{}}})",attr(inv,"MAT4"),array(joints));
     }
     void motion(const Actor& actor,int index){
@@ -470,6 +478,16 @@ struct Writer {
                 r[ArmR]={34,11,37};r[ArmL]={-90,0,-22};
                 r[Cape]={37+12*lean,0,-6};r[Hem]={11,0,0};r[Blade]={43,-12,-42};
             }
+            if(actor.mentor&&index==0){
+                // Scan the horizon with a relaxed, raised left forearm.
+                r[Body]={3+2*breath,-5+9*breath,2};
+                r[Head]={-3+3*std::cos(phase),-11+14*breath,-3};
+                r[ArmL]={-17+5*breath,-9,-18};
+                r[HandL]={-50+9*breath,19,-18};
+                r[WristL]={0,7,9*breath};
+                r[ArmR]={-8,0,13};r[HandR]={-18+3*breath,0,5};
+                shift.x+=.027f*breath;
+            }
             time.push_back(t*duration);
             hips.push_back({shift.x,shift.y,-shift.z});
             for(int j=0;j<Total;++j){
@@ -486,12 +504,12 @@ struct Writer {
         };
         channel(Hip,attr(hips,"VEC3"),"translation");
         for(int j=0;j<Total;++j)channel(j,attr(rotations[j],"VEC4"),"rotation");
-        clips.push_back(format(R"({{"name":"{}","samplers":{},"channels":{}}})",names[index],array(samplers),array(channels)));
+        clips.push_back(format(R"({{"name":"{}","samplers":{},"channels":{}}})",actor.mentor?(index?"March":"Watch"):names[index],array(samplers),array(channels)));
     }
     std::string build(const Actor& actor){
         mesh(actor);
         auto bones=skeleton(actor);
-        for(int i=0;i<(actor.guard?5:8);++i)motion(actor,i);
+        for(int i=0;i<(actor.mentor?2:actor.guard?5:8);++i)motion(actor,i);
         auto json=format(R"({{"asset":{{"version":"2.0","generator":"Fuya Forge"}},"scene":0,"scenes":[{{"nodes":[0,{}]}}],"nodes":{},"skins":[{}],"animations":{},"materials":{},"meshes":[{{"primitives":{}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":{},"accessors":{}}})",
             int(Total),array(nodes),bones,array(clips),array(materials),array(meshes),binary.size(),array(views),array(accessors));
         while(json.size()%4)json+=' ';
@@ -505,6 +523,23 @@ struct Writer {
 };
 }
 std::string heroGlb(bool enemy){return Writer{}.build(Actor(enemy));}
+std::string mentorGlb(){
+    Actor guide(true);guide.mentor=true;
+    constexpr const char* names[]{"Hips","Spine","Head","RightArm","RightForeArm","LeftArm","LeftForeArm",
+        "RightUpLeg","RightLeg","LeftUpLeg","LeftLeg","Cloak","Tail","Sword","Crown",
+        "RightFoot","LeftFoot","RightHand","LeftHand"};
+    // Fit the broader guard model to a shorter, heavier build. Bind pivots
+    // and mesh positions share this transform. GLB inverse binds are rebuilt.
+    for(int i=0;i<Total;++i){
+        auto& bone=guide.bones[i];bone.name=names[i];bone.pivot.y*=.85f;
+    }
+    for(auto& part:guide.faces)for(auto& v:part){
+        v.p.y*=.85f;
+        v.n.y/=.85f;
+        v.n=v.n*(1/std::max(1e-5f,std::hypot(v.n.x,v.n.y,v.n.z)));
+    }
+    return Writer{}.build(guide);
+}
 std::string bossGlb(){
     Actor king(true);
     king.eclipse();

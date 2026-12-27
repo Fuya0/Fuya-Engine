@@ -45,7 +45,7 @@ void assignTexture(App& app,int slot,const std::string& name){
     auto* obj=paintTarget(app);
     if(app.s.running||!obj||obj->*slots[slot]==name)return;
     app.s.mark();
-    obj->*slots[slot]=name;
+    obj->liveSurface=0;obj->*slots[slot]=name;
     if(!name.empty()){
         if(slot==0)obj->color=0xffffff;
         if(slot==2){obj->authoredMaterial=false;obj->metallic=1;obj->roughness=1;}
@@ -132,7 +132,7 @@ bool bakeTile(App& app,const auto& style,bool apply){
     try{
         std::string id;
         auto taken=[&]{
-            for(auto suffix:{"-base.png","-normal.png","-orm.png"}){
+            for(auto suffix:{"-base.png","-normal.png","-orm.png","-emission.png"}){
                 auto name=id+suffix;
                 for(auto& a:p.assets)if(a.name.size()==name.size()&&matches(a.name,name))return true;
                 if(fs::exists(s.document.parent_path()/L"assets"/name))return true;
@@ -142,23 +142,28 @@ bool bakeTile(App& app,const auto& style,bool apply){
         int index=1;
         do{id=std::format("material-{:03}",index++);}while(taken());
         auto maps=makeTiles(style,id);
+        if(p.assets.size()+maps.size()>4096)return s.say(L"没有足够的空余资源位置",true);
         size_t bytes{};
         for(auto& a:p.assets)bytes+=a.data.size();
         for(auto& a:maps)bytes+=a.data.size();
         if(bytes>128u*1024*1024)return s.say(L"资源总量超过 128 MiB",true);
-        p.assets.reserve(p.assets.size()+3);
+        p.assets.reserve(p.assets.size()+maps.size());
         if(apply){
-            s.mark();obj->authoredMaterial=false;obj->color=0xffffff;
-            obj->metallic=1;obj->roughness=1;obj->uvScale=style.repeat;
-            obj->albedoMap=maps[0].name;obj->normalMap=maps[1].name;
-            obj->metalRoughMap=obj->aoMap=maps[2].name;
+            s.mark();
+            if constexpr(std::is_same_v<std::decay_t<decltype(style)>,SurfaceGraph>)bindSurface(*obj,style,maps);
+            else{
+                obj->liveSurface=0;obj->authoredMaterial=false;obj->color=0xffffff;
+                obj->metallic=1;obj->roughness=1;obj->uvScale=style.repeat;
+                obj->albedoMap=maps[0].name;obj->normalMap=maps[1].name;
+                obj->metalRoughMap=obj->aoMap=maps[2].name;
+            }
         }
         app.assetIndex=int(p.assets.size());
         for(auto& map:maps)p.assets.push_back(std::move(map));
         ++s.assetRevision;s.dirty=true;
         app.library.folder=Images;app.library.filter=id;
         app.refresh();
-        return s.say(L"已生成 "+wide(id)+L" 的 3 张 PNG，请按 Ctrl+S 保存"+(apply?L"。Ctrl+Z 可撤销绑定，保留图片":L""));
+        return s.say(L"已生成 "+wide(id)+L" 的 "+std::to_wstring(maps.size())+L" 张 PNG，请按 Ctrl+S 保存"+(apply?L"。Ctrl+Z 可撤销绑定，保留图片":L""));
     }catch(const std::exception& e){return s.say(L"贴图生成失败："+wide(e.what()),true);}
 }
 void tilePreview(const TileStyle& style,float side){
