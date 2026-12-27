@@ -1,7 +1,7 @@
 // The expedition is an editable project. There are no world coordinates in
 // the player. Routes, the logbook, character tracks and camps serialize normally.
 #include "tide_coast.inl"
-void frontierGame(Project& p,bool horizon,bool tides){
+void frontierGame(Project& p,bool horizon,bool tides,bool wilds){
     using T=Trigger;using P=Prize;
     p.title="雾海行纪";p.sceneName="序幕  /  风帆";p.onWin=2;
     p.assets.push_back({"eclipse.glb",Kind::Mesh,bossGlb()});
@@ -48,6 +48,13 @@ places[11]={352,300,"星坠谷"}
     }
     if(tides){
         p.title="潮汐之境";p.sceneName="序幕  /  潮声";
+        if(wilds){
+            p.title="曙光边境";p.sceneName="序幕  /  初光";
+            auto& script=p.assets.back().data;
+            script.insert(script.find("function update"),R"lua(places[12]={0,-896,"日晷山道"}
+places[13]={0,-672,"松影哨所"}
+)lua");
+        }
         p.assets.push_back({"mentor.glb",Kind::Mesh,mentorGlb()});
     }
     for(int id:{1,4,5}){
@@ -69,10 +76,20 @@ places[11]={352,300,"星坠谷"}
                 title(2,"潮汐之境");title(3,"潮水淹没了旧港，沿海堤找回三枚风印。");
                 m.weather.enabled=true;
             }
-            title(4,tides?"踏上海堤":"进入原野");title(5,"M  地图     Shift  疾跑     F  交谈");
+            if(wilds){
+                title(1,"F I R S T    L I G H T    /    T H E    W I L D S");
+                title(2,"曙光边境");title(3,"从南境日晷出发，追随第一缕天光。");
+            }
+            title(4,wilds?"踏入山道":tides?"踏上海堤":"进入原野");title(5,"M  地图     Shift  疾跑     F  交谈");
             title(6,"C  继续旅程     F2  存档     F3  读档");
             m.camera={{-1.66f,1.36f,0},4,3,5.8f,44,false};
             m.light=1.26f;m.sun={-.6f,.75f,-.5f};
+            if(wilds){
+                title(4,"踏入山道   ·   空格");
+                title(5,"V  步行    Shift  疾跑    M  地图    F  交谈");
+                m.theme=1;m.lighting=lightingPreset(1);m.sun={-.48f,.42f,-.64f};
+                m.post.bloom=.17f;m.post.exposure=-.16f;
+            }
             for(auto& o:m.objects)if(o.mesh=="ranger.glb"){o.pos.x=.47f;o.rotation.y=210;}
             for(int i=0;i<2;++i){
                 auto& ring=v.add(R::Decor,M::Ring,"寻风仪",{1.24f,2.51f,3.2f+i*.26f},{5.75f-i*.6f,5.75f-i*.6f,.2f},
@@ -99,6 +116,14 @@ places[11]={352,300,"星坠谷"}
         m.weather={true,2.65f,.41f,.87f,1.13f,.16f,.73f};
         m.camera.pitch=8;m.camera.distance=7.3f;m.camera.fov=62;
         m.frontier.density=24;m.post.bloom=.23f;m.sun={-.47f,.56f,.62f};
+    }
+    if(wilds){
+        t.endless=true;t.relief=1.15f;t.trailWidth=3.3f;
+        t.trailPins={{0,22,-980},{0,20,-896},{0,16,-843},{0,11,-750},{0,10,-672},{0,14,-565},{0,14,-512}};
+        m.lighting=lightingPreset(1);m.sun={-.38f,.38f,.81f};m.light=1.44f;m.theme=1;
+        m.weather={true,2.2f,.37f,.78f,1.1f,.16f,.71f};m.frontier.density=22;
+        m.camera.pitch=9;m.camera.distance=6.87f;m.camera.fov=59;
+        m.post.bloom=.27f;m.post.exposure=-.15f;
     }
     t.n=257;t.grass=mapNames[0];t.rock=mapNames[1];
     t.heights.resize(t.n*t.n);t.paint.resize(t.n*t.n);
@@ -140,12 +165,18 @@ places[11]={352,300,"星坠谷"}
         }
         h=std::lerp(-.43f+.12f*std::sin(.18f*z),h,std::clamp((basin-42+3*std::cos(x*.16f))/26,0.f,1.f));
         if(tides)h=tidalShelf(x,z,h);
+        if(wilds&&z< -44){
+            float r=std::abs(x),k=wild::blend((-z-44)/80);
+            h=std::lerp(h,14+1.8f*std::sin((z+512)*.034f),k*(1-wild::blend((r-6)/32)));
+            d=std::min(d,r);
+        }
         auto i=iz*t.n+ix;t.heights[i]=h;
         t.paint[i]=static_cast<unsigned char>(255*std::clamp(std::max((horizon?4.3f:3.22f)-d+.52f*std::cos(.64f*x-z*.75f),1.35f-h),0.f,1.f));
     }
-    v.actor(0,-40,false,false,0);auto& hero=m.objects.front();hero.health=195;hero.name="绘图师  ·  砚";applyTrailPreset(hero);
+    v.actor(0,wilds?-896.f:-40.f,false,false,0);auto& hero=m.objects.front();hero.health=195;hero.name="绘图师  ·  砚";applyTrailPreset(hero);
     hero.footing.enabled=horizon;
     if(tides)applyBodyPreset(hero.body);
+    if(wilds)hero.matching.enabled=true;
     s.lives=195;
     Entity log;log.id=1;log.name="越野手记";log.script="atlas.lua";log.shape=Shape::Label;log.ui=true;
     log.x=-350;log.y=-65;log.w=212;log.h=16;log.color=0xd5f8eb;s.entities.push_back(log);
@@ -302,6 +333,7 @@ places[11]={352,300,"星坠谷"}
         s.story.nodes[0].text="上一轮大潮吞没了旧港。找回三枚风印，点亮北境的引航灯。";
         buildHarbour(p,v,m);
     }
+    if(wilds)firstLight(v,s);
     p.activate(2);
     if(horizon){ // Bake once and share each finish across the map.
         auto& world=p.space;
@@ -321,5 +353,6 @@ places[11]={352,300,"星坠谷"}
             if(o.name=="古驿山门"||o.name=="檐座")seedSurface(p,o,1);
             if(o.name=="凌空栈道"||o.name=="鸣沙盘")seedSurface(p,o,2);
         }
+        if(wilds)prefab3d::seedHarbour(world);
     }
 }

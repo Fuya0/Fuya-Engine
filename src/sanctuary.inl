@@ -164,6 +164,22 @@
         V3 eye{data.eyeTime.x,data.eyeTime.y,data.eyeTime.z};
         float half=field.span*.5f;
         float tile=2.2f;
+        // Far grass uses the same triangular ground as the character.
+        // Reuse procedural samples across nearby blades within this frame.
+        struct Corner {int x{},z{};float h{};bool valid{};};
+        std::array<Corner,1024> corners{};
+        auto outsideHeight=[&](float x,float z){
+            float sx=(x+half)/field.step(),sz=(z+half)/field.step();
+            int i=int(std::floor(sx)),j=int(std::floor(sz));sx-=i;sz-=j;
+            auto sample=[&](int u,int v){
+                auto& entry=corners[(unsigned(v)&31)*32+(unsigned(u)&31)];
+                if(!entry.valid||entry.x!=u||entry.z!=v)entry={u,v,field.sample(u,v),true};
+                return entry.h;
+            };
+            float b=sample(i+1,j),c=sample(i,j+1);
+            return sx+sz<=1?sample(i,j)*(1-sx-sz)+b*sx+c*sz:
+                sample(i+1,j+1)*(sx+sz-1)+b*(1-sz)+c*(1-sx);
+        };
         int cx=int(std::floor(eye.x/tile)),cz=int(std::floor(eye.z/tile));
         root=XMMatrixIdentity();
         selected=0;
@@ -183,18 +199,20 @@
                 bool extra=i>=(count+1)/2;
                 if(extra&&dense<=0)break;
                 float x=(u+random(seed))*tile,z=(v+random(seed))*tile;
-                if(std::max(std::abs(x),std::abs(z))>=half-.26f)continue;
-                int ix=int((x+half)/field.step()+.5f),iz=int((z+half)/field.step()+.5f);
-                int cell=iz*field.n+ix;
-                float mask=field.paint[cell]/255.f;
+                bool beyond=std::max(std::abs(x),std::abs(z))>=half-.26f;
+                if(beyond&&!field.endless)continue;
+                int ix=int(std::floor((x+half)/field.step()+.5f)),iz=int(std::floor((z+half)/field.step()+.5f));
+                float mask=field.trail(ix,iz)/255.f;
                 if(mask>.46f)continue;
-                float height=field.height(x,z);
-                auto side=field.height(x+.22f,z),farY=field.height(x,z+.22f);
+                auto ground=[&](float px,float pz){return beyond?outsideHeight(px,pz):field.height(px,pz);};
+                float height=ground(x,z);
+                if((space.lighting.enabled||field.endless)&&space.frontier.enabled&&space.frontier.lake&&height<.03f)continue;
+                auto side=ground(x+.22f,z),farY=ground(x,z+.22f);
                 if(std::abs(side-height)+std::abs(farY-height)>.164f)continue;
                 V3 p{x,height-.025f,z};
                 float size=(.126f+.32f*random(seed))*trim*(extra?dense:1.f)*(1.f-mask*1.8f);
                 float phase=.73f*x+.414f*z;
-                float tilt=9*std::sin(phase+time*2.257f);
+                float tilt=9*std::sin(phase+(space.lighting.enabled?0.f:time*2.257f));
                 float yaw=random(seed)*360;
                 float h=.5f+.29f*std::cos(phase)+.42f*(random(seed)-.5f);
                 unsigned leaf=h<.32f?0x2b795f:h<.67f?0x78a546:0xb8cf57;

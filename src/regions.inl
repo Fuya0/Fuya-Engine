@@ -3,26 +3,31 @@
 namespace {
 using Props=std::vector<Object3D>;
 using Page=std::shared_ptr<const Props>;
-using Cells=std::map<int,Page>;
+using Cell=std::pair<int,int>;
+using Cells=std::map<Cell,Page>;
 constexpr float cellSize=32.f;
 int cellAt(float coordinate){
-    return int(std::floor(std::clamp(coordinate,-1048576.f,1048576.f)/cellSize));
+    return int(std::floor(std::clamp(coordinate,-1.e8f,1.e8f)/cellSize));
 }
-int cellKey(int x,int z){return (z+64)*256+x+64;}
+unsigned cellKey(int x,int z){
+    if(x>=-64&&x<64&&z>=-64&&z<64)return unsigned((z+64)*256+x+64);
+    return wild::mix(unsigned(x),unsigned(z),12347);
+}
 struct Atlas {
     Terrain ground;
     Frontier settings;
-    std::map<int,Props> authored;
+    std::map<Cell,Props> authored;
     std::map<std::string,Asset> files;
     std::vector<V3> clearings;
     int edge{};
     bool paging{};
     float range{};
     explicit Atlas(const Space& s):ground(s.terrain),settings(s.frontier),edge(int(std::ceil(ground.span/(2*cellSize)))){
+        if(ground.endless)edge=4000000;
         paging=s.paging;range=float(s.pageRange);
         for(auto& o:s.objects){
             if(o.streamed&&o.role==Role3D::Decor&&o.visible)
-                authored[cellKey(index(o.pos.x),index(o.pos.z))].push_back(o);
+                authored[{index(o.pos.x),index(o.pos.z)}].push_back(o);
             if(o.role==Role3D::Player||o.role==Role3D::Pickup||o.role==Role3D::Exit||o.role==Role3D::Beacon)
                 clearings.push_back(o.pos);
         }
@@ -37,20 +42,24 @@ struct Atlas {
         constexpr unsigned mist[]{0x294769,0x246884,0x4595a3,0x75c0bb};
         // The authored layer has its own candidate stream. A brush stroke must
         // never reroll trees outside the stamp, even within the same cell.
-        bool painted=!ground.foliage.empty()&&ground.foliage.size()==ground.heights.size();
+        bool painted=(!ground.foliage.empty()&&ground.foliage.size()==ground.heights.size());
+        bool extended=ground.endless&&ground.patches.size()>0;
         unsigned detailSeed=rng^0x9581918bu;
-        for(int i=0;i<settings.density+(painted?48:0);++i){
+        for(int i=0;i<settings.density+((painted||extended)?48:0);++i){
             bool extra=i>=settings.density;
             if(extra)rng=detailSeed+unsigned(i-settings.density)*2246822519u;
             float x=(cx+noise())*cellSize,z=(cz+noise())*cellSize;
-            if(std::max(std::abs(x),std::abs(z))>=ground.span*.5f)continue;
+            bool outside=std::max(std::abs(x),std::abs(z))>=ground.span*.5f;
+            if(outside&&!ground.endless)continue;
+            if(extra&&!(outside?extended:painted))continue;
             float y=ground.height(x,z);
             if(settings.lake&&y<.17f)continue;
             int ix=int(std::round((x+ground.span*.5f)/ground.step()));
             int iz=int(std::round((z+ground.span*.5f)/ground.step()));
             int vertex=std::clamp(iz,0,ground.n-1)*ground.n+std::clamp(ix,0,ground.n-1);
-            unsigned mask=painted?ground.foliage[vertex]:0;
-            if(ground.paint[vertex]>38)continue;
+            unsigned mask=painted&&!outside?ground.foliage[vertex]:0;
+            if(outside&&extended)if(auto* patch=ground.patches.find(ix,iz))mask=patch->flora;
+            if(ground.trail(ix,iz)>38)continue;
             if(extra&&(mask<16||noise()*16>=(mask&15)+1))continue;
             if(std::any_of(clearings.begin(),clearings.end(),[&](V3 p){return (x-p.x)*(x-p.x)+(z-p.z)*(z-p.z)<20;}))continue;
             size_t checkpoint=props.size();
@@ -58,13 +67,15 @@ struct Atlas {
             if(extra)seed=mask>=64?1.f:0.f;
             auto prop=[&](Mesh3D shape,V3 size,float shift,unsigned color)->Object3D&{
                 auto& o=props.emplace_back();
-                o.id=-cellKey(cx,cz)*512-int(props.size());o.shape=shape;o.pos={x,y+shift,z};
+                o.id=-int(cellKey(cx,cz)&0x3fffffu)*512-int(props.size());o.shape=shape;o.pos={x,y+shift,z};
                 o.size=size;o.color=color;o.rotation.y=yaw;
                 return o;
             };
             if(seed<.42f){
                 float h=3.5f+noise()*5.2f,width=h*(.55f+noise()*.21f);
-                auto* colors=extra?(mask<32?pine:mask<48?ember:mist):x<-44?ember:z>64?mist:pine;
+                auto* colors=extra?(mask<32?pine:mask<48?ember:mist):
+                    outside?(wild::noise(x/95.f,z/95.f,ground.wildSeed)>.14f?ember:y>23?mist:pine):
+                    x<-44?ember:z>64?mist:pine;
                 int k=int(noise()*3);
                 prop(Mesh3D::Cylinder,{h*.078f,.49f*h,h*.078f},.15f*h,0x714331);
                 auto& crown=prop(settings.canopy.empty()?Mesh3D::Pyramid:Mesh3D::Model,
@@ -107,7 +118,7 @@ Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Si
     auto draw=std::make_shared<Props>();
     for(int j=std::max(-atlas.edge,z-r);j<=std::min(atlas.edge-1,z+r);++j)
     for(int i=std::max(-atlas.edge,x-r);i<=std::min(atlas.edge-1,x+r);++i){
-        int k=cellKey(i,j);
+        Cell k{i,j};
         auto& page=next.cells[k];
         if(auto it=previous.find(k);it!=previous.end())page=it->second;
         else{
@@ -138,6 +149,7 @@ Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Si
 struct RegionStream {
     std::shared_ptr<Atlas> atlas;
     Region current;
+    TerrainView landing;
     std::future<Region> task;
     RegionStream(const Project& p,const Space& s,const Names& base):atlas(std::make_shared<Atlas>(s)){
         for(auto& [key,items]:atlas->authored)for(auto& o:items)
@@ -167,19 +179,36 @@ struct RegionStream {
         if(task.valid()&&task.wait_for(std::chrono::seconds(0))==std::future_status::ready){
             auto result=task.get();
             // Teleports, restoring a save and rapid reversals may obsolete a job.
-            if(result.x==x&&result.z==z)publish(std::move(result),batch,stats);
+            bool local=atlas->ground.endless&&std::max(std::abs(result.x-x),std::abs(result.z-z))<=1;
+            if(local||(result.x==x&&result.z==z))publish(std::move(result),batch,stats);
+        }
+        // Wait for the asynchronous decoration/texture batch on a small
+        // resident patch, including the very first frame after a distant load.
+        if(atlas->ground.endless&&atlas->paging){
+            const auto& field=atlas->ground;
+            auto index=[&](int cell){
+                return int(std::floor(((cell+.5f)*cellSize+field.span*.5f)/(pageSide*field.step())));
+            };
+            int u=index(x),v=index(z);
+            auto covers=[&](const TerrainView& view){
+                return view&&!view->empty()&&u>=view->front()->x&&v>=view->front()->z&&
+                       u<=view->back()->x&&v<=view->back()->z;
+            };
+            if(covers(current.pages))landing.reset();
+            else if(!covers(landing))landing=makeLand(*atlas,x,z,{},true);
         }
         if(!task.valid()&&(!current.flat||x!=current.x||z!=current.z)){
             Sizes have;
             for(auto& a:batch)have.emplace(a.name,a.decoded?a.decoded->rgba.size():0);
-            auto work=[data=atlas,x,z,old=current.cells,pages=current.pages,have=std::move(have)](){
+            auto work=[data=atlas,x,z,old=current.cells,pages=landing?landing:current.pages,have=std::move(have)](){
                 return buildRegion(*data,x,z,old,have,pages);
             };
             try{task=std::async(std::launch::async,work);}
             catch(const std::system_error&){publish(work(),batch,stats);}
         }
         stats.streaming=task.valid();
-        live.scenery=current.flat;live.pages=current.pages;
+        live.scenery=landing?nullptr:current.flat;
+        live.pages=landing?landing:current.pages;
     }
 };
 } // namespace

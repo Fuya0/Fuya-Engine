@@ -51,6 +51,7 @@ void App::defaults() {
     tab=Resources;library={};extras.clear();
     inspectorPage=p.industrial?1:0;cameraTab=false;
     sceneScroll=prefabScroll=assetScroll=0;assetIndex=-1;
+    openPrefab3D=false;prefabFocus=0;
     debugPhysics=slow=false;
     if(p.industrial)for(auto& item:p.entities)if(item.explosive){s.selection=item.id;break;}
     sceneChanged();

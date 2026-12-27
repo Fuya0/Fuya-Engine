@@ -2,8 +2,12 @@
 #include "fuya/choreography.hpp"
 #include "fuya/footing.hpp"
 #include "fuya/body_rig.hpp"
+#include "fuya/lighting.hpp"
+#include "fuya/motion_match.hpp"
+#include "fuya/prefab_link.hpp"
 #include "fuya/surface_graph.hpp"
 #include <memory>
+#include <map>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -21,6 +25,28 @@ struct V3 {
 };
 enum class Mesh3D { Box, Sphere, Cylinder, Crystal, Ring, Model, Pyramid, Pilot };
 enum class Role3D { Decor, Platform, Player, Pickup, Exit, Hazard, Mover, Spring, Enemy, Wall, Crate, Heal, Beacon, Light };
+// Sparse, immutable snapshots. The async builder and undo history can retain
+// the previous edit layer while the editor publishes the next brush stroke.
+struct WildVertex {
+    float height{};
+    int road{-1},flora{};
+    bool raised{};
+    bool operator==(const WildVertex&) const=default;
+};
+struct WildLayer {
+    using Grid=std::map<std::pair<int,int>,WildVertex>;
+    static constexpr int limit=65536;
+    std::shared_ptr<const Grid> data;
+    size_t size()const{return data?data->size():0;}
+    const WildVertex* find(int x,int z)const{
+        if(!data)return nullptr;
+        auto it=data->find({x,z});
+        return it==data->end()?nullptr:&it->second;
+    }
+    bool operator==(const WildLayer& b)const{
+        return data==b.data||(size()==b.size()&&(!size()||*data==*b.data));
+    }
+};
 struct Terrain {
     int n{};
     float span{160};
@@ -28,12 +54,26 @@ struct Terrain {
     std::vector<unsigned char> paint;
     std::string grass,rock;
     std::vector<unsigned char> foliage; // empty or one brush mask per vertex
+    bool endless{};
+    int wildSeed{48821},rings{4};
+    float relief{1},trailWidth{4};
+    std::vector<V3> trailPins; // x/z and graded road elevation outside the authored core
+    WildLayer patches;
     bool operator==(const Terrain&) const=default;
     bool valid() const{return n>=2&&n<=257&&span>=16&&span<=2048&&heights.size()==size_t(n*n)&&paint.size()==heights.size();}
     float step() const{return n>1?span/(n-1):0;}
-    V3 point(int x,int z) const{return {x*step()-span*.5f,heights[z*n+x],z*step()-span*.5f};}
+    float sample(int x,int z) const;
+    unsigned char trail(int x,int z) const;
+    V3 point(int x,int z) const{return {x*step()-span*.5f,sample(x,z),z*step()-span*.5f};}
     float height(float x,float z) const{
         if(!valid()||!std::isfinite(x)||!std::isfinite(z))return 0;
+        if(endless&&std::max(std::abs(x),std::abs(z))>span*.5f){
+            x=(std::clamp(x,-1.e8f,1.e8f)+span*.5f)/step();
+            z=(std::clamp(z,-1.e8f,1.e8f)+span*.5f)/step();
+            int u=int(std::floor(x)),v=int(std::floor(z));x-=u;z-=v;
+            float b=sample(u+1,v),c=sample(u,v+1);
+            return x+z<=1?sample(u,v)*(1-x-z)+b*x+c*z:sample(u+1,v+1)*(x+z-1)+b*(1-z)+c*(1-x);
+        }
         x=std::clamp((x+span*.5f)/step(),0.f,float(n-1));
         z=std::clamp((z+span*.5f)/step(),0.f,float(n-1));
         int ix=std::min(n-2,int(x)),iz=std::min(n-2,int(z)),k=iz*n+ix;
@@ -42,6 +82,7 @@ struct Terrain {
             heights[k+n+1]*(x+z-1)+heights[k+1]*(1-z)+heights[k+n]*(1-x);
     }
 };
+#include "fuya/wild_field.inl"
 enum class Condition3D {Always, InReach, Sees, Alerted, Wounded, Lost, FarHome, Close};
 enum class Task3D {Guard, Patrol, Pursue, Attack, Investigate, Return, Flank, Retreat};
 struct Branch3D {
@@ -88,6 +129,8 @@ struct Object3D {
     std::vector<ChoreoTrack> tracks;
     FootRig footing;
     BodyRig body;
+    PrefabLink prefab;
+    MotionMatcher matching;
     unsigned liveSurface{};
     Motion3D lastMotion{Motion3D::Idle};
     // Transient pose of the two playing clips.
@@ -149,9 +192,11 @@ struct Space {
     float light{1.1f},gravity{25},speed{6.8f},jump{10.5f},fall{-7};
     Terrain terrain;
     std::vector<Object3D> objects;
+    std::vector<Object3D> prototypes;
     Frontier frontier;
     PostFX post;
     Weather3D weather;
+    Lighting3D lighting;
     bool paging{};
     int pageRange{96};
     std::vector<ViewMark> marks;

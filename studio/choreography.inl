@@ -238,12 +238,19 @@ void cueSettings(App& a,ChoreoTrack& tr,float duration){
     }else if(tr.layer.empty())ui::TextColored(muted,"选择叠加片段启用权重曲线，事件可单独使用");
     else ui::TextColored(muted,"圆点调权重，紫环含骨骼旋转，菱形控制特效或音效");
 }
+#include "match_panel.inl"
 void liveMotion(App& a){
     const auto& world=a.s.game.world();
     const auto* o=world.space.find(world.expedition.player);
     if(!o){ui::TextColored(muted,"进入冒险关卡查看玩家姿态");return;}
     ui::TextColored(mint,"实时姿态   %s    /    %s    %.3f s",o->name.c_str(),motionLabels[int(o->motion)],o->animTime);
     ui::SameLine();ui::TextColored(muted,"%s  →  %s    %.0f%%",o->previousClip.c_str(),o->clip.c_str(),100*o->blend);
+    if(a.showMatch&&o->matching.enabled&&!world.expedition.actors.empty()){
+        auto& state=world.expedition.actors.front().matcher;
+        if(!state.bank)ui::TextColored(muted,"运动库未就绪，已回退到状态机");
+        else reportMotion(state,*o,avail(),ui::GetContentRegionAvail().y-5);
+        return;
+    }
     if(auto* t=stateTrack(o->tracks,int(o->motion))){
         bool loop=o->motion!=Motion3D::Death&&o->motion!=Motion3D::Attack&&o->motion!=Motion3D::Hit;
         float time=std::max(0.f,o->animTime*o->animationSpeed);
@@ -294,7 +301,7 @@ void rigPanel(App& a){
     ui::SameLine();
     if(ui::Button(rig.playing?"暂停":"播放"))rig.playing=!rig.playing;
     ui::SameLine();
-    if(ui::Button("复位")){rig.reset();rig.playing=false;}
+    if(ui::Button("复位")){rig.reset();rig.playing=false;if(a.showMatch)matcher.rewind();}
     if(total>=26*fs)ui::SameLine();
     if(ui::Button("聚焦")){
         a.select3D(o->id);a.orbit.target=o->pos;a.orbit.pitch=8;
@@ -302,23 +309,29 @@ void rigPanel(App& a){
     }
     ui::SetItemTooltip("近距离查看骨骼与分层效果");
     ui::SameLine();
-    if(ui::Checkbox("足部 IK",&a.showFootIK)&&a.showFootIK)a.showBodyIK=false;
+    if(ui::Checkbox("足部 IK",&a.showFootIK)&&a.showFootIK)a.showBodyIK=a.showMatch=false;
     if(total>33*fs)ui::SameLine();
-    if(ui::Checkbox("全身 IK",&a.showBodyIK)&&a.showBodyIK)a.showFootIK=false;
-    if(model.clips.empty()&&!a.showFootIK)a.showBodyIK=true;
+    if(ui::Checkbox("全身 IK",&a.showBodyIK)&&a.showBodyIK)a.showFootIK=a.showMatch=false;
+    if(total>41*fs)ui::SameLine();
+    if(ui::Checkbox("运动匹配",&a.showMatch)&&a.showMatch)a.showBodyIK=a.showFootIK=false;
+    if(a.showMatch!=matcher.active){
+        matcher.active=a.showMatch;matcher.attempted=false;rig.reset();rig.playing=true;
+    }
+    if(model.clips.empty()&&!a.showFootIK&&!a.showMatch)a.showBodyIK=true;
     if(a.showBodyIK!=motionLab.active){
         motionLab.active=a.showBodyIK;motionLab.bypass=false;rig.reset();rig.playing=true;
     }
     if(a.showFootIK!=feet.active){
         feet.active=a.showFootIK;rig.reset();rig.playing=true;
     }
-    if(!a.showFootIK&&!a.showBodyIK){
-        if(total>=40*fs)ui::SameLine();
+    if(!a.showFootIK&&!a.showBodyIK&&!a.showMatch){
+        if(total>=49*fs)ui::SameLine();
         ui::Checkbox("仅主层",&rig.solo);
     }
-    if(total>=53*fs){
+    if(total>=62*fs){
         ui::SameLine();ui::TextColored(mint,"%02u 关节    %zu 片段",model.joints,model.clips.size());
     }
+    if(a.showMatch){matchPanel(a,*o,model);return;}
     if(a.showFootIK){footPanel(a,*o,model);return;}
     if(a.showBodyIK){bodyPanel(a,*o,model);return;}
     const int cols=total>33.f*fs?8:4;
@@ -413,6 +426,14 @@ void App::previewChoreography(Space& scene){
     if(s.running||s.project.sceneId!=rig.scene||ui::GetFrameCount()-rig.frame>1)return;
     auto* o=scene.find(rig.object);
     if(!o||o->mesh!=rig.mesh)return;
+    if(showMatch){
+        if(matcher.playback.current<0||!o->matching.enabled||matcher.scene!=rig.scene||matcher.actor!=o->id)return;
+        auto& v=matcher.avatar;
+        o->motion=v.motion;o->clip=v.clip;o->animTime=v.animTime;
+        o->previousClip=v.previousClip;o->previousTime=v.previousTime;
+        o->lastMotion=v.lastMotion;o->blend=v.blend;
+        return;
+    }
     if(showFootIK){
         o->body.enabled=false;
         o->motion=Motion3D::Idle;o->clip=stateName(*o,0);

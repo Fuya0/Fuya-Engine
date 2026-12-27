@@ -1,4 +1,5 @@
 #include "fuya/gltf.hpp"
+#include "fuya/project.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -321,6 +322,79 @@ void bodyRig(){
     check(!report.solved[1],"invalid elbow ignored");
     cfg.targetMap[4]=2048;check(!validBodyRig(cfg),"out of range map rejected");
 }
+void locomotion(){
+    GltfModel model;std::string why;
+    auto bytes=travellerGlb();
+    check(parseGltf(bytes,model,why)&&model.clips.size()==11,"locomotion GLB "+why);
+    Object3D o;o.id=1;o.mesh="traveller.glb";o.role=Role3D::Player;
+    applyTrailPreset(o);o.matching.enabled=true;
+    auto bank=sampleMotionBank(model,o);
+    check(bank&&bank->frames>=180,"feature library");
+    for(auto& take:bank->takes){
+        check(!take.frames.empty(),"all six locomotion takes");
+        for(auto& f:take.frames)for(auto& path:f.path)
+            check(std::isfinite(path.x+path.y+path.z),"finite trajectory");
+    }
+    auto& run=bank->takes[2];
+    check(distance(run.frames.front().pose[0],run.frames[4].pose[0])>.04&&
+          distance(run.frames.front().velocity[0],run.frames[4].velocity[0])>.04,"sampled positions and velocities");
+    check(bank->takes[4].frames[0].path[2].x<0&&bank->takes[5].frames[0].path[2].x>0,"curved trajectories");
+    Project project;project.assets.push_back({"traveller.glb",Kind::Mesh,bytes});
+    World w;w.space.objects={o,o};w.space.objects[1].id=2;
+    for(int id:{1,2}){auto& actor=w.expedition.actors.emplace_back();actor.id=id;}
+    prepareMotion(w,project);
+    auto& state=w.expedition.actors.front().matcher;
+    auto& other=w.expedition.actors.back().matcher;
+    check(state.bank&&state.bank==other.bank,"share immutable profile");
+    float age{},prior{},from{},to{};
+    constexpr float dt=1.f/120;
+    auto step=[&](float speed,float turn){
+        state.vz=state.baseSpeed*speed;
+        o.rotation.y=std::remainder(o.rotation.y+dt*turn,360.f);
+        check(advanceMatching(o,state,Motion3D::Run,dt,age,prior,from,to),"motion selection");
+        check(from<=to&&o.blend>0&&o.blend<=1,"blend and event clock");
+    };
+    auto drive=[&](float speed,float turn,int lane){
+        bool fade=false;
+        for(int tick=0;tick<80;++tick){
+            step(speed,turn);
+            if(o.blend<1&&!o.previousClip.empty())fade=true;
+        }
+        check(state.current==lane&&o.clip==bank->takes[lane].name&&o.blend==1,
+              "wrong motion for "+bank->takes[lane].name+" = "+o.clip);
+        if(state.switches>1)check(fade,"clip change should crossfade");
+    };
+    drive(0,0,0);drive(.38f,0,1);drive(1,0,2);drive(1,-140,4);drive(1,140,5);
+    drive(1.48f,0,3);drive(0,0,0);
+    check(other.searches==0&&state.searches>25&&state.searches<80&&state.switches<14,"independent timed search");
+    for(auto special:{Motion3D::Attack,Motion3D::Hit,Motion3D::Death,Motion3D::Jump,Motion3D::Dash})
+        check(!advanceMatching(o,state,special,dt,age,prior,from,to)&&state.current==-1,"do not override special actions");
+    // Game::start snapshots only simulation assets. Check that a packed GLB
+    // survives the snapshot and input reaches the matcher through physics.
+    project.assets[0].mapped=bytes;project.assets[0].data.clear();
+    auto& space=project.space;space.enabled=space.adventure=true;
+    auto& t=space.terrain;t.n=65;t.span=256;t.heights.assign(t.n*t.n,0);t.paint.assign(t.n*t.n,0);
+    auto& hero=space.objects.emplace_back();hero.id=1;hero.name="Scout";
+    hero.role=Role3D::Player;hero.shape=Mesh3D::Model;hero.mesh="traveller.glb";
+    hero.size={.84f,1.9f,.84f};hero.pos={0,1.08f,0};hero.clip="idle";
+    applyTrailPreset(hero);hero.matching.enabled=true;
+    Game game;check(game.start(project,why),"game motion preparation "+why);
+    auto travel=[&](const Pad& input,int expected,int ticks=120){
+        for(int i=0;i<ticks;++i)game.tick(dt,input);
+        auto& live=game.world().expedition.actors.front().matcher;
+        check(live.bank&&live.current==expected,"game match lane "+std::to_string(expected));
+    };
+    travel({},0);travel({.up=true,.walk=true},1);travel({.up=true},2);
+    travel({.up=true,.leftCam=true},4);travel({.up=true,.rightCam=true},5);
+    travel({.up=true,.sprint=true},3);travel({.attack=true},-1,30);travel({},0);
+    o.matching.extra[2]=-2;
+    check(sampleMotionBank(model,o)->takes[5].frames.empty(),"disabled turn clip");
+    o.matching.extra[2]=2048;check(!validMatcher(o.matching),"bad motion source");
+    o.matching={};o.matching.transition=0;check(!validMatcher(o.matching),"invalid crossfade");
+    o.matching={};o.body.targetMap[11]=2047;check(!sampleMotionBank(model,o),"missing foot fallback");
+    std::cout<<"Motion bank "<<bank->frames<<" samples, "<<state.searches<<" queries, "
+             <<state.switches<<" selections over 560 fixed ticks\n";
+}
 void basic(){
     check(gltfName("a.GLB")&&gltfName("a.gltf")&&!gltfName("asset.obj"),"file type");
     auto json=[](const std::string& uri){
@@ -338,6 +412,6 @@ void basic(){
 }
 }
 int main(){
-    try{basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
+    try{locomotion();basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

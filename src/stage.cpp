@@ -1515,7 +1515,7 @@ StreamProfile Stage::streaming() const { return impl_->stream.profile(); }
 
 #include "expedition_hud.inl"
 
-void Stage::draw(Canvas& canvas, const Project& p, const World* world, float time, bool debug) {
+void Stage::draw(Canvas& canvas, const Project& p, const World* world, float time, bool debug, bool preview) {
     if (p.width<=0 || p.height<=0) return;
     const auto* active=world?p.scene(world->sceneId):&p;
     if(!active) return;
@@ -1524,7 +1524,8 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     const Vec2 half{p.width*.5f,p.height*.5f};
     const Vec2 center=world?cameraCenter(scene,p.width,p.height,entities):half;
     const float zoom=world?scene.zoom:1;
-    const Project& visuals=world ? impl_->stream.view(p,scene,world->space,world->space.camera.target) : p;
+    // The static editor preview owns its prepared terrain and lists all authored objects.
+    const Project& visuals=world&&!preview ? impl_->stream.view(p,scene,world->space,world->space.camera.target) : p;
     if(scene.space.enabled) canvas.spatial(visuals,world&&world->space.enabled?world->space:scene.space,time);
     else if (scene.industrial) impl_->foundry.draw(canvas,p,time,center-half);
     else if (scene.stars && scene.cinematic) impl_->cosmos.draw(canvas,p,scene,time,center-half);

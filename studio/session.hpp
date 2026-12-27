@@ -52,7 +52,7 @@ public:
     bool open(const fs::path& path);
     bool fresh(const fs::path& path,bool sample=false);
     bool build(const fs::path& player);
-    bool ruins(const fs::path& path,bool blank=false,bool highlands=false,bool dawn=false,bool frontier=false,bool horizon=false,bool tides=false);
+    bool ruins(const fs::path& path,bool blank=false,bool highlands=false,bool dawn=false,bool frontier=false,bool horizon=false,bool tides=false,bool wilds=false);
     bool skyway(const fs::path& path,bool blank=false);
     bool demolition(const fs::path& path);
     bool device(int type);

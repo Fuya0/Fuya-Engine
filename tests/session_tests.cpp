@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "fuya/prefab_transfer.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -39,6 +40,100 @@ struct Workspace {
     }
 };
 
+void testPrefabAssembly(const fs::path& root) {
+    namespace pref=prefab3d;
+    Project world;auto& m=world.space;
+    m.enabled=true;m.adventure=true;
+    m.surfaces={surfacePreset(0),surfacePreset(3)};
+    Object3D base;base.id=11;base.name="灯座";base.pos={14,2,10};base.size={1,4,1};
+    Object3D gem;gem.id=17;gem.name="晶体";gem.pos={16,5,10};gem.liveSurface=2;gem.shape=Mesh3D::Crystal;
+    m.objects={base,gem};
+    check(!pref::capture(m,{11,13},"错误引用")&&!pref::capture(m,{11,17},"##bad")&&m.prototypes.empty(),"prefab input guard");
+    int model=pref::capture(m,{11,17},"引航灯");
+    check(model&&validPrefabs(m)&&m.prototypes.size()==2,"extract model");
+    check(!pref::capture(m,{17},"嵌套"),"no nested parts");
+    int copy=pref::place(m,model,{100,4,-60},90,2);
+    check(copy&&pref::members(m,copy).size()==2&&validPrefabs(m),"place assembly");
+    auto* light=m.find(copy+1);
+    check(light&&std::abs(light->pos.x-100)<.001f&&std::abs(light->pos.z+64)<.001f&&light->pos.y==10,"placed orientation");
+    light->prefab.locks=pref::Material;light->color=0xab2526;light->liveSurface=0;
+    m.find(17)->pos.x+=1;m.find(17)->name="更新的晶体";m.find(17)->color=0x33eeaa;
+    check(pref::sync(m,17,true)&&light->color==0xab2526&&!light->liveSurface&&
+          light->name=="更新的晶体"&&std::abs(light->pos.z+66)<.001f,"preserve protected material and pivot");
+    check(pref::sync(m,copy,true)&&m.find(17)->color==0x33eeaa,"locks do not leak back to master");
+    check(pref::sync(m,copy,false)&&light->liveSurface==2&&light->color==0x33eeaa&&!light->prefab.locks,"revert");
+    check(pref::reposition(m,copy,{0,3,0},0,1)&&std::abs(light->pos.x-3)<.001f,"repose");
+    check(!pref::place(m,model,{},0,200)&&m.objects.size()==4,"scale bound");
+    int invalid=m.find(17)->prefab.instance;m.find(17)->prefab.instance=538;
+    check(!validPrefabs(m),"orphan member");m.find(17)->prefab.instance=invalid;
+    auto temp=m;temp.objects.pop_back();check(!validPrefabs(temp),"incomplete assembly");
+    temp=m;temp.prototypes[0].role=Role3D::Enemy;check(!validPrefabs(temp),"invalid gameplay master");
+    temp=m;temp.objects.back().prefab.part=1;check(!validPrefabs(temp),"duplicate mapping");
+    temp=m;temp.objects.back().prefab.locks=16;check(!validPrefabs(temp),"unknown overrides");
+    temp=m;temp.prototypes.front().pos.y=8;check(!validPrefabs(temp),"shifted root");
+    temp=m;std::reverse(temp.objects.begin(),temp.objects.end());
+    check(validPrefabs(temp)&&pref::sync(temp,17,false),"stable part lookup");
+    temp=m;check(pref::unlinkInstance(temp,17)&&!temp.find(11)->prefab.model&&validPrefabs(temp),"unpack");
+    check(pref::remove(temp,model)&&temp.prototypes.empty()&&temp.objects.size()==4&&!temp.find(copy)->prefab.model,"remove master");
+    temp=m;temp.find(17)->role=Role3D::Mover;temp.find(17)->travel={1,1,3};
+    check(pref::sync(temp,17,true)&&pref::reposition(temp,copy,{0,0,0},90,2),"reposition moving platform");
+    auto travel=temp.find(copy+1)->travel;
+    check(std::abs(travel.x-6)<.001f&&std::abs(travel.z+2)<.001f&&travel.y==2,"local motion in scaled assembly");
+    temp.find(17)->size.y=999;auto oversized=temp;
+    check(!pref::sync(temp,17,true)&&temp==oversized,"overflow on distant sibling must be atomic");
+    temp=m;auto* lock=temp.find(copy+1);
+    lock->pos={7,8,9};lock->visible=false;lock->shape=Mesh3D::Cylinder;lock->color=123;
+    lock->prefab.locks=pref::Transform|pref::Identity|pref::Component;
+    check(pref::sync(temp,17,true)&&lock->pos==V3{7,8,9}&&!lock->visible&&lock->shape==Mesh3D::Cylinder&&lock->color!=123,"member lock channels");
+    std::string err;
+    auto file=root/"assembly.fuya";
+    check(saveProject(world,file,err),"save linked scene");
+    Project restored;check(loadProject(restored,file,err)&&restored.space==m,"linked scene roundtrip");
+    restored.space.objects.pop_back();
+    check(!saveProject(restored,file,err),"invalid scene rejected");
+    check(loadProject(restored,file,err)&&restored.space==m,"invalid scene did not overwrite");
+    auto portable=root/"kit"/"assembly.fuya";
+    check(pref::exportModel(world,model,portable,err),"export master");
+    check(!pref::exportModel(world,model,portable,err),"protect previous export");
+    Project kit;check(loadProject(kit,portable,err)&&kit.space.surfaces.size()==1&&kit.space.objects.size()==2,"load minimal master");
+    Project destination;destination.space.enabled=true;destination.space.surfaces={surfacePreset(1)};
+    int imported=pref::copyModel(destination,kit,kit.space,kit.space.prototypes.front().id,"旅灯",err);
+    check(imported&&destination.space.prototypes.back().liveSurface==2&&destination.space.surfaces[1]==m.surfaces[1],"cross-project graph remap");
+    check(!pref::copyModel(destination,kit,kit.space,imported,"旅灯",err),"duplicate name");
+    Project textured;
+    textured.space.enabled=true;gem.liveSurface=0;gem.albedoMap="gem.png";textured.space.objects={gem};
+    int source=pref::capture(textured.space,{17},"贴图");
+    auto old=destination.space;
+    check(!pref::copyModel(destination,textured,textured.space,source,"贴图",err)&&destination.space==old,"missing dependency must be atomic");
+    textured.assets.push_back({"gem.png",Kind::Image,"new"});
+    destination.assets.push_back({"Gem.PNG",Kind::Image,"old"});
+    auto withTexture=pref::copyModel(destination,textured,textured.space,source,"贴图",err);
+    check(withTexture&&destination.assets.size()==2&&destination.assets[0].data=="old"&&
+          destination.asset(destination.space.prototypes.back().albedoMap)->data=="new","case-insensitive asset collision");
+    check(pref::copyModel(destination,textured,textured.space,source,"副本",err)&&destination.assets.size()==2,"reuse matching dependency");
+    std::error_code ec;
+    fs::remove(portable,ec);fs::remove(portable.parent_path(),ec);fs::remove(file,ec);
+}
+
+void testPrefabHistory(){
+    Session editor;
+    auto& m=editor.project.space;m.enabled=true;
+    Object3D a;a.id=7;a.name="墙";a.role=Role3D::Wall;
+    Object3D b;b.id=11;b.name="檐";b.pos={1,0,0};
+    m.objects={a,b};
+    editor.mark();
+    int model=prefab3d::capture(m,{7,11},"街角");
+    check(model&&m.prototypes.size()==2,"history capture");
+    editor.undo();check(m.prototypes.empty()&&!m.find(7)->prefab.model,"undo capture");
+    editor.undo(true);check(validPrefabs(m)&&m.prototypes.size()==2,"redo capture");
+    editor.mark();
+    int id=prefab3d::place(m,model,{30,2,10},60,2);
+    check(id&&m.objects.size()==4,"history place");
+    auto before=m;editor.mark();m.find(11)->size.y=77;
+    check(prefab3d::sync(m,11,true)&&m.find(id+1)->size.y==154,"history sync");
+    editor.undo();check(m==before,"whole instance edit undo");
+    editor.undo();check(validPrefabs(m)&&m.objects.size()==2,"undo placement");
+}
 void testEditing(const fs::path& file) {
     Session s;
     check(s.fresh(file) && s.project.entities.empty() && !s.dirty && s.document == file,
@@ -348,6 +443,8 @@ void testBuildRange(const fs::path& file) {
 int main() {
     try {
         Workspace files;
+        testPrefabAssembly(files.root);
+        testPrefabHistory();
         testEditing(files.blank);
         testPreview(files.blank);
         testSample(files.sample);

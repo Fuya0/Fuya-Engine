@@ -36,11 +36,11 @@ void verifyPages(const Space& live,const StreamProfile& stats){
     std::cout<<"land "<<triangles<<" triangles, "<<waves<<" water, LOD "<<stats.levels[0]<<"/"
              <<stats.levels[1]<<"/"<<stats.levels[2]<<", payload "<<stats.terrainBytes<<" bytes\n";
 }
-void run(bool horizon,bool tides=false){
+void run(bool horizon,bool tides=false,bool wilds=false){
     auto dir=fs::current_path()/".codex"/"qa"/("open-"+std::to_string(GetTickCount64()));
     Session editor;
-    auto file=dir/(tides?"Tides.fuya":horizon?"Horizon.fuya":"Mist.fuya");
-    if(!editor.ruins(file,false,true,false,!horizon,horizon&&!tides,tides))throw std::runtime_error(utf8(editor.message));
+    auto file=dir/(wilds?"Wilds.fuya":tides?"Tides.fuya":horizon?"Horizon.fuya":"Mist.fuya");
+    if(!editor.ruins(file,false,true,false,!horizon,horizon&&!tides,tides&&!wilds,wilds))throw std::runtime_error(utf8(editor.message));
     std::string error;
     Project p;
     if(!loadProject(p,file,error))throw std::runtime_error(error);
@@ -65,7 +65,28 @@ void run(bool horizon,bool tides=false){
         auto eastHalf=[](const auto& v){std::vector<V3> result;for(auto& o:v)if(o.pos.x>0)result.push_back(o.pos);return result;};
         check(eastHalf(*initial)==eastHalf(*patch.scenery),"unrelated foliage unchanged");
     }
-    if(tides){
+    if(wilds){
+        check(m.lighting.enabled&&m.terrain.endless&&m.find(1)->matching.enabled&&!m.prototypes.empty(),"wild authoring data");
+        check(m.find(1)->pos.z< -m.terrain.span*.5f,"start outside core");
+        auto edits=std::make_shared<WildLayer::Grid>();
+        auto& field=m.terrain;
+        (*edits)[{-50,-51}]={16.5f,173,64,true};field.patches.data=edits;
+        auto raised=field.point(-50,-51);
+        check(raised.y==16.5f&&field.height(raised.x,raised.z)==16.5f&&field.trail(-50,-51)==173,"signed overrides");
+        auto sample=dir/"mountains.fuya";
+        check(saveProject(p,sample,error),"save signed overrides");
+        Project painted;
+        check(loadProject(painted,sample,error)&&painted.space.terrain==field,"restore signed brush edits");
+        (*edits)[{0,0}]={};check(!saveProject(p,sample,error),"edits in core");field.patches={};
+        Dynamics pathfinder;
+        check(pathfinder.build(m,error),"outer nav build");
+        auto route=pathfinder.path({0,20,-896},{0,17,-810},.5f);
+        check(!route.empty()&&std::abs(route.back().z+810)<4,"outer nav");
+        m.terrain.rings=15;check(!saveProject(p,file,error),"ring count");m.terrain.rings=4;
+        m.lighting.cascades=6;check(!saveProject(p,file,error),"cascade bounds");m.lighting=editor.project.space.lighting;
+        m.find(1)->matching.cadence=-1;check(!saveProject(p,file,error),"negative search rate");m.find(1)->matching.cadence=12;
+        m.terrain.trailPins[0].y=900;check(!saveProject(p,file,error),"invalid grade");m.terrain.trailPins[0].y=22;
+    }else if(tides){
         check(m.marks.size()==6&&m.weather.enabled&&m.paging&&m.find(1)->body.source=="mentor.glb","coast settings");
         Space edit;edit.terrain=m.terrain;edit.frontier=m.frontier;edit.paging=true;
         previewRegion(edit,{});auto snapshot=edit.pages;Terrain before=edit.terrain;
@@ -94,6 +115,12 @@ void run(bool horizon,bool tides=false){
     auto visit=[&](V3 pos){
         for(int i=0;i<1200;++i){
             auto& view=pages.view(p,p,live,pos);
+            if(wilds&&i==0){
+                auto page=[&](float v){return int(std::floor((v+m.terrain.span*.5f)/(32*m.terrain.step())));};
+                check(live.pages&&std::any_of(live.pages->begin(),live.pages->end(),[&](const auto& patch){
+                    return patch->x==page(pos.x)&&patch->z==page(pos.z);
+                }),"ground missing on landing frame");
+            }
             if(!pages.profile().streaming)return &view;
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -103,35 +130,58 @@ void run(bool horizon,bool tides=false){
     check(v->asset("clan0.png")&&v->asset("clan0.png")->decoded&&!v->asset("clan1.png"),"cold cell texture");
     auto first=live.scenery;
     auto stat=pages.profile();check(stat.cells==25&&stat.instances>150&&stat.built==25,"fixed page budget");
-    if(tides)verifyPages(live,stat);
+    if(wilds){
+        check(live.pages&&live.pages->size()==81,"bounded tile window");
+        visit({-15232,0,18944});
+        check(pages.profile().cellX==-476&&pages.profile().cellZ==592&&live.pages->size()==81,"distant signed coordinates");
+        auto distantPages=live.pages;auto woods=live.scenery;
+        visit({-15104,0,18944});
+        auto count=0;
+        for(auto& tile:*live.pages)count+=std::find(distantPages->begin(),distantPages->end(),tile)!=distantPages->end();
+        check(count>=45,"rolling cache residency "+std::to_string(count));
+        visit({-15232,0,18944});
+        check(*woods==*live.scenery,"deterministic forests");
+        for(size_t i=0;i<distantPages->size();++i){
+            auto& a=*distantPages->at(i);auto& b=*live.pages->at(i);
+            check(a.vertices.size()==b.vertices.size()&&a.indices==b.indices,"deterministic page");
+            for(size_t vtx=0;vtx<a.vertices.size();++vtx){
+                auto& vertex=a.vertices[vtx];
+                check(vertex.pos==b.vertices[vtx].pos&&vertex.normal==b.vertices[vtx].normal&&
+                    vertex.pos.y==m.terrain.height(vertex.pos.x,vertex.pos.z),"heightfield agreement");
+            }
+        }
+        std::cout<<"WILD distant "<<distantPages->size()<<" pages, "<<count<<" reused, "<<woods->size()<<" props\n";
+        visit({-130,0,-36});
+        stat=pages.profile();
+    }else if(tides)verifyPages(live,stat);
     else check(!live.pages&&!stat.terrainBytes,"legacy paging");
-    visit({-123,0,-36});check(pages.profile().built==30&&pages.profile().retired==5,"edge reuse");
+    visit({-123,0,-36});check(pages.profile().built==stat.built+5&&pages.profile().retired==stat.retired+5,"edge reuse");
     pages.view(p,p,live,{0,0,0}); // Obsolete request before it publishes.
     v=visit({127,0,34});
     if(tides)check(pages.profile().terrainOut&&pages.profile().terrainReused,"land retirement and reuse");
     check(v->asset("clan1.png")&&!v->asset("clan0.png")&&pages.profile().cellDrops>0,"evict far texture");
-    visit({m.terrain.span*.5f-1,0,m.terrain.span*.5f-1});check(pages.profile().cells==9,"finite world boundary");
+    visit({m.terrain.span*.5f-1,0,m.terrain.span*.5f-1});check(pages.profile().cells==(wilds?25:9),"finite world boundary");
     visit({-130,0,-36});check(*live.scenery==*first,"stable regeneration");
     g.tick(.02f,{.interact=true});g.tick(.02f,{});
     check(g.world().journal.node==2,"opening");
     auto initial=g.world().entities.front().text;
-    check(initial.find(horizon?"1 / 11":"1 / 7")!=std::string::npos,"Lua logbook: "+initial);
+    check(initial.find(wilds?"1 / 13":horizon?"1 / 11":"1 / 7")!=std::string::npos,"Lua logbook: "+initial);
     bool sprint=false;
-    for(int t=0;t<1600;++t){
-        g.tick(1.f/120,{.left=true,.sprint=true});
+    for(int t=0;t<(wilds?2500:1600);++t){
+        g.tick(1.f/120,{.left=!wilds,.up=wilds,.sprint=true});
         auto& o=*live.find(1);sprint|=o.motion==Motion3D::Sprint;
         if(t%15==0)pages.view(p,p,live,o.pos);
         check(g.world().sceneId==2&&o.pos.y>m.fall,"continuous physics");
-        if(o.pos.x< -119)break;
+        if(wilds?o.pos.z> -660:o.pos.x< -119)break;
     }
     auto here=live.find(1)->pos;
-    check(here.x< -116&&sprint,"crossed four cells in one scene");
-    check(g.world().entities.front().text.find(horizon?"2 / 11":"2 / 7")!=std::string::npos,"second landmark");
+    check((wilds?here.z> -664&&here.z< -512:here.x< -116)&&sprint,"crossed four cells in one scene");
+    check(g.world().entities.front().text.find(wilds?"2 / 13":horizon?"2 / 11":"2 / 7")!=std::string::npos,"second landmark");
     if(!g.saveSlot(dir/"trip.sav",error))throw std::runtime_error(error);
     Game fresh;check(fresh.start(p,error),"restart");if(!fresh.loadSlot(dir/"trip.sav",error))throw std::runtime_error(error);
     check(fresh.world().space.find(1)->pos==here,"restored hero position");
     fresh.tick(.01f,{});
-    check(fresh.world().entities.front().text.find(horizon?"2 / 11":"2 / 7")!=std::string::npos,"persistent Lua exploration");
+    check(fresh.world().entities.front().text.find(wilds?"2 / 13":horizon?"2 / 11":"2 / 7")!=std::string::npos,"persistent Lua exploration");
     survey_qa::Route trip;
     Game flight;if(!flight.start(p,error))throw std::runtime_error(error);
     flight.saveFolder(dir/"journey");
@@ -150,7 +200,7 @@ void run(bool horizon,bool tides=false){
     check(flight.world().sceneId==4&&flight.world().totalScore==3,"full survey ending");
     Game restart;check(restart.start(p,error),"restart after ending");
     restart.saveFolder(dir/"journey");restart.tick(.016f,{.resume=true});restart.tick(.016f,{});
-    check(restart.world().sceneId==2&&restart.world().entities.at(0).text.find(horizon?"11 / 11":"7 / 7")!=std::string::npos,"all landmarks");
+    check(restart.world().sceneId==2&&restart.world().entities.at(0).text.find(wilds?"13 / 13":horizon?"11 / 11":"7 / 7")!=std::string::npos,"all landmarks");
     check(!restart.world().space.find(p.story.boss)->visible,"do not replay the defeated boss on restore");
     auto stat2=pages.profile();
     std::cout<<"OPEN OK "<<stat2.built<<" loaded "<<stat2.retired<<" retired, "
@@ -159,6 +209,6 @@ void run(bool horizon,bool tides=false){
 }
 int main(){
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    try{run(true,true);run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    try{run(true,true,true);run(true,true);run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     CoUninitialize();
 }

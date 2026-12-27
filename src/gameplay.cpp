@@ -1,6 +1,7 @@
 #include "expedition.hpp"
 #include "space_game.hpp"
 #include "fuya/project.hpp"
+#include "fuya/gltf.hpp"
 #include "fuya/rigid.hpp"
 
 #include <lua.hpp>
@@ -772,6 +773,7 @@ struct Game::Impl {
         if(scene.space.enabled&&scene.space.adventure){
             dynamics=std::make_unique<Dynamics>();
             if(!prepareExpedition(ctx.world,scene,*dynamics,old?&old->ctx.world:nullptr,error))return false;
+            prepareMotion(ctx.world,*ctx.project);
         }
         error=hierarchyOrder(scene.entities,hierarchy);
         if(!error.empty())return false;
@@ -987,6 +989,15 @@ struct Game::Impl {
         data->scenes = project.scenes;
         for (const auto& a : project.assets) {
             if (a.kind == Kind::Audio) data->assets.push_back({a.name, a.kind, {}});
+            if (a.kind == Kind::Mesh && gltfName(a.name)) {
+                auto usesMotion=[&](const Scene& scene){
+                    for(const auto& obj:scene.space.objects)
+                        if(obj.matching.enabled&&obj.mesh==a.name)return true;
+                    return false;
+                };
+                if(usesMotion(project)||std::any_of(project.scenes.begin(),project.scenes.end(),usesMotion))
+                    data->assets.push_back(a);
+            }
             if (a.kind != Kind::Lua) continue;
             Context ctx;
             Script check(ctx);
@@ -1127,6 +1138,7 @@ struct Game::Impl {
             if(!prepareExpedition(w,*previous->ctx.scene,*previous->dynamics,&saved,error)){
                 live->diagnostic=error;return false;
             }
+            prepareMotion(w,*previous->ctx.project);
         }
         previous->tickCost = live->tickCost;
         previous->diagnostic = live->diagnostic;

@@ -1,4 +1,5 @@
 #include "fuya/gltf.hpp"
+#include "fuya/prefab_transfer.hpp"
 #include "fuya/dynamics.hpp"
 #include "editor.hpp"
 #include "imgui.h"
@@ -29,6 +30,7 @@ V3 cross(V3 a,V3 b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 V3 axisVector(int i,float amount=1){return {i==0?amount:0.f,i==1?amount:0.f,i==2?amount:0.f};}
 }
 #include "set_dressing.inl"
+#include "prefab_workshop.inl"
 void App::resetOrbit(){
     cachedFoliage.reset();
     auto& m=s.project.space;orbit=m.camera;lastScene3D=s.project.sceneId;
@@ -93,12 +95,13 @@ void App::spaceOp(Op op){
     }
     if(op==Op::Duplicate){
         if(m.objects.size()>=1024||o->role==R::Player){s.say(L"无法复制玩家或超出对象数量上限",true);return;}
-        auto copy=*o;copy.name+=" 副本";copy.id=m.nextId();copy.pos.x+=1;
+        auto copy=*o;copy.prefab={};copy.name+=" 副本";copy.id=m.nextId();copy.pos.x+=1;
         s.mark();m.objects.push_back(copy);select3D(copy.id);
     }else if(op==Op::Delete){
         s.mark();
         if(s.project.story.boss==o->id)s.project.story.boss=0;
         for(auto& q:s.project.story.nodes)if(q.trigger==Trigger::Reach&&q.count==o->id)q.count=0;
+        prefab3d::unlinkInstance(m,o->id);
         m.objects.erase(m.objects.begin()+i);select3D(0);
     }else{
         int j=i+(op==Op::Up?-1:1);
@@ -147,6 +150,7 @@ void App::spaceTree(){
     if(p.space.adventure){ui::SameLine();if(ui::Button("地形")){select3D(0);sculpt=true;tool=0;library.focusLandscape=true;revealPanel(Properties);}}
     if(ui::GetContentRegionAvail().x>206*scale)ui::SameLine();
     if(ui::Button("逻辑图"))revealPanel(GraphView);
+    if(ui::Button("三维预制体",{-1,0}))openPrefab3D=true;
     ui::Separator();
     auto row=[&](Object3D& o){
         if(o.name.find(treeQuery)==std::string::npos&&std::string_view(roles[int(o.role)]).find(treeQuery)==std::string::npos)return;
@@ -276,7 +280,7 @@ void App::spaceInspector(){
             ui::SetItemTooltip("仅加载附近分区的装饰和独占贴图。大型地标建议常驻。");
         }
         if(section("变换    Transform")){
-            vec("位置",o->pos);vec("旋转",o->rotation,1);vec("尺寸",o->size,.02f,.01f,1000);
+            vec("位置",o->pos,.05f,-1000000.f,1000000.f);vec("旋转",o->rotation,1);vec("尺寸",o->size,.02f,.01f,1000);
             if(ui::Button("聚焦    F"))spaceOp(Op::Center);
             if(m.terrain.valid()){
                 ui::SameLine();if(ui::Button("贴地")){s.mark();o->pos.y=m.terrain.height(o->pos.x,o->pos.z)+.5f*o->size.y+.01f;}
@@ -405,7 +409,8 @@ void App::spaceInspector(){
         if(section("行为    Gameplay")){
             line("组件");int role=int(o->role);
             if(ui::Combo("##role",&role,roles,m.adventure?14:8)){
-                if(R(role)==R::Player&&hasPilot(m,o->id))s.say(L"请先禁用当前玩家",true);
+                if(o->prefab.instance&&!prefab3d::allowed(R(role)))s.say(L"先解包此预制体，再改为玩家或剧情对象",true);
+                else if(R(role)==R::Player&&hasPilot(m,o->id))s.say(L"请先禁用当前玩家",true);
                 else{s.mark();o->role=R(role);
                     if(m.adventure&&o->role==R::Enemy&&o->brain.empty())o->brain=sentryTree();
                 }
@@ -446,6 +451,7 @@ void App::spaceInspector(){
                 }else ui::TextDisabled("世界分区中开启零米水面");
             }
         }
+#include "lighting_panel.inl"
         if(section("画面后处理    Post FX")){
             auto& fx=m.post;toggle("启用后处理",fx.enabled);
             if(fx.enabled){
@@ -458,11 +464,14 @@ void App::spaceInspector(){
         if(m.adventure&&m.terrain.valid()&&section("世界分区    World")){
             auto& cfg=m.frontier;auto& field=m.terrain;
             toggle("连续流送",cfg.enabled);
+            if(!cfg.enabled)field.endless=false;
             if(!cfg.enabled&&m.theme==3)m.theme=0;
             if(cfg.enabled){
                 ui::SameLine();toggle("零米水面",cfg.lake);
                 toggle("多级地形分页",m.paging);
+                if(!m.paging)field.endless=false;
                 if(m.paging){
+#include "wild_panel.inl"
                     integer("近景 m",m.pageRange,32,320);
                     if(editPages){
                         int levels[3]{};
@@ -481,9 +490,11 @@ void App::spaceInspector(){
                     ui::EndCombo();
                 }
                 int edge=int(std::ceil(field.span/64)),side=edge*2;
-                int x=std::clamp(int(std::floor(orbit.target.x/32)),-edge,edge-1);
-                int z=std::clamp(int(std::floor(orbit.target.z/32)),-edge,edge-1);
-                ui::TextDisabled("%d x %d    /    32 m    /    [%d, %d]",side,side,x,z);
+                int cx=field.endless?int(std::floor(orbit.target.x/32)):0;
+                int cz=field.endless?int(std::floor(orbit.target.z/32)):0;
+                int x=std::clamp(int(std::floor(orbit.target.x/32))-cx,-edge,edge-1);
+                int z=std::clamp(int(std::floor(orbit.target.z/32))-cz,-edge,edge-1);
+                ui::TextDisabled("%d x %d    /    32 m    /    [%d, %d]",side,side,x+cx,z+cz);
                 float span=std::min(218.f*scale,ui::GetContentRegionAvail().x);
                 if(span>=72){
                     auto pos=ui::GetCursorScreenPos();float pitch=span/side;
@@ -491,7 +502,7 @@ void App::spaceInspector(){
                     auto* d=ui::GetWindowDrawList();
                     for(int j=-edge;j<edge;++j)for(int i=-edge;i<edge;++i){
                         float u=pos.x+(i+edge)*pitch,v=pos.y+(edge-1-j)*pitch;
-                        float height=field.height(i*32+16.f,j*32+16.f);
+                        float height=field.height((i+cx)*32+16.f,(j+cz)*32+16.f);
                         bool active=std::max(std::abs(i-x),std::abs(j-z))<=cfg.radius;
                         auto tint=active?IM_COL32(23,117,149,255):cfg.lake&&height<0?IM_COL32(43,94,142,255):IM_COL32(38,60+int(std::clamp(height,0.f,30.f)),76,255);
                         d->AddRectFilled({u,v},{u+pitch-.75f,v+pitch-.75f},tint);
@@ -500,16 +511,19 @@ void App::spaceInspector(){
                         if(!item.visible)continue;
                         unsigned tint=item.role==R::Player?IM_COL32(235,251,255,255):item.role==R::Pickup?IM_COL32(255,190,75,255):
                             item.role==R::Enemy?IM_COL32(252,92,88,255):item.role==R::Beacon?IM_COL32(85,234,192,255):0;
-                        if(tint)d->AddCircleFilled({pos.x+(edge+item.pos.x/32)*pitch,pos.y+(edge-item.pos.z/32)*pitch},2.8f*scale,tint);
+                        float dx=item.pos.x/32-cx,dz=item.pos.z/32-cz;
+                        if(tint&&std::abs(dx)<edge&&std::abs(dz)<edge)
+                            d->AddCircleFilled({pos.x+(edge+dx)*pitch,pos.y+(edge-dz)*pitch},2.8f*scale,tint);
                     }
                     d->AddRect({pos.x+(x+edge)*pitch,pos.y+(edge-1-z)*pitch},{pos.x+(x+edge+1)*pitch,pos.y+(edge-z)*pitch},IM_COL32(126,250,204,255));
-                    if(ui::IsItemActive()){
+                    if(field.endless?ui::IsItemClicked():ui::IsItemActive()){
                         auto mapCursor=ui::GetIO().MousePos;
                         float wx=std::clamp(((mapCursor.x-pos.x)/pitch-edge)*32,-field.span*.5f,field.span*.5f);
                         float wz=std::clamp((edge-(mapCursor.y-pos.y)/pitch)*32,-field.span*.5f,field.span*.5f);
+                        wx+=cx*32;wz+=cz*32;
                         orbit.target={wx,field.height(wx,wz)+1,wz};orbit.pitch=32;orbit.distance=24;
                     }
-                    ui::SetItemTooltip("点击或拖动定位视口。青色为预读区域，黄色为收集品。");
+                    ui::SetItemTooltip("点击定位视口。青色为预读区域，黄色为收集品。");
                 }
                 ui::TextDisabled("点击地图定位    /    游戏中按住 M");
                 bool daylight=m.theme==3;
@@ -832,15 +846,15 @@ void App::spaceView(){
         }
         previewChoreography(previewSpace);
         if(m.frontier.enabled&&m.terrain.valid()){
-            int tile=int(std::floor(orbit.target.x/32))+256*int(std::floor(orbit.target.z/32));
+            int tileX=int(std::floor(orbit.target.x/32)),tileZ=int(std::floor(orbit.target.z/32));
             bool rebuild=!cachedFoliage||foliageConfig!=m.frontier||foliageField!=m.terrain||
                          editPaging!=m.paging||editRange!=m.pageRange;
-            if(rebuild||tile!=foliageTile){
+            if(rebuild||tileX!=foliageX||tileZ!=foliageZ){
                 previewSpace.pages=editPages;
                 previewRegion(previewSpace,orbit.target,&foliageField,foliageConfig.lake);
                 cachedFoliage=previewSpace.scenery;editPages=previewSpace.pages;
                 editPaging=m.paging;editRange=m.pageRange;
-                foliageConfig=m.frontier;foliageField=m.terrain;foliageTile=tile;
+                foliageConfig=m.frontier;foliageField=m.terrain;foliageX=tileX;foliageZ=tileZ;
             }
             previewSpace.scenery=cachedFoliage;previewSpace.pages=editPages;
         }

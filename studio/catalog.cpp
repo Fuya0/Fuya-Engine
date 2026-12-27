@@ -183,6 +183,13 @@ void indexReferences(std::vector<CatalogEntry>& rows,const Session& s){
         for(const auto& o:scene->space.objects)
             for(auto* key:{&o.mesh,&o.body.source,&o.albedoMap,&o.normalMap,&o.aoMap,&o.metalRoughMap,&o.emissiveMap})
                 link(*key,Usage::Spatial,scene->sceneId,o.id,label+o.name);
+        for(const auto& part:scene->space.prototypes){
+            auto title=label+"三维母版 / "+part.name;
+            for(auto* key:{&part.mesh,&part.body.source,&part.albedoMap,&part.normalMap,&part.metalRoughMap,&part.aoMap,&part.emissiveMap})
+                link(*key,Usage::Prefab,scene->sceneId,part.prefab.model,title);
+            for(auto& track:part.tracks)for(auto& ev:track.events)
+                if(ev.kind==3)link(ev.sound,Usage::Prefab,scene->sceneId,part.prefab.model,title+" / 动画事件");
+        }
         // Adventure cues are addressed by their conventional filenames in
         // expedition.cpp and quest.inl. Keep them out of "unreferenced".
         if(scene->space.adventure&&std::any_of(scene->space.objects.begin(),scene->space.objects.end(),

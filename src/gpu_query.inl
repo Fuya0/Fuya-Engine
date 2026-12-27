@@ -91,6 +91,10 @@ public:
         current_.instanceBytes+=bytes;
         current_.postPasses+=postPasses;
     }
+    void illumination(unsigned cascades,unsigned draws,unsigned probes,unsigned fog){
+        current_.shadowCascades+=cascades;current_.shadowDraws+=draws;
+        current_.probeCount+=probes;current_.fogSteps+=fog;
+    }
     void terrain(unsigned pages,unsigned uploads,unsigned releases,unsigned bytes,unsigned draws){
         current_.terrainPages=pages;
         current_.pageUploads+=uploads;

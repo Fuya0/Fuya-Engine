@@ -19,6 +19,9 @@ cbuffer Camera : register(b0) {
     float4 weather; // turbidity, cloud cover, mist density, wind multiplier
     float4 lake;    // wave amplitude, clarity and screen pixel size
     float4 waterInfo,wakes[10];
+    row_major float4x4 atlasVP[3],fromLight[3];
+    float4 splits,texelSpan,invDepth; // split depths, world texel widths, reciprocal light depth
+    float4 transport,gridOrigin,medium,fogGrid,windData;
 };
 cbuffer Surface : register(b1){
     uint flags;
@@ -96,21 +99,41 @@ float3 worldPos(Vertex v){
     float3 pos=float3(dot(q,v.x),dot(q,v.y),dot(q,v.z));
     // Bend only the tips. The same world displacement is used in the sun
     // and colour passes. No per-frame CPU matrix updates for an entire grove.
-    if(FRONTIER&&v.base.w>.249&&v.base.w<.5){
-        bool tree=round(v.base.w*255.)==83.;
+    uint leafTag=uint(round(v.base.w*255.));
+    if((FRONTIER||splits.w>.5)&&(leafTag&64u)!=0u){
+        bool tree=(leafTag&63u)!=15u;
         float tip=max(0.,pos.y-v.y.w+(tree?.48*length(v.y.xyz):0.));
         float gust=dot(float2(v.x.w,v.z.w),tree?float2(.243,.177):float2(.73,.414));
         float bend=sin(gust+TIME*(ATMOSPHERE?weather.w:1.)*(tree?1.41:2.257))*tip*(tree?.0142:.146);
-        pos.xz+=float2(bend,.51*bend);
+        [branch] if(windData.z>0){
+            // A travelling gust front excites a faster, transverse flutter.
+            // The shared root coordinates keep each stem anchored.
+            float2 forward=windData.xy,across=float2(-forward.y,forward.x);
+            float2 world=float2(v.x.w,v.z.w);
+            float t=TIME*transport.w;
+            float front=dot(world,forward)*windData.w-t*1.78;
+            float eddy=dot(world,across)*windData.w+t*.83;
+            float gustStrength=.43+.57*smoothstep(-.77,.9,sin(front+.67*sin(eddy)));
+            float flutter=sin(2.36*front-.46*eddy)*sin(4.82*t+gust);
+            float amount=min(1.7,windData.z*sqrt(transport.w))*gustStrength*tip;
+            pos.xz+=amount*(tree?.033:.234)*(forward*(.81+.2*flutter)+across*.32*cos(eddy));
+        }else if(splits.w<.5)pos.xz+=float2(bend,.51*bend);
     }
     return pos;
 }
-struct Depth {float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};
+struct Depth {float4 pos:SV_POSITION;float2 uv:TEXCOORD0;float3 face:NORMAL;float3 diffuse:COLOR;};
 Depth shadowVS(Vertex v){
     deform(v);
     Depth d;
     d.pos=mul(float4(worldPos(v),1),shadowVP);
     d.uv=v.uv;
+    float3x3 m=float3x3(v.x.xyz,v.y.xyz,v.z.xyz);
+    float3x3 transposed=transpose(m);
+    float3 sq=float3(dot(transposed[0],transposed[0]),dot(transposed[1],transposed[1]),dot(transposed[2],transposed[2]));
+    d.face=mul(m,v.n/max(sq,.000001));
+    float3 tint=v.base.bgr*v.tint.bgr;
+    d.diffuse=tint*tint*(1.-saturate(v.surface.x));
+    if((uint(round(v.base.w*255.))&63u)==18u)d.diffuse=lerp(float3(.121,.292,.058),float3(.62,.48,.31),v.pbr.z);
     return d;
 }
 void cutoutPS(Depth p){clip(albedoTex.Sample(tile,p.uv*repeatUV).a-alphaCutoff);}
@@ -159,8 +182,12 @@ Pixel lakeVS(Vertex v){
     return worldVS(v);
 }
 struct PageVertex { float3 pos:POSITION;float3 normal:NORMAL;float weight:MATERIAL; };
-float4 pageShadowVS(PageVertex v):SV_POSITION {
-    return mul(float4(v.pos,1.),shadowVP);
+Depth pageShadowVS(PageVertex v){
+    Depth d;
+    d.pos=mul(float4(v.pos,1.),shadowVP);
+    d.uv=0.;d.face=v.normal;
+    d.diffuse=lerp(float3(.121,.292,.058),float3(.62,.48,.31),v.weight);
+    return d;
 }
 Pixel pageVS(PageVertex v){
     Pixel p=(Pixel)0;
@@ -280,7 +307,11 @@ float4 skyPS(SkyVertex v):SV_TARGET{
     c+=(hash(v.pos.xy)-.5)/255;
     return float4(c,1);
 }
+)sh"
+#include "radiance.inl"
+R"sh(
 float visibility(float3 p,float3 n,float NoL){
+    [branch] if(splits.w>.5)return sceneShadow(p,n,NoL,true);
     float3 q=mul(float4(p+.016*n,1),shadowVP).xyz;
     float2 uv=q.xy*float2(.5,-.5)+.5;
     if(any(abs(q.xy)>.99)||q.z<=0||q.z>=1)return 1;
@@ -487,6 +518,9 @@ struct Camera {
     std::array<Lamp,16> lights{};
     XMFLOAT4 contactOrigin{},weather{},lake{},waterInfo{};
     std::array<XMFLOAT4,10> wakes{};
+    std::array<XMFLOAT4X4,3> atlasVP{},fromLight{};
+    XMFLOAT4 splits{},texelSpan{},invDepth{};
+    XMFLOAT4 transport{},gridOrigin{},medium{},fogGrid{},windData{};
     XMMATRIX billboard{XMMatrixIdentity()};
 };
 constexpr unsigned cameraBytes=offsetof(Camera,billboard);
@@ -559,6 +593,42 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     data.upRay={up.x*cot,up.y*cot,up.z*cot,space.adventure?1.f:0.f};
     data.forward={d.x,d.y,d.z,theme};
     gatherLights(data,space,time);
+    const auto& l=space.lighting;
+    if(l.enabled){
+        float pixels=float(768+256*l.quality);
+        data.scene.z=1.f/pixels;
+        float nearEnd=l.cascades==1?l.reach:l.cascades==2?.24f*l.reach:.09f*l.reach;
+        float midEnd=l.cascades==3?.33f*l.reach:l.reach;
+        data.splits={nearEnd,midEnd,l.reach,float(l.cascades)};
+        float texel[3]{},inverse[3]{},ends[3]{nearEnd,midEnd,l.reach};
+        // A rotation-invariant sphere around the frustum section keeps
+        // scale stable under yaw. Each orthographic tile snaps separately.
+        for(int i=0;i<l.cascades;++i){
+            float split=ends[i],half=split*.5f;
+            float radius=std::ceil(1.04f*std::sqrt(half*half+split*split*cot*cot*(1+aspect*aspect)));
+            float depth=radius*2+145;
+            V3 centre=eye+d*half;
+            auto basis=XMMatrixLookAtLH(point(centre+sun*(radius+144)),point(centre),dir(lightUp));
+            auto clip=basis*XMMatrixOrthographicLH(radius*2,radius*2,.1f,depth);
+            auto anchor=XMVectorScale(clip.r[3],pixels*.5f);
+            auto snap=XMVectorScale(XMVectorSubtract(XMVectorRound(anchor),anchor),2.f/pixels);
+            clip.r[3]=XMVectorAdd(clip.r[3],XMVectorSet(XMVectorGetX(snap),XMVectorGetY(snap),0,0));
+            XMStoreFloat4x4(&data.atlasVP[i],clip);
+            XMStoreFloat4x4(&data.fromLight[i],XMMatrixInverse(nullptr,clip));
+            texel[i]=radius*2/pixels;inverse[i]=1.f/(depth-.1f);
+        }
+        data.shadowVP=data.atlasVP[l.cascades-1];
+        data.texelSpan={texel[0],texel[1],texel[2],l.transition};
+        data.invDepth={inverse[0],inverse[1],inverse[2],0};
+        data.transport={l.bounce?1.f:0.f,l.indirect,l.occlusion,space.weather.wind};
+        auto originCell=[](float v,float r){return std::floor(v*.4f)*2.5f-r;};
+        data.gridOrigin={originCell(cam.target.x,27.5f),originCell(cam.target.y,10.f),originCell(cam.target.z,27.5f),2.5f};
+        data.medium={l.extinction*.001f,l.baseHeight,1.f/l.falloff,l.scatter};
+        float width=float(80+32*l.quality);
+        data.fogGrid={width,width*.5625f,l.shafts&&l.extinction>0?float(l.samples):0.f,0};
+        float radians=XMConvertToRadians(l.azimuth);
+        data.windData={std::cos(radians),std::sin(radians),l.windField?l.gust:0.f,XM_2PI/l.wavelength};
+    }
     data.billboard=XMMATRIX(dir(right),dir(up),dir(d),XMVectorSet(0,0,0,1));
     return data;
 }
@@ -723,8 +793,28 @@ struct Mesh {
     Bounds bounds;
     // One stream per mesh. The overlap is shared between the two draw ranges.
     std::vector<Instance> shadows,batch,colors;
-    void clear(){shadows.clear();batch.clear();colors.clear();}
-    bool empty() const{return shadows.empty()&&batch.empty()&&colors.empty();}
+    struct Ring {std::vector<Instance> shadows,batch;};
+    std::array<Ring,2> outer;
+    UINT skip[3]{},casters[3]{};
+    bool queued{};
+    void clear(){
+        shadows.clear();batch.clear();colors.clear();queued=false;
+        for(auto& ring:outer){ring.shadows.clear();ring.batch.clear();}
+    }
+    bool empty() const{return !queued;}
+    // Pack far-only → near on the shadow side, near → far on the shared side.
+    // Each cascade draws one contiguous subrange, with no duplicate GPU uploads.
+    void pack(unsigned nested){
+        for(unsigned i=0;;++i){
+            skip[i]=UINT(shadows.size());
+            casters[i]=UINT(shadows.size()+batch.size());
+            if(i==nested)break;
+            auto& ring=outer[i];
+            shadows.insert(shadows.begin(),ring.shadows.begin(),ring.shadows.end());
+            batch.insert(batch.end(),ring.batch.begin(),ring.batch.end());
+        }
+        for(unsigned i=0;i<=nested;++i)skip[i]=UINT(shadows.size())-skip[i];
+    }
     std::vector<Section> sections;
     void upload(ID3D11Device* device,const Triangles& sourceData){
         std::vector<GltfVertex> packed;
@@ -814,6 +904,9 @@ struct DrawList{
     Mesh ground,lake;
     bool lakeEnabled{};
     Frustum eyeFrustum,lightFrustum;
+    Frustum inner[2];
+    unsigned nested{};
+    bool wideWind{};
     studio::Terrain cached;
     std::vector<studio::GltfBone> stream,palette;
     // Repeated scenery with identical map bindings shares a single draw.
@@ -821,8 +914,11 @@ struct DrawList{
     std::map<MaterialKey,Mesh> overrides;
     unsigned instances{},paletteBase{},skinned{};
     void begin(ID3D11Device* device,ID3D11DeviceContext* commands,const Camera& camera){
+        wideWind=camera.windData.z>0;
         eyeFrustum.set(camera.viewProj);
         lightFrustum.set(camera.shadowVP);
+        nested=unsigned(std::max(0,int(camera.splits.w)-1));
+        for(unsigned i=0;i<nested;++i)inner[i].set(camera.atlasVP[i]);
         images.begin(device,commands);
         for(int i=0;i<int(primitives.size());i++){
             auto& m=primitives[i];
@@ -1010,34 +1106,42 @@ struct DrawList{
             }
         }
     }
-    void add(Mesh& mesh,FXMMATRIX world,unsigned rgb,float kind,float glow,float rough,float sel,float seed=0,float metallic=0,float flash=0,bool authored=false){
+    void add(Mesh& mesh,FXMMATRIX world,unsigned rgb,float kind,float glow,float rough,float sel,float seed=0,float metallic=0,float flash=0,bool authored=false,bool canopy=false){
         if(!mesh.vertices||instances>=49152)return;
         // Animated vertices may leave their bind-pose bounds. Never cull
         // those on the CPU without a bound for the current pose.
         bool eye=true,light=true;
+        bool crown=kind==19||canopy;
+        bool moving=(&mesh==&primitives[9]||crown);
+        unsigned region=0;
         if(!mesh.skin){
             Bounds bounds=mesh.bounds.transformed(world);
-            if(&mesh==&primitives[9]||kind==19){
-                float wind=.18f*(bounds.hi.y-bounds.lo.y);
-                if(kind==19)wind*=.12f;
+            if(moving){
+                float wind=(wideWind?.48f:.18f)*(bounds.hi.y-bounds.lo.y);
+                if(crown)wind*=.15f;
                 bounds.lo.x-=wind;bounds.hi.x+=wind;
                 bounds.lo.z-=wind;bounds.hi.z+=wind;
             }
             eye=eyeFrustum.sees(bounds);
             light=(&mesh!=&primitives[aura] && &mesh!=&lake && lightFrustum.sees(bounds));
             if(!eye&&!light)return;
+            while(light&&region<nested&&!inner[region].sees(bounds))++region;
         }
-        if(mesh.empty())batches.push_back(&mesh);
+        if(mesh.empty()){batches.push_back(&mesh);mesh.queued=true;}
         Instance a;
         auto t=XMMatrixTranspose(world);
         XMStoreFloat4(&a.x,t.r[0]);XMStoreFloat4(&a.y,t.r[1]);XMStoreFloat4(&a.z,t.r[2]);
-        unsigned wind=(&mesh==&primitives[9]||kind==19)?64u:0u;
+        unsigned wind=moving?64u:0u;
         unsigned tag=unsigned(kind)|wind|(authored?128u:0u);
         a.base=(rgb&0x00ffffffu)|(tag<<24);
         a.params={glow,rough,sel,seed};
         a.surface={metallic,flash,mesh.skin?float(paletteBase):0.f};
         if(mesh.skin)++skinned;
-        (!light?mesh.colors:!eye?mesh.shadows:mesh.batch).push_back(a);
+        if(!region)(!light?mesh.colors:!eye?mesh.shadows:mesh.batch).push_back(a);
+        else {
+            auto& ring=mesh.outer[region-1];
+            (eye?ring.batch:ring.shadows).push_back(a);
+        }
         ++instances;
     }
 };
@@ -1213,7 +1317,7 @@ struct World {
         if(space.terrain.valid()&&!selected&&o.shape!=Mesh3D::Model){
             V3 delta=o.pos-space.camera.target;
             float r=1.12f*std::max({o.size.x,o.size.y,o.size.z})+2;
-            float shadowRadius=std::clamp(space.camera.distance*1.8f,26.f,99.f);
+            float shadowRadius=space.lighting.enabled?space.lighting.reach*3:std::clamp(space.camera.distance*1.8f,26.f,99.f);
             if(delta.x*delta.x+delta.y*delta.y+delta.z*delta.z>(shadowRadius+r)*(shadowRadius+r)){
                 auto proj=[&](const XMFLOAT4& axis){return delta.x*axis.x+delta.y*axis.y+delta.z*axis.z;};
                 float z=proj(data.forward)+space.camera.distance;
@@ -1275,8 +1379,10 @@ struct World {
         bool gltf=o.shape==Mesh3D::Model&&studio::gltfName(o.mesh);
         auto& mesh=list.surface(list.lookup(device,project,o,time,&space),project,o);
         auto size=gltf?V3{o.size.y,o.size.y,o.size.y}:o.size;
+        bool canopy=space.lighting.enabled&&o.shape==Mesh3D::Model&&o.role==Role3D::Decor&&
+                    !mesh.skin&&!o.mesh.empty()&&o.mesh==space.frontier.canopy;
         list.add(mesh,XMMatrixScaling(size.x,size.y,size.z)*root,o.color,gltf?13.f:float(kind),o.glow,
-            o.roughness,selected,0,o.metallic,o.flash,gltf&&o.authoredMaterial);
+            o.roughness,selected,0,o.metallic,o.flash,gltf&&o.authoredMaterial,canopy);
         if(o.swing>0)slash(o);
         float width=o.size.x;
         if(jewel){
@@ -1323,10 +1429,12 @@ struct World {
 
 #include "terrain_gpu.inl"
 #include "weather_gpu.inl"
+#include "lighting_gpu.inl"
 #include "instance_cache.inl"
 #include "postprocess.inl"
 struct Target {
     InstanceCache instances;
+    SunAtlas sun;
     LakeView water;
     FilmFrame film;
     unsigned width{},height{};
@@ -1380,13 +1488,12 @@ class Renderer {
     ComPtr<ID3D11ShaderResourceView> palette_;
     ComPtr<ID3D11SamplerState> tile_;
     ComPtr<ID3D11RasterizerState> state_;
-    ComPtr<ID3D11DepthStencilView> shadow_;
-    ComPtr<ID3D11ShaderResourceView> shadowView_;
+    ComPtr<ID3D11PixelShader> fluxPS_,probePS_,volumePS_;
+    ComPtr<ID3D11SamplerState> fieldSampler_;
     ComPtr<ID3D11SamplerState> sampler_;
     ComPtr<ID3D11BlendState> addLight_;
     ComPtr<ID3D11DepthStencilState> noWrite_;
     UINT samples_{1},boneCapacity_{};
-    static constexpr UINT mapSize=shadowSize;
     static ComPtr<ID3DBlob> compile(const char* entry,const char* profile,bool skin=false){
         ComPtr<ID3DBlob> blob,log;
         D3D_SHADER_MACRO defs[]={{"SKIN","1"},{nullptr,nullptr}};
@@ -1425,6 +1532,7 @@ class Renderer {
         auto skin=vs("worldVS",skinVS_,true);
         vs("shadowVS",skinDepthVS_,true);
         ps("cutoutPS",cutoutPS_);
+        ps("fluxPS",fluxPS_);ps("probePS",probePS_);ps("volumePS",volumePS_);
         vs("shadowVS",depthVS_);vs("skyVS",skyVS_);vs("lakeVS",lakeVS_);
         ps("worldPS",worldPS_);ps("skyPS",skyPS_);ps("auraPS",auraPS_);
         ps("landscapePS",landscapePS_);ps("solidPS",solidPS_);ps("shallows",waterPS_);
@@ -1460,28 +1568,15 @@ class Renderer {
         uniform.ByteWidth=sizeof(studio::LiveShader);
         check(d->CreateBuffer(&uniform,nullptr,&liveBuffer_),"Create shader graph parameters");
 
-        D3D11_TEXTURE2D_DESC depth{};
-        depth.Width=depth.Height=mapSize;
-        depth.MipLevels=depth.ArraySize=depth.SampleDesc.Count=1;
-        depth.Format=DXGI_FORMAT_R32_TYPELESS;
-        depth.BindFlags=D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE;
-        ComPtr<ID3D11Texture2D> depthMap;
-        check(d->CreateTexture2D(&depth,nullptr,&depthMap),"Create shadow depth");
-        D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
-        dsv.Format=DXGI_FORMAT_D32_FLOAT;
-        dsv.ViewDimension=D3D11_DSV_DIMENSION_TEXTURE2D;
-        check(d->CreateDepthStencilView(depthMap.Get(),&dsv,&shadow_),"Create shadow depth view");
-        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format=DXGI_FORMAT_R32_FLOAT;
-        srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels=1;
-        check(d->CreateShaderResourceView(depthMap.Get(),&srv,&shadowView_),"Create shadow sampler view");
         D3D11_SAMPLER_DESC sampler{};
         sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
         sampler.Filter=D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         sampler.ComparisonFunc=D3D11_COMPARISON_LESS_EQUAL;
         sampler.MaxAnisotropy=1;sampler.MaxLOD=D3D11_FLOAT32_MAX;
         check(d->CreateSamplerState(&sampler,&sampler_),"Create comparison sampler");
+        sampler.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sampler.ComparisonFunc=D3D11_COMPARISON_ALWAYS;
+        check(d->CreateSamplerState(&sampler,&fieldSampler_),"Create radiance sampler");
         sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
         sampler.Filter=D3D11_FILTER_ANISOTROPIC;
         sampler.ComparisonFunc=D3D11_COMPARISON_ALWAYS;
@@ -1684,6 +1779,7 @@ public:
         }
         image.water.update(space,camera,time);
         upload(device,camera);
+        for(auto* mesh:list_.batches)mesh->pack(list_.nested);
         image.instances.stage(device,list_.batches);
         auto* dc=deferred_.Get();
         dc->RSSetState(state_.Get());
@@ -1698,11 +1794,14 @@ public:
         UINT draws=0,triangles=0;
         auto* glow=&list_.primitives[aura];
         auto* waterProgram=optics?livingWaterPS_.Get():waterPS_.Get();
+        auto& sun=image.sun;
+        sun.ensure(device,camera);
         bool depthPass=true;
+        UINT ring=0;
         auto draw=[&](Mesh* m){
-            UINT instances=UINT(m->batch.size()+(depthPass?m->shadows.size():m->colors.size()));
+            UINT instances=depthPass?m->casters[ring]:UINT(m->batch.size()+m->colors.size());
             if(!instances)return;
-            UINT first=m->start+(depthPass?0:UINT(m->shadows.size()));
+            UINT first=m->start+(depthPass?m->skip[ring]:UINT(m->shadows.size()));
             dc->IASetInputLayout(m->skin?skinLayout_.Get():layout_.Get());
             auto vs=m->skin?(depthPass?skinDepthVS_.Get():skinVS_.Get()):
                             (depthPass?depthVS_.Get():worldVS_.Get());
@@ -1720,11 +1819,11 @@ public:
                     dc->UpdateSubresource(liveBuffer_.Get(),0,nullptr,&packet,0,0);
                     activeGraph=s.liveSurface;
                 }
-                if(depthPass)dc->PSSetShader(mask?cutoutPS_.Get():nullptr,nullptr,0);
+                if(depthPass)dc->PSSetShader(sun.flux.view?fluxPS_.Get():mask?cutoutPS_.Get():nullptr,nullptr,0);
                 else dc->PSSetShader(live?graphPS_.Get():m==&list_.ground?landscapePS_.Get():m==&list_.lake?waterProgram:
                                     mask?worldPS_.Get():
                                     m==glow?auraPS_.Get():solidPS_.Get(),nullptr,0);
-                if(!depthPass||mask){
+                if(!depthPass||mask||sun.flux.view){
                     dc->UpdateSubresource(surface_.Get(),0,nullptr,&s.surface,0,0);
                     dc->PSSetShaderResources(1,UINT(s.maps.size()),s.maps.data());
                 }
@@ -1764,7 +1863,10 @@ public:
         auto land=[&](bool water){
             dc->IASetInputLayout(pageLayout_.Get());
             dc->VSSetShader(depthPass?pageShadowVS_.Get():water?pageWaterVS_.Get():pageVS_.Get(),nullptr,0);
-            dc->PSSetShader(depthPass?nullptr:water?waterProgram:landscapePS_.Get(),nullptr,0);
+            dc->PSSetShader(depthPass?(sun.flux.view?fluxPS_.Get():nullptr):water?waterProgram:landscapePS_.Get(),nullptr,0);
+            if(depthPass&&sun.flux.view){
+                Surface neutral{};dc->UpdateSubresource(surface_.Get(),0,nullptr,&neutral,0,0);
+            }
             if(!depthPass&&!water){
                 dc->UpdateSubresource(surface_.Get(),0,nullptr,&earth.surface,0,0);
                 dc->PSSetShaderResources(1,UINT(earth.maps.size()),earth.maps.data());
@@ -1772,22 +1874,50 @@ public:
             }
             terrain_.draw(dc,depthPass?list_.lightFrustum:list_.eyeFrustum,water,space.weather.waveHeight,draws,triangles);
         };
-        D3D11_VIEWPORT shadowPort{0,0,float(mapSize),float(mapSize),0,1};
-        dc->RSSetViewports(1,&shadowPort);
-        dc->ClearDepthStencilView(shadow_.Get(),D3D11_CLEAR_DEPTH,1,0);
-        dc->OMSetRenderTargets(0,nullptr,shadow_.Get());
-        // Both passes share the packed stream and joint palette.
-        for(auto* m:list_.batches)if(m!=glow)draw(m);
-
-        if(paged)land(false);
+        dc->ClearDepthStencilView(sun.target.Get(),D3D11_CLEAR_DEPTH,1,0);
+        if(sun.flux.view)dc->OMSetRenderTargets(1,sun.flux.target.GetAddressOf(),sun.target.Get());
+        else dc->OMSetRenderTargets(0,nullptr,sun.target.Get());
+        for(UINT tile=0;tile<sun.count;++tile){
+            ring=tile;
+            float pixels=float(sun.tileSize);
+            D3D11_VIEWPORT shadowPort{pixels*tile,0,pixels,pixels,0,1};
+            dc->RSSetViewports(1,&shadowPort);
+            if(camera.splits.w>0){
+                camera.shadowVP=camera.atlasVP[tile];
+                list_.lightFrustum.set(camera.shadowVP);
+                dc->UpdateSubresource(constants_.Get(),0,nullptr,&camera,0,0);
+            }
+            // All passes read the same packed stream and joint palette.
+            for(auto* m:list_.batches)if(m!=glow)draw(m);
+            if(paged)land(false);
+        }
+        timer.illumination(sun.count,draws,sun.probes.view?24*24*12:0,UINT(camera.fogGrid.z));
         depthPass=false;
+        dc->OMSetRenderTargets(0,nullptr,nullptr);
+        dc->PSSetSamplers(0,1,sampler_.GetAddressOf());
+        dc->PSSetSamplers(2,1,fieldSampler_.GetAddressOf());
+        dc->PSSetShaderResources(0,1,sun.shadow.GetAddressOf());
+        auto buildField=[&](FieldTexture& field,ID3D11PixelShader* ps,float x,float y,UINT slot){
+            D3D11_VIEWPORT viewport{0,0,x,y,0,1};
+            dc->RSSetViewports(1,&viewport);
+            dc->OMSetRenderTargets(1,field.target.GetAddressOf(),nullptr);
+            dc->IASetInputLayout(nullptr);
+            dc->VSSetShader(skyVS_.Get(),nullptr,0);
+            dc->PSSetShader(ps,nullptr,0);
+            dc->Draw(3,0);++draws;++triangles;
+            dc->OMSetRenderTargets(0,nullptr,nullptr);
+            dc->PSSetShaderResources(slot,1,field.view.GetAddressOf());
+        };
+        if(sun.flux.view){
+            dc->PSSetShaderResources(14,1,sun.flux.view.GetAddressOf());
+            buildField(sun.probes,probePS_.Get(),24,24*12,15);
+        }
+        if(sun.volume.view)buildField(sun.volume,volumePS_.Get(),camera.fogGrid.x,camera.fogGrid.y*12,16);
         D3D11_VIEWPORT port{0,0,float(image.width),float(image.height),0,1};
         dc->RSSetViewports(1,&port);
         dc->ClearDepthStencilView(image.depth.Get(),D3D11_CLEAR_DEPTH,1,0);
         dc->OMSetRenderTargets(1,image.target.GetAddressOf(),image.depth.Get());
         dc->VSSetShader(worldVS_.Get(),nullptr,0);
-        dc->PSSetSamplers(0,1,sampler_.GetAddressOf());
-        dc->PSSetShaderResources(0,1,shadowView_.GetAddressOf());
         for(auto* m:list_.batches)if(m!=glow&&(!optics||m!=&list_.lake))draw(m);
         if(paged){
             land(false);

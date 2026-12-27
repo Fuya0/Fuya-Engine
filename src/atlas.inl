@@ -5,19 +5,46 @@ struct Survey {
     std::string pixels;
     std::uint64_t revision{0x4641594100000000ull};
     static constexpr int size=512;
-    ImageView raster(const Terrain& t,bool lake){
-        if(t!=source||water!=lake){
+    float cx{},cz{},extent{};
+    ImageView raster(const Terrain& t,bool lake,V3 player){
+        float nextX=t.endless?std::round(player.x/256)*256:0;
+        float nextZ=t.endless?std::round(player.z/256)*256:0;
+        // Keep the current sheet near a grid boundary to avoid flickering
+        // and rebuilding the entire chart when the player turns in place.
+        if(t.endless&&source.endless&&std::abs(player.x-cx)<160&&std::abs(player.z-cz)<160){
+            nextX=cx;nextZ=cz;
+        }
+        if(nextX!=cx||nextZ!=cz||t!=source||water!=lake){
+            cx=nextX;cz=nextZ;extent=t.endless?1536.f:t.span;
             source=t;water=lake;++revision;
             pixels.resize(size*size*4);
+            // Reuse lattice samples across neighbouring chart pixels. In the
+            // default landscape this evaluates ~150k heights instead of 1.57M.
+            const float step=t.step();
+            const int left=int(std::floor((cx-extent*.5f+t.span*.5f-2)/step))-1;
+            const int top=int(std::floor((cz-extent*.5f+t.span*.5f-2)/step))-1;
+            const int stride=t.endless&&step>=2.f?int(std::ceil((extent+4)/step))+5:0;
+            std::vector<float> chart(stride*stride);
+            for(int v=0;v<stride;++v)for(int u=0;u<stride;++u)
+                chart[v*stride+u]=t.sample(left+u,top+v);
+            auto elevation=[&](float x,float z){
+                if(!stride)return t.height(x,z);
+                float u=(x+t.span*.5f)/step-left,v=(z+t.span*.5f)/step-top;
+                int i=int(u),j=int(v);u-=i;v-=j;
+                if(i<0||i+1>=stride||j<0||j+1>=stride)return t.height(x,z);
+                const auto* a=chart.data()+j*stride+i;
+                return u+v<=1?a[0]*(1-u-v)+a[1]*u+a[stride]*v:
+                    a[stride+1]*(u+v-1)+a[stride]*(1-u)+a[1]*(1-v);
+            };
             for(int row=0;row<size;++row)for(int col=0;col<size;++col){
-                float x=(col/float(size)-.5f)*t.span,z=(.5f-row/float(size))*t.span;
-                float h=t.height(x,z);
-                float slope=std::clamp((h-t.height(x-2,z+2))*.22f,-.36f,.4f);
+                float x=cx+(col/float(size)-.5f)*extent,z=cz+(.5f-row/float(size))*extent;
+                float h=elevation(x,z);
+                float slope=std::clamp((h-elevation(x-2,z+2))*.22f,-.36f,.4f);
                 V3 base=V3{34,83,75}+V3{3.7f,2.1f,1.9f}*std::clamp(h,0.f,36.f);
                 base=base*(1-slope);
                 if(std::abs(h-std::round(h/3)*3)<.11f)base=base*1.23f;
-                int i=int(std::round((z/t.span+.5f)*(t.n-1)))*t.n+int(std::round((x/t.span+.5f)*(t.n-1)));
-                if(t.paint[i]>100)base={193,171,115};
+                auto index=[&](float v){return int(std::round((v+t.span*.5f)/t.step()));};
+                if(t.trail(index(x),index(z))>100)base={193,171,115};
                 if(lake&&h<.12f)base=h<0?V3{33,105,145}:V3{131,212,205};
                 int off=(row*size+col)*4;
                 auto byte=[](float value){return char(std::clamp(int(value),0,255));};
@@ -37,13 +64,13 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
     };
     c.rect(0,0,w,h,rgb(0x061827,.73f));
     c.rect(x-12,y-12,side+294,side+24,ink,14);
-    c.sprite(sheet.raster(m.terrain,m.frontier.lake),x,y,side,side);
+    c.sprite(sheet.raster(m.terrain,m.frontier.lake,hero.pos),x,y,side,side);
     for(int i=1;i<8;++i){
         float d=i*side/8;
         c.line(x+d,y,x+d,y+side,rgb(0xcfefe5,.15f),1);c.line(x,y+d,x+side,y+d,rgb(0xcfefe5,.15f),1);
     }
     c.outline(x,y,side,side,rgb(0xd7c996,.7f),1);
-    auto point=[&](V3 v){return Vec2{x+(.5f+v.x/m.terrain.span)*side,y+(.5f-v.z/m.terrain.span)*side};};
+    auto point=[&](V3 v){return Vec2{x+(.5f+(v.x-sheet.cx)/sheet.extent)*side,y+(.5f-(v.z-sheet.cz)/sheet.extent)*side};};
     title(L"N",x+16,y+4,16,cream);
     face(c,cream,{{x+22,y+27},{x+16,y+45},{x+22,y+41},{x+28,y+45}});
     // Reserve symbols first, then try several label positions. Dense towns
@@ -93,6 +120,11 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
     auto* destination=m.find(world.expedition.destination);
     if(destination){
         auto pin=point(destination->pos);
+        float dx=pin.x-pos.x,dy=pin.y-pos.y;
+        float u=1;
+        if(std::abs(dx)>.01f)u=std::min(u,((dx<0?x+12:x+side-12)-pos.x)/dx);
+        if(std::abs(dy)>.01f)u=std::min(u,((dy<0?y+12:y+side-12)-pos.y)/dy);
+        if(u>0)pin={pos.x+u*dx,pos.y+u*dy};
         c.line(pos.x,pos.y,pin.x,pin.y,rgb(0x80fbe3,.8f),1.4f);
         c.ring(pin.x,pin.y,11,jade,2.4f);
     }
@@ -118,5 +150,7 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
     title(L"Q / E   切换导航点",rail,y+362,14,gold);
     if(destination)title(L"导航     "+wide(destination->name).substr(0,10),rail,y+390,14,jade);
     else title(std::to_wstring(int(m.terrain.span))+L" m     /     北向上",rail,y+390,13,mist);
+    if(m.terrain.endless&&side>480)
+        title(L"X  "+std::to_wstring(int(hero.pos.x))+L"    Z  "+std::to_wstring(int(hero.pos.z))+L"     /    1.54 km",rail,y+422,14,mist);
     title(L"松开 M   返回原野",rail,y+side-29,14,jade);
 }

@@ -1,5 +1,6 @@
 #include "fuya/gltf.hpp"
 #include "fuya/project.hpp"
+#include "fuya/prefab3d.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,7 +22,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4 * 4096 + 16;
-constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 11;
+constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 12;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -425,6 +426,20 @@ void validate(const Project& p) {
             require(checkText(mark.name,128)>0&&vectorOK(v.target)&&finiteValue(v.yaw)&&std::abs(v.pitch)<=89&&
                 v.distance>=.5f&&v.distance<=4096&&v.fov>=15&&v.fov<=110,"相机书签无效");
         }
+        require(validLighting(m.lighting),"场景光照参数无效");
+        require(t.wildSeed>=0&&t.wildSeed<=999999&&t.rings>=3&&t.rings<=7&&t.relief>=.2f&&t.relief<=1.6f,
+                "荒野分块参数越界");
+        require(t.trailPins.size()<=64&&t.trailWidth>=1&&t.trailWidth<=32,"外域道路无效");
+        for(auto& v:t.trailPins)require(vectorOK(v)&&v.y>=-100&&v.y<=100,"外域控制点越界");
+        require(t.patches.size()<=WildLayer::limit,"外域笔刷数据过大");
+        if(t.patches.data)for(auto& [key,layer]:*t.patches.data){
+            auto [x,z]=key;
+            require(t.valid()&&x>=-2000000&&x<=2000000&&z>=-2000000&&z<=2000000&&
+                    (x<0||z<0||x>=t.n||z>=t.n),"外域笔刷坐标无效");
+            require(layer.height>=-120&&layer.height<=120&&layer.road>=-1&&layer.road<=255&&
+                    (layer.flora==0||layer.flora==1||(layer.flora>=16&&layer.flora<=79)),"外域笔刷数值无效");
+        }
+        require(!t.endless||(m.frontier.enabled&&m.paging&&t.valid()&&t.step()>=1.f),"连续地形需要分区和至少 1 米的采样间距");
         require(validSurfaces(m.surfaces),"材质节点图无效");
         for(const auto& graph:m.surfaces)checkText(graph.name,96);
         const auto& grid=m.frontier;
@@ -436,7 +451,12 @@ void validate(const Project& p) {
         }
         texture(t.grass);texture(t.rock);
         int players=0,enemies=0;
-        for(auto& o:m.objects){
+        require(m.prototypes.size()<=1024&&validPrefabs(m),"三维预制体成员无效");
+        for(auto* list:{&m.objects,&m.prototypes}){
+          objectIds.clear();
+          for(auto& o:*list){
+            checkText(o.prefab.label,96);
+            require(validMatcher(o.matching),"运动匹配参数无效");
             require(validId(o.id)&&objectIds.insert(o.id).second&&checkText(o.name)>0,"3D 对象标识无效或重复");
             require(o.shape>=Mesh3D::Box&&o.shape<=Mesh3D::Pilot&&o.role>=Role3D::Decor&&o.role<=Role3D::Light&&
                 o.color<=0xffffff&&o.glow>=0&&o.glow<=10&&o.roughness>=0&&o.roughness<=1,"3D 材质或类型无效");
@@ -477,8 +497,11 @@ void validate(const Project& p) {
                 auto* asset=resolve(o.mesh);
                 require(asset&&asset->kind==Kind::Mesh,"找不到三维模型 "+o.mesh);
             }else require(o.mesh.empty(),"基础网格不能引用外部模型");
-            if(o.role==Role3D::Player&&o.visible)++players;
-            if(o.role==Role3D::Enemy&&o.visible)++enemies;
+            if(list==&m.objects&&o.visible){
+                if(o.role==Role3D::Player)++players;
+                if(o.role==Role3D::Enemy)++enemies;
+            }
+          }
         }
         require(players<=1,"每个 3D 场景只能启用一个玩家");
         require(!m.adventure||enemies<=64,"每个冒险场景最多启用 64 个敌人");
@@ -590,8 +613,10 @@ void writeScene(Writer& out, const Scene& s) {
     out.word(m.enabled);out.word(m.adventure);out.word(m.clearEnemies);out.word(m.theme);vec(c.target);out.real(c.yaw);out.real(c.pitch);
     out.real(c.distance);out.real(c.fov);out.word(c.follow);vec(m.sun);
     out.real(m.light);out.real(m.gravity);out.real(m.speed);out.real(m.jump);out.real(m.fall);
-    out.word(unsigned(m.objects.size()));
-    for(auto& o:m.objects){
+    for(auto* list:{&m.objects,&m.prototypes}){
+      out.word(unsigned(list->size()));
+      for(auto& o:*list){
+        writePrefabLink(out,o.prefab);
         out.word(o.id);out.blob(o.name);out.word(unsigned(o.shape));out.word(unsigned(o.role));
         vec(o.pos);vec(o.size);vec(o.rotation);out.word(o.color);out.real(o.glow);out.real(o.roughness);
         out.word(o.visible);out.blob(o.mesh);vec(o.travel);out.real(o.period);
@@ -602,10 +627,11 @@ void writeScene(Writer& out, const Scene& s) {
         out.real(o.uvScale);out.real(o.intensity);out.real(o.radius);out.real(o.cone);out.real(o.pulse);
         for(auto& st:o.states){out.blob(st.name);out.real(st.fade);out.real(st.rate);}
         writeTracks(out,o.tracks);out.word(o.streamed);writeFootRig(out,o.footing);
-        writeBodyRig(out,o.body);out.word(o.liveSurface);
+        writeBodyRig(out,o.body);out.word(o.liveSurface);writeMatcher(out,o.matching);
         out.real(o.patrol);out.real(o.memory);out.real(o.vision);
         out.word(unsigned(o.brain.size()));
         for(auto& b:o.brain){out.word(unsigned(b.when));out.word(unsigned(b.task));}
+      }
     }
     const auto& t=m.terrain;
     out.word(t.n);out.real(t.span);out.blob(t.grass);out.blob(t.rock);
@@ -626,6 +652,15 @@ void writeScene(Writer& out, const Scene& s) {
         auto& v=mark.camera;
         out.blob(mark.name);vec(v.target);out.real(v.yaw);out.real(v.pitch);
         out.real(v.distance);out.real(v.fov);out.word(v.follow);
+    }
+    writeLighting(out,m.lighting);
+    out.word(t.endless);out.word(t.wildSeed);out.word(t.rings);out.real(t.relief);
+    out.real(t.trailWidth);out.word(unsigned(t.trailPins.size()));
+    for(auto& pin:t.trailPins)vec(pin);
+    out.word(unsigned(t.patches.size()));
+    if(t.patches.data)for(auto& [key,layer]:*t.patches.data){
+        out.word(unsigned(key.first+2000000));out.word(unsigned(key.second+2000000));
+        out.real(layer.height);out.word(layer.raised);out.word(layer.road+1);out.word(layer.flora);
     }
     out.word(s.story.entry);out.word(s.story.boss);out.word(unsigned(s.story.nodes.size()));
     for(auto& q:s.story.nodes){
@@ -708,8 +743,11 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
         m.theme=in.integer();c.target=vec();c.yaw=in.real();c.pitch=in.real();
         c.distance=in.real();c.fov=in.real();c.follow=in.flag();m.sun=vec();
         m.light=in.real();m.gravity=in.real();m.speed=in.real();m.jump=in.real();m.fall=in.real();
-        m.objects.resize(in.count(1024));
-        for(auto& o:m.objects){
+        for(auto* list:{&m.objects,&m.prototypes}){
+          if(format<12&&list==&m.prototypes)break;
+          list->resize(in.count(1024));
+          for(auto& o:*list){
+            if(format>=12)readPrefabLink(in,o.prefab);
             o.id=in.integer();o.name=in.text();o.shape=static_cast<Mesh3D>(in.count(7));o.role=static_cast<Role3D>(in.count(format>=7?13:format>=6?12:7));
             o.pos=vec();o.size=vec();o.rotation=vec();o.color=in.word();o.glow=in.real();o.roughness=in.real();
             o.visible=in.flag();o.mesh=in.text();o.travel=vec();o.period=in.real();
@@ -725,10 +763,12 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
                 if(format>=9){readTracks(in,o.tracks);o.streamed=in.flag();}
                 if(format>=10)readFootRig(in,o.footing);
                 if(format>=11){readBodyRig(in,o.body);o.liveSurface=in.count(surfaceLimit);}
+                if(format>=12)readMatcher(in,o.matching);
                 o.patrol=in.real();o.memory=in.real();o.vision=in.real();
                 o.brain.resize(in.count(16));
                 for(auto& b:o.brain){b.when=Condition3D(in.count(7));b.task=Task3D(in.count(7));}
             }
+          }
         }
         if(format>=7){
             auto& t=m.terrain;t.n=in.count(257);t.span=in.real();t.grass=in.text();t.rock=in.text();
@@ -763,6 +803,22 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
             auto& v=mark.camera;
             mark.name=in.text();v.target={in.real(),in.real(),in.real()};v.yaw=in.real();v.pitch=in.real();
             v.distance=in.real();v.fov=in.real();v.follow=in.flag();
+        }
+    }
+    if(format>=12){
+        readLighting(in,s.space.lighting);
+        auto& t=s.space.terrain;
+        t.endless=in.flag();t.wildSeed=in.integer();t.rings=in.integer();t.relief=in.real();
+        t.trailWidth=in.real();t.trailPins.resize(in.count(64));
+        for(auto& pin:t.trailPins)pin={in.real(),in.real(),in.real()};
+        if(unsigned count=in.count(WildLayer::limit)){
+            auto grid=std::make_shared<WildLayer::Grid>();
+            for(unsigned i=0;i<count;++i){
+                int x=int(in.count(4000000))-2000000,z=int(in.count(4000000))-2000000;
+                WildVertex v;v.height=in.real();v.raised=in.flag();v.road=int(in.count(256))-1;v.flora=in.count(79);
+                require(grid->emplace(std::pair{x,z},v).second,"外域笔刷坐标重复");
+            }
+            t.patches.data=std::move(grid);
         }
     }
     if(format>=8){

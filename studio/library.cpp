@@ -40,9 +40,11 @@ struct Command {
     int scene{};
     int object{};
     int graphNode{};
+    int spatialPrefab{};
     void run(App& app) const {
         if(scene)app.go(Op::SceneSelect,scene);
         if(scene&&app.s.project.sceneId!=scene)return;
+        if(spatialPrefab){app.prefabFocus=spatialPrefab;app.openPrefab3D=true;return;}
         if(object)app.select3D(object);
         if(graphNode){focusGraphNode(graphNode);app.revealPanel(GraphView);}
         if(operation)app.go(*operation,arg);
@@ -328,6 +330,14 @@ void locate(App& app,const Entry& entry,Command& command) {
             if(ui::MenuItem((sc->sceneName+"  /  植被树冠").c_str(),nullptr,false,!app.s.running))
                 command={Op::Select,0,sc->sceneId};
             ui::PopID();
+        }
+        if(auto* resource=app.tools.catalog.find(entry.name)){
+            for(auto& ref:resource->links)if(ref.scene==sc->sceneId&&ref.usage==Usage::Prefab){
+                ui::PushID(++count);
+                if(ui::MenuItem(ref.label.c_str(),nullptr,false,!app.s.running))
+                    command={std::nullopt,0,ref.scene,0,0,ref.object};
+                ui::PopID();
+            }
         }
         if(entry.type==Sounds)if(auto* audio=app.tools.catalog.find(entry.name)){
             for(auto& ref:audio->links)if(ref.scene==sc->sceneId&&ref.usage==Usage::Spatial&&!ref.object){
@@ -768,6 +778,26 @@ void drawLibrary(App& app) {
 
 void drawPrefabs(App& app) {
     sync(app);
+    auto& space=app.s.project.space;
+    if(space.enabled){
+        ui::BeginDisabled(app.s.running);
+        if(ui::Button("打开三维预制体工坊"))app.openPrefab3D=true;
+        ui::SameLine();ui::TextDisabled("母版部件  %zu / 1024",space.prototypes.size());
+        ui::Separator();
+        for(auto& root:space.prototypes)if(root.id==root.prefab.model){
+            ui::PushID(root.id);
+            int total=0;
+            for(auto& obj:space.objects)if(obj.prefab.model==root.id&&obj.id==obj.prefab.instance)++total;
+            if(ui::Selectable((root.prefab.label+"      /      "+std::to_string(total)+" 个实例").c_str())){
+                app.prefabFocus=root.id;app.openPrefab3D=true;
+            }
+            ui::PopID();
+        }
+        if(space.prototypes.empty())ui::TextDisabled("Ctrl 选择多个三维对象，在工坊中提取母版");
+        ui::EndDisabled();
+        if(!app.s.selected()&&app.s.project.prefabs.empty())return;
+        ui::SeparatorText("二维预制体");
+    }
     auto& st=app.library;
     auto* selected=app.s.selected();
     const float width=ui::GetContentRegionAvail().x;

@@ -241,6 +241,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
     float3 ambSky=palette(float3(.385,.587,.767),float3(.469,.427,.694),float3(.152,.266,.49));
     float3 bounce=palette(float3(.338,.264,.211),float3(.343,.192,.166),float3(.109,.115,.243));
     float3 ambient=lerp(bounce,ambSky,saturate(.53+.52*n.y));
+    [branch] if(transport.x>.5)ambient=probeLighting(pos,n,ambient);
     float3 R=reflect(-v,n);
     float3 envF=lerp(schlick(f0,nv),f0,rough*.79);
     float3 indirect=((1.-envF)*(1.-metal)*albedo*ambient+specEnv(R,rough)*envF*(1.-.73*rough))*ao;
@@ -284,6 +285,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         float3 hazeColor=lerp(haze(),sunColor,.14*saturate(dot(SUN,-v)));
         finalColor=lerp(color,hazeColor,saturate(fog));
     }
+    [branch] if(fogGrid.z>0)finalColor=fogLighting(finalColor,pos);
     return float4(finalColor,1);
 }
 float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest){

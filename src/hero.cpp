@@ -380,8 +380,8 @@ struct Writer {
         return format(R"({{"inverseBindMatrices":{},"skeleton":0,"joints":{}}})",attr(inv,"MAT4"),array(joints));
     }
     void motion(const Actor& actor,int index){
-        constexpr const char* names[]{"idle","run","attack","hit","death","sprint","jump","dash"};
-        float duration=std::array{2.4f,.66f,.6f,.35f,.9f,.63f,.44f,.395f}[index];
+        constexpr const char* names[]{"idle","run","attack","hit","death","sprint","jump","dash","walk","bank_left","bank_right"};
+        float duration=std::array{2.4f,.66f,.6f,.35f,.9f,.63f,.44f,.395f,1.04f,.66f,.66f}[index];
         constexpr int steps=20;
         std::vector<float> time;
         std::vector<V3> hips;
@@ -401,7 +401,7 @@ struct Writer {
                 r[Cape]={6+3*breath,0,0};r[Hem]={3+5*std::sin(phase-.5f),0,1.6f*breath};
                 r[Crest]={-6*breath,0,0};
             }
-            if(index==1){
+            if(index==1||index==9||index==10){
                 shift.y+=.068f*std::abs(breath);
                 r[Body]={11,12*breath,4*breath};r[Head]={-7,-7*breath,0};
                 for(int side:{-1,1}){
@@ -416,6 +416,37 @@ struct Writer {
                 r[Cape]={31+8*std::sin(phase*2),0,0};
                 r[Hem]={14+10*std::sin(phase*2-.82f),0,0};
                 r[Crest]={-12*std::cos(phase*2),0,0};
+            }
+            if(index==8){
+                // Short, planted strides with one arm stabilizing the blade.
+                shift.y+=.026f*std::abs(breath);
+                shift.x+=.021f*std::cos(phase);
+                r[Body]={4,6*breath,1.5f*breath};r[Head]={-3,-4*breath,0};
+                for(int side:{-1,1}){
+                    auto leg=side>0?LegR:LegL,arm=side>0?ArmR:ArmL;
+                    r[leg]={-7+24*breath*side,0,0};
+                    r[leg+1]={8+26*std::max(0.f,-std::cos(phase)*side),0,0};
+                    r[arm]={-5-17*breath*side,0,8.f*side};
+                    r[arm+1]={-18+6*breath*side,0,0};
+                }
+                r[Blade]={60+6*breath,0,-20};
+                r[Cape]={15+3*std::sin(phase*2),0,0};
+                r[Hem]={9+4*std::sin(phase*2-.7f),0,0};
+            }
+            if(index==9||index==10){
+                // Bank into a curved path. The outside leg lengthens its step,
+                // the inside knee bends further, the head anticipates the turn.
+                float lean=index==9?-1.f:1.f;
+                shift.x+=.056f*lean;
+                r[Body].z-=13*lean;r[Body].y+=10*lean;
+                r[Head].y+=15*lean;r[Head].z+=5*lean;
+                for(int side:{-1,1}){
+                    auto leg=side>0?LegR:LegL,arm=side>0?ArmR:ArmL;
+                    r[leg].x-=9*lean*breath;r[leg].z-=5*lean;
+                    r[arm].z-=10*lean;
+                    if(side*lean>0)r[leg+1].x+=7;
+                }
+                r[Cape].z+=21*lean;r[Hem].z+=9*lean;
             }
             if(index==2){
                 // Wind-up, sweeping strike and recovery. The attack event
@@ -506,10 +537,10 @@ struct Writer {
         for(int j=0;j<Total;++j)channel(j,attr(rotations[j],"VEC4"),"rotation");
         clips.push_back(format(R"({{"name":"{}","samplers":{},"channels":{}}})",actor.mentor?(index?"March":"Watch"):names[index],array(samplers),array(channels)));
     }
-    std::string build(const Actor& actor){
+    std::string build(const Actor& actor,bool locomotion=false){
         mesh(actor);
         auto bones=skeleton(actor);
-        for(int i=0;i<(actor.mentor?2:actor.guard?5:8);++i)motion(actor,i);
+        for(int i=0;i<(actor.mentor?2:actor.guard?5:locomotion?11:8);++i)motion(actor,i);
         auto json=format(R"({{"asset":{{"version":"2.0","generator":"Fuya Forge"}},"scene":0,"scenes":[{{"nodes":[0,{}]}}],"nodes":{},"skins":[{}],"animations":{},"materials":{},"meshes":[{{"primitives":{}}}],"buffers":[{{"byteLength":{}}}],"bufferViews":{},"accessors":{}}})",
             int(Total),array(nodes),bones,array(clips),array(materials),array(meshes),binary.size(),array(views),array(accessors));
         while(json.size()%4)json+=' ';
@@ -522,6 +553,7 @@ struct Writer {
     }
 };
 }
+std::string travellerGlb(){return Writer{}.build(Actor(false),true);}
 std::string heroGlb(bool enemy){return Writer{}.build(Actor(enemy));}
 std::string mentorGlb(){
     Actor guide(true);guide.mentor=true;

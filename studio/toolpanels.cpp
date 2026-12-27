@@ -185,9 +185,10 @@ void catalogList(App& a){
 }
 
 void jump(App& a,const Reference& link){
-    if(link.usage==Usage::Prefab){a.revealPanel(Prefabs);return;}
+    if(link.usage==Usage::Prefab&&!link.scene){a.revealPanel(Prefabs);return;}
     if(a.s.project.sceneId!=link.scene)a.go(Op::SceneSelect,link.scene);
     if(a.s.project.sceneId!=link.scene)return;
+    if(link.usage==Usage::Prefab){a.prefabFocus=link.object;a.openPrefab3D=true;return;}
     if(link.usage==Usage::Graph){focusGraphNode(link.object);a.revealPanel(GraphView);return;}
     if(link.usage==Usage::Spatial)a.select3D(link.object);
     else a.go(Op::Select,link.object);

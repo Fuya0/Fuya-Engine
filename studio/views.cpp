@@ -297,7 +297,7 @@ void App::views(bool game){
                 pad.left=held(ImGuiKey_LeftArrow,ImGuiKey_A);pad.right=held(ImGuiKey_RightArrow,ImGuiKey_D);
                 pad.up=held(ImGuiKey_UpArrow,ImGuiKey_W);pad.down=held(ImGuiKey_DownArrow,ImGuiKey_S);
                 pad.action=held(ImGuiKey_Space,ImGuiKey_Enter);
-                pad.attack=ui::IsKeyDown(ImGuiKey_J);pad.dodge=ui::IsKeyDown(ImGuiKey_K);pad.sprint=io.KeyShift;
+                pad.attack=ui::IsKeyDown(ImGuiKey_J);pad.dodge=ui::IsKeyDown(ImGuiKey_K);pad.sprint=io.KeyShift;pad.walk=ui::IsKeyDown(ImGuiKey_V);
                 pad.leftCam=ui::IsKeyDown(ImGuiKey_Q);pad.rightCam=ui::IsKeyDown(ImGuiKey_E);pad.interact=ui::IsKeyDown(ImGuiKey_F);
                 pad.atlas=ui::IsKeyDown(ImGuiKey_M);pad.gear=ui::IsKeyDown(ImGuiKey_I);pad.choice=ui::IsKeyDown(ImGuiKey_G);
                 pad.storm=ui::IsKeyDown(ImGuiKey_1);pad.ward=ui::IsKeyDown(ImGuiKey_2);
@@ -432,9 +432,10 @@ void App::views(bool game){
                 if(initial.space.camera.follow)for(auto& o:p.space.objects)if(o.visible&&o.role==Role3D::Player){
                     initial.space.camera.target=initial.space.camera.target+o.pos;break;
                 }
+                if(initial.space.frontier.enabled)previewRegion(initial.space,initial.space.camera.target);
             }
             for(auto& e:p.entities)if(e.launcher)initial.anchor={e.x,e.y};
-            stage.draw(c,p,&initial,.25f,debugPhysics);
+            stage.draw(c,p,&initial,.25f,debugPhysics,true);
         } else if(preview||record||previewAt>0){
             Project animated;
             animated.width=p.width;animated.height=p.height;

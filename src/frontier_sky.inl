@@ -123,6 +123,7 @@ float4 grove(Pixel p,float3 n,float3 v,float dist,int mat){
         base=lerp(base,float3(.347,.62,.302),moss*.52);
         glow+=base*p.params.x;
     }
+    [branch] if(transport.x>.5)ambient=probeLighting(pos,n,ambient);
     float3 color=base*(ambient+light*sunLight.w*nl*.676*shadows)+glow;
     float3 result=saturate(color);
     if(ATMOSPHERE)result=lerp(aerialPerspective(result,pos,-v,dist),vapor(),.79*p.params.w);
@@ -130,6 +131,7 @@ float4 grove(Pixel p,float3 n,float3 v,float dist,int mat){
         float fog=1.-exp2(-max(0.,dist-rightRay.w)*.017);
         result=lerp(result,vapor(),lerp(fog,.86,p.params.w));
     }
+    [branch] if(fogGrid.z>0)result=fogLighting(result,pos);
     return float4(result,1);
 }
 float4 shallows(Pixel p):SV_TARGET {
@@ -159,6 +161,8 @@ float4 shallows(Pixel p):SV_TARGET {
     color=lerp(color,float3(.853,1.,.952),saturate(foam*.84)*weight);
     color*=.66+.34*visibility(p.world,n,1.);
     float fog=1.-exp2(-max(0.,dist-rightRay.w)*.0086);
-    return float4(lerp(color,vapor(),fog),1);
+    color=lerp(color,vapor(),fog);
+    [branch] if(fogGrid.z>0)color=fogLighting(color,p.world);
+    return float4(color,1);
 }
 )sh"

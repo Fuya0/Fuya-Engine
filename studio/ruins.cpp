@@ -1,6 +1,7 @@
 #include "session.hpp"
 #include "surface_tiles.hpp"
 #include "fuya/gltf.hpp"
+#include "fuya/prefab3d.hpp"
 #include <array>
 #include <cmath>
 
@@ -159,23 +160,24 @@ struct Valley {
 };
 #include "highlands.inl"
 #include "dawn.inl"
+#include "wilds.inl"
 #include "frontier.inl"
 }
 
-bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn,bool frontier,bool horizon,bool tides){
+bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn,bool frontier,bool horizon,bool tides,bool wilds){
     if(fs::exists(path))return say(L"项目已存在，请选择其他名称",true);
     Project p;p.title=blank?utf8(path.stem().wstring()):"风塔遗迹";p.sceneName=blank?"冒险场景":"序章";
-    p.assets.push_back({"ranger.glb",Kind::Mesh,heroGlb(false)});
+    p.assets.push_back({"ranger.glb",Kind::Mesh,wilds?travellerGlb():heroGlb(false)});
     p.assets.push_back({"guardian.glb",Kind::Mesh,heroGlb(true)});
     int index=0;
     for(auto* sound:{"slash.wav","impact.wav","hurt.wav","dash.wav","shatter.wav","crystal.wav","portal.wav","jump.wav"})
         p.assets.push_back({sound,Kind::Audio,foley(index++)});
-    if(highlands||dawn||frontier||horizon||tides){
+    if(highlands||dawn||frontier||horizon||tides||wilds){
         p.title="长风谷";
         p.assets.push_back({"spruce.obj",Kind::Mesh,mountainMesh(true)});
         p.assets.push_back({"crag.obj",Kind::Mesh,mountainMesh(false)});
         for(int k=0;k<7;++k)p.assets.push_back({mapNames[k],Kind::Image,tile(k)});
-        if(frontier||horizon||tides)frontierGame(p,horizon||tides,tides);
+        if(frontier||horizon||tides||wilds)frontierGame(p,horizon||tides||wilds,tides||wilds,wilds);
         else if(dawn)dawnGame(p);
         else{
         Highlands(p,1).card(1);

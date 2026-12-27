@@ -42,6 +42,10 @@ struct Route {
             if(distance(here,outer[detour])<12){++detour;lastLeg=-1;}
             if(detour<4)goal=outer[detour];
         }
+        if(w.space.terrain.endless&&leg==0&&here.z< -48.f){
+            // Follow the southern approach through streaming boundaries.
+            pad.up=true;pad.walk=frame<111;pad.sprint=frame>=140;return pad;
+        }
         int enemy=0;
         for(auto& a:f.actors)if(a.id!=f.player&&a.hp){
             auto& foe=*w.space.find(a.id);

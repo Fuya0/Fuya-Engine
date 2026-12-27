@@ -313,7 +313,7 @@ struct Pad {
     float mx{}, my{};
     bool attack{}, dodge{}, sprint{}, leftCam{}, rightCam{}, interact{};
     float lookX{},lookY{};
-    bool choice{},storm{},ward{},gear{},save{},load{},resume{},atlas{};
+    bool choice{},storm{},ward{},gear{},save{},load{},resume{},atlas{},walk{};
 };
 enum class Phase { Playing, Won, Lost };
 struct ScriptMessage {
@@ -321,6 +321,7 @@ struct ScriptMessage {
     std::string text;
 };
 struct Actor {
+    MotionPlayback matcher;
     int id{},hp{},maxHp{},chain{},target{},nextCorner{};
     float yaw{},hit{},cooldown{},invulnerable{},swing{},stun{},lost{},death{},repath{},dash{},dashDelay{},alert{};
     bool struck{},awake{};

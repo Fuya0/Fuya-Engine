@@ -14,6 +14,7 @@
 #include <map>
 #include <numbers>
 #include <queue>
+#include <stdexcept>
 
 namespace fuya::studio {
 namespace {
@@ -249,11 +250,13 @@ struct Dynamics::Impl final : rp::EventListener {
         auto it=bodies.find(id);
         return it==bodies.end()?nullptr:&it->second;
     }
+#include "wild_physics.inl"
     bool landscape(const Terrain& t){
         if(!t.n&&t.heights.empty()&&t.paint.empty())return true;
         if(!t.valid())return false;
         for(float y:t.heights)if(!std::isfinite(y)||std::abs(y)>120)return false;
         terrain=t;
+        if(t.endless)return t.step()>=1;
         std::vector<rp::Message> messages;
         auto* field=common.createHeightField(t.n,t.n,t.heights.data(),
                        rp::HeightField::HeightDataType::HEIGHT_FLOAT_TYPE,messages);
@@ -335,7 +338,7 @@ struct Dynamics::Impl final : rp::EventListener {
     }
     void settle(Body& b){
         auto p=position(b.rb->getTransform().getPosition());
-        if(terrain.valid()&&std::max(std::abs(p.x),std::abs(p.z))<=terrain.span*.5f){
+        if(terrain.valid()&&(terrain.endless||std::max(std::abs(p.x),std::abs(p.z))<=terrain.span*.5f)){
             auto n=terrainNormal(terrain,p);
             if(n.y>=walkable&&std::abs(p.y-b.halfHeight-terrain.height(p.x,p.z))<.06f){
                 b.standing=true;b.grace=.09f;b.normal=n;
@@ -389,6 +392,7 @@ struct Dynamics::Impl final : rp::EventListener {
         b.normal={};b.support={};b.jump=0;
     }
     void advance(float dt){
+        prepareTiles();
         clock+=dt;
         for(auto& [id,b]:bodies)if(b.active){
             if(actor(b.role))motor(b,dt);
@@ -419,6 +423,7 @@ bool Dynamics::build(const Space& m,std::string& error){
     for(size_t i=0;i<m.objects.size();++i){
         if(!scene->add(m.objects[i],i)){error="无效的 3D 碰撞体或重复编号 "+m.objects[i].name;return false;}
     }
+    scene->prepareTiles();
     for(auto& [id,b]:scene->bodies)if(actor(b.role))scene->settle(b);
     // Avoid a full navigation bake on the first frame an enemy wakes up.
     if(m.frontier.enabled&&m.terrain.valid()){
@@ -456,7 +461,7 @@ void Dynamics::enable(int id,bool enabled){
     b->rb->setIsActive(enabled);
     if(b->obstacle>=0){
         impl_->boxes[b->obstacle].active=enabled;
-        if(ground(b->role)||b->role==Role::Wall){impl_->grids.clear();impl_->surfaces.clear();}
+        if(ground(b->role)||b->role==Role::Wall){impl_->grids.clear();impl_->surfaces.clear();impl_->localRoutes.clear();}
     }
 }
 void Dynamics::step(Space& m,float dt){
@@ -512,6 +517,11 @@ V3 Dynamics::camera(V3 target,V3 desired,float radius)const{
 std::vector<V3> Dynamics::path(V3 start,V3 goal,float radius)const{
     if(!impl_||!std::isfinite(radius))return {};
     int key=int(std::ceil(std::clamp(radius,.05f,5.f)*20));
+    if(impl_->terrain.endless){
+        if(!finite(start)||!finite(goal))return {};
+        if(std::max({std::abs(start.x),std::abs(start.z),std::abs(goal.x),std::abs(goal.z)})>impl_->terrain.span*.5f-6)
+            return impl_->wildPath(start,goal,key);
+    }
     if(impl_->terrain.valid())return impl_->surface(key).path(impl_->terrain,start,goal);
     auto& grids=impl_->grids;
     if(!grids.contains(key)&&grids.size()>=4)grids.erase(grids.begin());

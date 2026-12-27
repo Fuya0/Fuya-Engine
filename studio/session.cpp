@@ -266,9 +266,9 @@ bool Session::removeResource(std::size_t i) {
     auto linked=[&](const Scene& scene){
         const auto& terrain=scene.space.terrain;
         if(terrain.grass==name||terrain.rock==name||scene.space.frontier.canopy==name)return true;
-        for(auto& o:scene.space.objects)for(auto& track:o.tracks)for(auto& event:track.events)
+        for(auto* list:{&scene.space.objects,&scene.space.prototypes})for(auto& o:*list)for(auto& track:o.tracks)for(auto& event:track.events)
             if(event.sound==name)return true;
-        for(auto& o:scene.space.objects)
+        for(auto* list:{&scene.space.objects,&scene.space.prototypes})for(auto& o:*list)
             if(o.mesh==name||o.body.source==name||o.albedoMap==name||o.normalMap==name||o.aoMap==name||
                o.metalRoughMap==name||o.emissiveMap==name)return true;
         for(auto& sound:graphSounds(scene.graph))if(sound==name)return true;

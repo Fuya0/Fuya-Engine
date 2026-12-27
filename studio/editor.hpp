@@ -27,7 +27,7 @@ enum class Op {
     RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next,
     Tab,SceneSelect,AddScene,SceneRename,SceneCopy,Entry,SceneRemove,Destination,PlayHere,Camera,
     MakePrefab,PlacePrefab,SyncPrefab,RevertPrefab,Detach,RemovePrefab,MotionType,Preview,Rewind,Seek,Classic,KeyValue,Reactor,
-    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay,NewSpace,Island,Ruins,EmptyQuest,Highlands,Dawn,FrontierGame,HorizonGame,TidesGame
+    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay,NewSpace,Island,Ruins,EmptyQuest,Highlands,Dawn,FrontierGame,HorizonGame,TidesGame,WildsGame
 };
 enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Amount, Period, Title, Goal, Lives, Back, Zoom, CenterX, CenterY};
 enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Overlay, ResetScore, Stars, Hud, Follow, Cinematic};
@@ -88,9 +88,13 @@ struct App {
     std::shared_ptr<const std::vector<Object3D>> cachedFoliage;
     Frontier foliageConfig;
     Terrain foliageField;
-    int foliageTile{-1};
+    int foliageX{},foliageZ{};
     float previewPose8{-1};
-    bool showFootIK{},showBodyIK{};
+    bool showFootIK{},showBodyIK{},showMatch{};
+    bool openPrefab3D{};
+    int prefabFocus{};
+    float wildGoto[2]{};
+    void prefabWorkshop();
     TerrainView editPages;
     bool openSet{},marquee{},pathMode{},ringMode{},editPaging{};
     int editRange{};

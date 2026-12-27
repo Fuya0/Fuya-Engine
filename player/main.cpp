@@ -83,7 +83,7 @@ struct Window {
         Pad state{down('A') || down(VK_LEFT), down('D') || down(VK_RIGHT),
                   down('W') || down(VK_UP), down('S') || down(VK_DOWN),
                   down(VK_SPACE) || down(VK_RETURN), down(VK_LBUTTON), world.x, world.y};
-        state.attack=down('J');state.sprint=down(VK_SHIFT);state.dodge=down('K');
+        state.attack=down('J');state.sprint=down(VK_SHIFT);state.walk=down('V');state.dodge=down('K');
         state.leftCam=down('Q');state.rightCam=down('E');state.interact=down('F');
         state.atlas=down('M');state.gear=down('I');state.choice=down('G');state.storm=down('1');state.ward=down('2');
         state.save=down(VK_F2);state.load=down(VK_F3);state.resume=down('C');
@@ -318,6 +318,8 @@ int run(HINSTANCE instance, const Options& options) {
     Canvas canvas;
     canvas.open(window.handle, client.right, client.bottom);
     std::vector<float> surveyGpu;
+    unsigned shadowLevels{},shadowCalls{},giProbes{},fogSamples{},pageBudget{};
+    bool watchtower{},boundary{};
     unsigned changes=0,releases=0,quiet=0,payload=0;
     if(options.mist)canvas.profileGpu(true);
     Stage stage;
@@ -370,7 +372,7 @@ int run(HINSTANCE instance, const Options& options) {
                 if(window.held[vk]!=down)SendMessageW(window.handle,down?WM_KEYDOWN:WM_KEYUP,vk,0);
             };
             key(VK_LEFT,p.left);key(VK_RIGHT,p.right);key(VK_UP,p.up);key(VK_DOWN,p.down);key(VK_SPACE,p.action);key('J',p.attack);
-            key(VK_SHIFT,p.sprint);key('M',p.atlas);key('E',p.rightCam);key('Q',p.leftCam);
+            key(VK_SHIFT,p.sprint);key('V',p.walk);key('M',p.atlas);key('E',p.rightCam);key('Q',p.leftCam);
             key('F',p.interact);key('1',p.storm);key('2',p.ward);
         }
         if(options.blank3D&&frame==20)SendMessageW(window.handle,WM_KEYDOWN,VK_UP,0);
@@ -423,7 +425,7 @@ int run(HINSTANCE instance, const Options& options) {
             if(++frame==24){
                 auto& live=game.world();
                 if(live.sceneId!=2||live.score!=3||live.journal.gear!=15||live.entities.empty()||
-                   live.entities.front().text.find(live.space.terrain.span>900?"11 / 11":"7 / 7")==std::string::npos||!stage.streaming().cells)
+                   live.entities.front().text.find(live.space.terrain.endless?"13 / 13":live.space.terrain.span>900?"11 / 11":"7 / 7")==std::string::npos||!stage.streaming().cells)
                     throw std::runtime_error("Lost exploration after process exit");
                 canvas.savePng(L".codex/qa/resume11.png");complete=true;
             }
@@ -435,6 +437,14 @@ int run(HINSTANCE instance, const Options& options) {
             if(survey.frame==113)canvas.savePng(L".codex/qa/meadow11.png");
             if(live.expedition.player&&!survey.lake){
                 auto pos=live.space.find(live.expedition.player)->pos;
+                if(live.space.terrain.endless){
+                    if(!watchtower&&pos.z>=-706&&pos.z<-670){
+                        canvas.savePng(L".codex/qa/pass14.png");watchtower=true;
+                    }
+                    if(!boundary&&pos.z>=-512&&pos.z<-485){
+                        canvas.savePng(L".codex/qa/edge14.png");boundary=true;
+                    }
+                }
                 if(std::hypot(pos.x-115,pos.z+110)<35){
                     canvas.savePng(L".codex/qa/lake11.png");survey.lake=true;
                 }
@@ -519,8 +529,19 @@ int run(HINSTANCE instance, const Options& options) {
             for(auto& v:canvas.resolvedTimings())if(v.status==GpuStatus::Valid&&v.terrainPages){
                 surveyGpu.push_back(v.totalMs);changes+=v.pageUploads;releases+=v.pageReleases;
                 quiet+=!v.pageUploads;payload=std::max(payload,v.terrainBytes);
+                shadowLevels=std::max(shadowLevels,v.shadowCascades);
+                shadowCalls=std::max(shadowCalls,v.shadowDraws);
+                giProbes=std::max(giProbes,v.probeCount);
+                fogSamples=std::max(fogSamples,v.fogSteps);
+                pageBudget=std::max(pageBudget,v.terrainPages);
             }
             if(complete&&!surveyGpu.empty()){
+                if(boundary){
+                    std::fprintf(stderr,"Wilds lighting: %u cascades, %u shadow draws, %u GI probes, %u fog steps, %u peak terrain pages.\n",
+                                 shadowLevels,shadowCalls,giProbes,fogSamples,pageBudget);
+                    if(shadowLevels!=3||!shadowCalls||!giProbes||!fogSamples||!watchtower||pageBudget!=81)
+                        throw std::runtime_error("Missing live world or lighting pass");
+                }
                 std::sort(surveyGpu.begin(),surveyGpu.end());
                 auto n=surveyGpu.size();
                 std::fprintf(stderr,"Terrain GPU %ld x %ld, %zu samples, P50 %.3f ms P95 %.3f ms, peak %u bytes, %u uploads %u retired, %u stable frames.\n",

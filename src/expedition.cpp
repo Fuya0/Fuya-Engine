@@ -1,4 +1,5 @@
 #include "expedition.hpp"
+#include "fuya/gltf.hpp"
 #include "space_game.hpp"
 #include <cmath>
 
@@ -148,11 +149,11 @@ void playerStep(World& w,const Scene& scene,Dynamics& dyn,Actor& a,Object3D& her
         }
         if(!a.swing)turn(a,move,dt);
     }
-    V3 wish=move*(m.speed*(p.sprint?1.48f:1.f));
+    V3 wish=move*(m.speed*(p.sprint?1.48f:p.walk&&hero.matching.enabled?hero.matching.walkSpeed:1.f));
     if(a.swing)wish=wish*.28f+a.facing*(a.swing<.18f?1.9f:0);
     if(a.dash)wish=a.direction*14;
     if(a.stun)wish={};
-    if(m.frontier.enabled){
+    if(m.frontier.enabled&&!m.terrain.endless){
         float limit=m.terrain.span*.5f-1.5f;
         auto confine=[&](float pos,float& speed){
             if(std::abs(pos)>limit&&pos*speed>=0)speed=pos>0?-3.f:3.f;
@@ -448,6 +449,7 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
         }
         o.flash=std::clamp(a.hit*6,0.f,1.f);o.swing=a.swing;o.rotation.y=a.yaw;
         const auto v=dyn.velocity(o.id);
+        a.matcher.vx=v.x;a.matcher.vz=v.z;
         if(a.stun)animate(w,o,a,Motion3D::Hit,dt);
         else if(a.swing)animate(w,o,a,Motion3D::Attack,dt);
         else if(a.dash)animate(w,o,a,Motion3D::Dash,dt,2.f);

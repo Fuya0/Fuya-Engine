@@ -29,14 +29,44 @@ bool App::moveSet(V3 delta,float yaw,float factor,bool ground){
     }
     if(items.empty())return false;
     pivot=pivot*(1.f/float(items.size()));
-    float a=yaw*.01745329252f;
-    s.mark();
-    for(auto* o:items){
-        V3 r=(o->pos-pivot)*factor;
-        o->pos=pivot+delta+V3{r.x*std::cos(a)+r.z*std::sin(a),r.y,r.z*std::cos(a)-r.x*std::sin(a)};
-        o->rotation.y=std::remainder(o->rotation.y+yaw,360.f);o->size=o->size*factor;
-        if(ground)o->pos.y=t.height(o->pos.x,o->pos.z)+.5f*o->size.y+delta.y;
+    std::set<int> roots;
+    for(auto* item:items)if(item->prefab.instance==item->id){
+        bool full=std::none_of(m.objects.begin(),m.objects.end(),[&](auto& other){
+            return other.prefab.instance==item->id&&other.id!=object3D&&!group3D.contains(other.id);
+        });
+        if(full){
+            if(!prefab3d::validPlacement(0,item->prefab.scale*factor))return false;
+            roots.insert(item->id);
+        }
     }
+    std::map<int,float> correction;
+    std::vector<Object3D> proposed;
+    proposed.reserve(items.size());
+    for(auto* o:items){
+        auto& next=proposed.emplace_back(*o);
+        next.pos=pivot+delta+prefab3d::yawPoint(o->pos-pivot,yaw)*factor;
+        next.rotation.y=std::remainder(o->rotation.y+yaw,360.f);next.size=next.size*factor;
+        if(next.role==R::Mover)next.travel=prefab3d::yawPoint(o->travel,yaw)*factor;
+        if(!prefab3d::goodPose(next))return false;
+        if(roots.contains(next.id)){
+            next.prefab.yaw=std::remainder(next.prefab.yaw+yaw,360.f);
+            next.prefab.scale*=factor;
+        }
+        if(ground&&roots.contains(next.prefab.instance)&&next.role!=R::Light){
+            // Lift complete assemblies together, including overridden parts.
+            // Each base clears terrain without collapsing suspended elements.
+            float lift=t.height(next.pos.x,next.pos.z)+.5f*next.size.y+delta.y-next.pos.y;
+            auto [it,added]=correction.emplace(next.prefab.instance,lift);
+            if(!added)it->second=std::max(it->second,lift);
+        }
+    }
+    if(ground)for(auto& next:proposed){
+        if(roots.contains(next.prefab.instance))next.pos.y+=correction[next.prefab.instance];
+        else next.pos.y=t.height(next.pos.x,next.pos.z)+.5f*next.size.y+delta.y;
+        if(!prefab3d::goodPose(next))return false;
+    }
+    s.mark();
+    for(size_t i=0;i<items.size();++i)*items[i]=std::move(proposed[i]);
     return true;
 }
 namespace {
@@ -67,7 +97,7 @@ std::vector<StampPoint> layoutStamps(const Terrain& field,const std::vector<V3>&
         }
         float offset=spread*std::sin((i+2)*153.73f);
         q.x+=offset*std::cos(a);q.z-=offset*std::sin(a);
-        if(std::max(std::abs(q.x),std::abs(q.z))>field.span*.5f)continue;
+        if(std::max(std::abs(q.x),std::abs(q.z))>(field.endless?1.e6f:field.span*.5f))continue;
         q.y=field.height(q.x,q.z);points.push_back({q,a*57.29578f});
     }
     return points;
@@ -75,9 +105,29 @@ std::vector<StampPoint> layoutStamps(const Terrain& field,const std::vector<V3>&
 }
 bool App::scatterPath(int count,float spread,bool tangent,bool circle){
     auto& m=s.project.space;auto* source=m.find(object3D);
-    if(s.running||!source||source->role!=R::Decor)return false;
+    if(s.running||!source||(!source->prefab.instance&&source->role!=R::Decor))return false;
     auto points=layoutStamps(m.terrain,routeNodes,count,spread,circle);
     if(points.empty()||m.objects.size()+points.size()>1024)return false;
+    if(source->prefab.instance){
+        auto* pivot=m.find(source->prefab.instance);
+        if(!pivot)return false;
+        auto link=pivot->prefab;
+        Space result;result.objects=m.objects;result.prototypes=m.prototypes;
+        int firstStamp=0;
+        float raise=prefab3d::footOffset(m,link.model)*link.scale;
+        for(auto& pt:points){
+            auto pos=pt.pos;pos.y+=raise;
+            float yaw=tangent?std::remainder(pt.yaw+link.yaw,360.f):link.yaw;
+            int placed=prefab3d::place(result,link.model,pos,yaw,link.scale);
+            if(!placed)return false;
+            if(!firstStamp)firstStamp=placed;
+        }
+        if(!validPrefabs(result))return false;
+        s.mark();m.objects=std::move(result.objects);
+        select3D(firstStamp);
+        for(auto& item:m.objects)if(item.id>=firstStamp)group3D.insert(item.id);
+        return true;
+    }
     auto stamp=*source;
     int id=m.nextId();
     if(id>INT_MAX-int(points.size()))return false;
@@ -104,6 +154,16 @@ void App::planWorld(){
     if(!ui::BeginPopupModal(name,&openSet,ImGuiWindowFlags_NoDocking))return;
     if(ui::IsKeyPressed(ImGuiKey_Escape)||!openSet){openSet=false;ui::CloseCurrentPopup();ui::EndPopup();return;}
     static float zoom=1,cx=0,cz=0;
+    static fs::path layoutDocument;
+    static int layoutScene{};
+    static bool endless{};
+    auto actor=std::find_if(m.objects.begin(),m.objects.end(),[](auto& item){return item.visible&&item.role==R::Player;});
+    bool changedLayout=layoutDocument!=s.document||layoutScene!=s.project.sceneId||endless!=t.endless;
+    if(changedLayout){
+        if(layoutScene&&visible){marquee=pathMode=ringMode=false;routeNodes.clear();}
+        layoutDocument=s.document;layoutScene=s.project.sceneId;endless=t.endless;
+        zoom=endless?2.f:1.f;cx=endless?orbit.target.x:0;cz=endless?orbit.target.z:0;
+    }
     static int count=16;
     static float spread=0,yaw=0,factor=1,xyz[3]{};
     static bool tangent=true,ground=true,showDecor=true,showPageGrid=true;
@@ -112,9 +172,13 @@ void App::planWorld(){
     auto area=ui::GetContentRegionAvail();
     float side=std::max(100.f,std::min(area.x-322*scale,area.y-72*scale));
     ui::BeginGroup();
-    ui::TextColored({.38f,.88f,.77f,1},"地貌总览    %.0f m     %.1fx",t.span,zoom);
-    ui::SameLine();if(ui::SmallButton("全图")){zoom=1;cx=cz=0;}
-    ui::SameLine();if(ui::SmallButton("聚焦")){zoom=8;cx=orbit.target.x;cz=orbit.target.z;}
+    if(endless)ui::TextColored({.38f,.88f,.77f,1},"连续地貌   %.0f m",t.span/zoom);
+    else ui::TextColored({.38f,.88f,.77f,1},"地貌总览    %.0f m     %.1fx",t.span,zoom);
+    ui::SameLine();if(ui::SmallButton(endless?"核心区":"全图")){zoom=1;cx=cz=0;}
+    ui::SameLine();if(ui::SmallButton(endless?"视口":"聚焦")){zoom=8;cx=orbit.target.x;cz=orbit.target.z;}
+    if(endless&&actor!=m.objects.end()){
+        ui::SameLine();if(ui::SmallButton("角色")){zoom=8;cx=actor->pos.x;cz=actor->pos.z;}
+    }
     ui::SameLine();ui::Checkbox("装饰",&showDecor);ui::SameLine();ui::Checkbox("分页",&showPageGrid);
     ImVec2 corner=ui::GetCursorScreenPos(),end={corner.x+side,corner.y+side};
     auto* draw=ui::GetWindowDrawList();
@@ -123,42 +187,67 @@ void App::planWorld(){
     auto mousePos=io.MousePos;
     float mx=(mousePos.x-corner.x)/side-.5f,mz=.5f-(mousePos.y-corner.y)/side;
     if(hover&&io.MouseWheel){
-        float before=t.span/zoom;zoom=std::clamp(zoom*std::pow(1.32f,io.MouseWheel),1.f,24.f);
+        float before=t.span/zoom;zoom=std::clamp(zoom*std::pow(1.32f,io.MouseWheel),endless?.25f:1.f,24.f);
         cx+=mx*(before-t.span/zoom);cz+=mz*(before-t.span/zoom);
     }
-    float width=t.span/zoom,k=side/width,limit=.5f*(t.span-width);
+    float width=t.span/zoom,k=side/width,limit=(endless?1.e6f:t.span*.5f)-.5f*width;
     if(ui::IsItemActive()&&ui::IsMouseDragging(2)){cx-=io.MouseDelta.x/k;cz+=io.MouseDelta.y/k;}
     cx=std::clamp(cx,-limit,limit);cz=std::clamp(cz,-limit,limit);
     auto screen=[&](float x,float z){return ImVec2{corner.x+.5f*side+(x-cx)*k,corner.y+.5f*side-(z-cz)*k};};
     float wx=cx+mx*width,wz=cz+mz*width;
     draw->PushClipRect(corner,end,true);
     constexpr int bins=156;
-    std::array<ImU32,bins+1> last{},row{};
-    float step=width/bins;
-    for(int j=0;j<=bins;++j){
-        float z=cz+.5f*width-step*j;
-        for(int i=0;i<=bins;++i){
-            float x=cx-.5f*width+step*i,h=t.height(x,z);
-            float slope=(h-t.height(x+step,z-step))/step;
-            float sun=std::clamp(.52f+slope*.5f,.05f,1.f);
-            float l=std::clamp(h/48.f,0.f,1.f);
-            int ix=std::clamp(int((x+t.span*.5f)/t.step()+.5f),0,t.n-1);
-            int iz=std::clamp(int((z+t.span*.5f)/t.step()+.5f),0,t.n-1);
-            bool trail=t.paint[iz*t.n+ix]>140;
-            row[i]=h<0&&m.frontier.lake?IM_COL32(19,int(107+13*std::max(-2.f,h)),151,255):
-                trail?IM_COL32(218,186,115,255):IM_COL32(int(13+45*sun+101*l),int(48+89*sun+44*l),int(53+42*sun+64*l),255);
+    // The modal freezes terrain edits. Rebuild its relief on entry, pan or
+    // zoom, not on every frame while selecting objects or sketching a path.
+    static std::array<std::array<ImU32,bins+1>,bins+1> colorsMap;
+    static V3 sampled{};
+    const V3 region{cx,width,cz};
+    if(!visible||changedLayout||sampled!=region||!endless){
+        sampled=region;
+        float step=width/bins;
+        std::array<float,bins+2> row{},below{};
+        auto heights=[&](auto& line,int j){
+            float z=cz+.5f*width-step*j;
+            for(int i=0;i<=bins+1;++i)line[i]=t.height(cx-.5f*width+step*i,z);
+        };
+        heights(row,0);
+        for(int j=0;j<=bins;++j){
+            heights(below,j+1);
+            float z=cz+.5f*width-step*j;
+            int iz=int(std::floor((z+t.span*.5f)/t.step()+.5f));
+            for(int i=0;i<=bins;++i){
+                float x=cx-.5f*width+step*i,h=row[i];
+                float slope=(h-below[i+1])/step;
+                float sun=std::clamp(.52f+slope*.5f,.05f,1.f);
+                float l=std::clamp(h/48.f,0.f,1.f);
+                int ix=int(std::floor((x+t.span*.5f)/t.step()+.5f));
+                bool trail=t.trail(ix,iz)>140;
+                colorsMap[j][i]=h<0&&m.frontier.lake?IM_COL32(19,int(107+13*std::max(-2.f,h)),151,255):
+                    trail?IM_COL32(218,186,115,255):IM_COL32(int(13+45*sun+101*l),int(48+89*sun+44*l),int(53+42*sun+64*l),255);
+            }
+            row=below;
         }
-        if(j)for(int i=0;i<bins;++i){
-            auto a=ImVec2{corner.x+side*i/bins,corner.y+side*(j-1)/bins};
-            auto b=ImVec2{corner.x+side*(i+1)/bins,corner.y+side*j/bins};
-            draw->AddRectFilledMultiColor(a,b,last[i],last[i+1],row[i+1],row[i]);
-        }
-        last=row;
     }
-    if(showPageGrid)for(int i=0;i<t.n;i+=32){
-        float x=i*t.step()-.5f*t.span;
-        draw->AddLine(screen(x,-t.span),screen(x,t.span),IM_COL32(178,246,255,65));
-        draw->AddLine(screen(-t.span,x),screen(t.span,x),IM_COL32(178,246,255,65));
+    for(int j=0;j<bins;++j)for(int i=0;i<bins;++i){
+        auto a=ImVec2{corner.x+side*i/bins,corner.y+side*j/bins};
+        auto b=ImVec2{corner.x+side*(i+1)/bins,corner.y+side*(j+1)/bins};
+        draw->AddRectFilledMultiColor(a,b,colorsMap[j][i],colorsMap[j][i+1],colorsMap[j+1][i+1],colorsMap[j+1][i]);
+    }
+    if(showPageGrid){
+        // Terrain page (0,0) starts at the southwest corner of the original
+        // field. Negative page numbers use the same lattice on either axis.
+        float pitch=32*t.step();
+        auto drawPageLines=[&](float center,bool vertical){
+            int lo=int(std::ceil((center-.5f*width+.5f*t.span)/pitch));
+            int hi=int(std::floor((center+.5f*width+.5f*t.span)/pitch));
+            for(int i=lo;i<=hi;++i){
+                float p=i*pitch-.5f*t.span;
+                if(vertical)draw->AddLine(screen(p,cz-.5f*width),screen(p,cz+.5f*width),IM_COL32(178,246,255,65));
+                else draw->AddLine(screen(cx-.5f*width,p),screen(cx+.5f*width,p),IM_COL32(178,246,255,65));
+            }
+        };
+        drawPageLines(cx,true);drawPageLines(cz,false);
+        if(endless)draw->AddRect(screen(-.5f*t.span,.5f*t.span),screen(.5f*t.span,-.5f*t.span),IM_COL32(233,196,101,152));
     }
     std::vector<std::pair<ImVec2,ImVec2>> labels;
     int closest=0;float distance=10*scale;
@@ -235,7 +324,18 @@ void App::planWorld(){
     ui::BeginChild("##layout_inspector",{0,0});
     ui::TextColored({.37f,.84f,.98f,1},"场景对象   %zu / 1024      已选 %zu",m.objects.size(),group3D.size());
     ui::SameLine();if(ui::Button("返回场景"))openSet=false;
-    if(auto* active=m.find(object3D))ui::Text("%s    #%d",active->name.c_str(),active->id);
+    if(endless){
+        float location[2]={cx,cz};
+        ui::SetNextItemWidth(-1);
+        if(ui::DragFloat2("##layoutCentre",location,1.f,-limit,limit,"%.1f m",ImGuiSliderFlags_AlwaysClamp)){
+            cx=location[0];cz=location[1];
+        }
+        ui::SetItemTooltip("地图中心 X、Z    中键平移或 Ctrl 点击输入坐标");
+    }
+    if(auto* active=m.find(object3D)){
+        ui::Text("%s    #%d",active->name.c_str(),active->id);
+        if(endless&&ui::SmallButton("居中所选对象")){cx=active->pos.x;cz=active->pos.z;zoom=8;}
+    }
     if(ui::CollapsingHeader("选择与变换",ImGuiTreeNodeFlags_DefaultOpen)){
         ui::BeginDisabled(!object3D);
         if(ui::Button("同类同名")){
@@ -261,11 +361,12 @@ void App::planWorld(){
         ui::SliderInt("数量",&count,2,256);ui::DragFloat("随机偏移",&spread,.1f,0,100);
         ui::Checkbox("沿切线旋转",&tangent);
         auto* src=m.find(object3D);
-        if(!src||src->role!=R::Decor)ui::TextDisabled("先选一个装饰物作为样本");
-        else if(stamps.size()+m.objects.size()>1024)ui::TextDisabled("超过 1024 个对象的场景上限");
+        size_t countPerStamp=src&&src->prefab.instance?prefab3d::members(m,src->id).size():1;
+        if(!src||(!src->prefab.instance&&src->role!=R::Decor))ui::TextDisabled("先选择装饰物或预制体成员");
+        else if(stamps.size()*countPerStamp+m.objects.size()>1024)ui::TextDisabled("超过 1024 个对象的场景上限");
         else{
             ui::SameLine();ui::BeginDisabled(stamps.empty()||!pathMode);
-            if(ui::Button(std::format("放置 {} 个",stamps.size()).c_str())&&scatterPath(count,spread,tangent,ringMode)){
+            if(ui::Button(std::format("放置 {} {}",stamps.size(),src->prefab.instance?"组":"个").c_str())&&scatterPath(count,spread,tangent,ringMode)){
                 pathMode=false;routeNodes.clear();
             }
             ui::EndDisabled();

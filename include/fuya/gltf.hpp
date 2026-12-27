@@ -96,6 +96,29 @@ void sampleGltf(const GltfModel&,std::string_view clip,float seconds,std::vector
 void gltfSkin(const GltfModel&,std::vector<GltfSkinVertex>&);
 bool gltfPalette(const GltfModel&,const GltfBlend&,std::vector<GltfBone>&);
 void sampleGltf(const GltfModel&,const GltfBlend&,std::vector<GltfVertex>&);
+// Motion features use actor-local coordinates normalized by stature. The three
+// look-ahead samples encode lateral/forward travel and a facing angle.
+struct MotionFrame {
+    std::array<V3,4> pose{}; // L/R ankles and knees, relative to hips
+    std::array<V3,2> velocity{};
+    std::array<V3,3> path{};
+};
+struct MotionTake {
+    std::string name;
+    Motion3D motion{};
+    float duration{},speed{},yawRate{};
+    std::vector<MotionFrame> frames;
+};
+struct MotionBank {
+    std::array<MotionTake,6> takes;
+    unsigned frames{};
+};
+struct World;
+std::shared_ptr<const MotionBank> sampleMotionBank(const GltfModel&,const Object3D&);
+void prepareMotion(World&,const Project&);
+bool advanceMatching(Object3D&,MotionPlayback&,Motion3D requested,float dt,
+                     float& fadeTime,float& previousRate,float& eventFrom,float& eventTo);
+std::string travellerGlb();
 std::string heroGlb(bool enemy);
 std::string bossGlb();
 std::string mentorGlb();

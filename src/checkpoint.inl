@@ -12,6 +12,12 @@ unsigned levelStamp(const Project& p,const Scene& s){
     for(auto& q:s.story.nodes)key<<' '<<q.id<<' '<<int(q.trigger)<<' '<<q.count<<' '<<int(q.prize)<<' '<<q.next<<' '<<q.alt;
     for(auto& o:s.space.objects)key<<' '<<o.id<<' '<<int(o.role)<<' '<<o.health<<' '<<o.pos.x<<' '<<o.pos.y<<' '<<o.pos.z;
     const auto& t=s.space.terrain;
+    if(t.endless){
+        if(t.patches.data)for(auto& [cell,v]:*t.patches.data)if(v.raised)
+            key<<" grade "<<cell.first<<' '<<cell.second<<' '<<v.height;
+        key<<" wild1 "<<t.wildSeed<<' '<<t.relief<<' '<<t.trailWidth;
+        for(auto pnt:t.trailPins)key<<' '<<pnt.x<<' '<<pnt.y<<' '<<pnt.z;
+    }
     if(s.space.frontier.enabled){
         // Frontier heights round-trip bitwise in the project. Hash the raw
         // samples instead of formatting a large grid during every autosave.
@@ -161,7 +167,7 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
         for(auto& o:w.space.objects)if(stored(o.role)){
             int id{};
             if(!(in>>id>>o.visible>>o.pos.x>>o.pos.y>>o.pos.z>>o.rotation.y)||id!=o.id||
-                !(std::abs(o.pos.x)<1e5f&&std::abs(o.pos.y)<1e5f&&std::abs(o.pos.z)<1e5f&&std::abs(o.rotation.y)<1e7f))return false;
+                !(std::abs(o.pos.x)<(w.space.terrain.endless?1e8f:1e5f)&&std::abs(o.pos.y)<1e5f&&std::abs(o.pos.z)<(w.space.terrain.endless?1e8f:1e5f)&&std::abs(o.rotation.y)<1e7f))return false;
             if(o.id==f.player&&(!o.visible||o.pos.y<=w.space.fall))return false;
         }
         // Snap defeated actors to the end of their death animation. Saves

@@ -603,6 +603,7 @@ void parse(const cgltf_data& d,GltfModel& model){
     model.extent=size*data.scale;
 }
 }
+#include "motion_match.inl"
 void bindRetarget(GltfBlend& state,const Object3D& actor,const Project& project){
     state.actor=&actor;state.donor=nullptr;
     auto& key=actor.body.source;

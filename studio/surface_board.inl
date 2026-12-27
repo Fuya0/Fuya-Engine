@@ -323,7 +323,7 @@ struct Board {
                 ui::Separator();
                 if(ui::MenuItem("删除当前图", "Ctrl+Z 撤销")){
                     s.mark();
-                    for(auto& obj:space.objects){
+                    for(auto* records:{&space.objects,&space.prototypes})for(auto& obj:*records){
                         if(obj.liveSurface==unsigned(page+1))obj.liveSurface=0;
                         else if(obj.liveSurface>unsigned(page+1))--obj.liveSurface;
                     }

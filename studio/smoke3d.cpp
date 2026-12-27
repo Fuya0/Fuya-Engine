@@ -267,7 +267,40 @@ void App::smokeHighlands(const fs::path& dir){
     go(Op::Stop);go(Op::Export);
     check(!s.exported.empty()&&fs::exists(s.exported),"export Tides");
     fs::copy_file(s.exported,dir/"Tides.exe",fs::copy_options::overwrite_existing);
-    select3D(id);revealPanel(Materials);draw(5);library.expandSurface=true;draw(9);paint(dir/"nodes13.png");
+    select3D(id);revealPanel(Materials);draw(5);paint(dir/"nodes13.png");
+    auto mountain=root/"Wilds"/"Wilds.fuya";
+    check(s.ruins(mountain,false,true,false,false,false,false,true)&&s.open(mountain),"create Wilds");
+    defaults();setup=0;selectedLayout=0;messages.clear();select3D(0);resetOrbit();draw(5);
+    auto& wild=s.project.space;
+    check(wild.terrain.endless&&wild.lighting.enabled&&wild.find(1)->matching.enabled&&!wild.prototypes.empty(),"Wilds systems");
+    check(recallView(0),"daybreak view");revealPanel(Properties);draw(10);paint(dir/"world14.png");
+    check(editPages&&editPages->size()==81,"outside the coast");
+    {
+        auto& land=wild.terrain;
+        auto before=land.height(0,-896);
+        sculpt=true;brush=0;brushSize=9;brushRate=12;sculptStroke=false;
+        check(brushTerrain({0,before,-896},.06f,false)&&land.height(0,-896)>before&&land.patches.size(),"external brush");
+        brush=4;check(brushTerrain({16,before,-896},.06f,false)&&land.trail(132,-96)>0,"external road");
+        brush=6;check(brushTerrain({24,before,-896},.06f,false)&&land.patches.find(134,-96)&&land.patches.find(134,-96)->flora>=16,"external grove");
+        draw(3);s.undo();sculptStroke=sculpt=false;
+        check(!land.patches.size()&&land.height(0,-896)==before,"undo exterior stroke");
+    }
+    auto guide=std::find_if(wild.objects.begin(),wild.objects.end(),[](auto& o){return o.name=="潮阶 · 引航晶";});
+    check(guide!=wild.objects.end()&&guide->prefab.instance,"linked instance");
+    int guideId=guide->id;
+    select3D(guideId);openPrefab3D=true;draw(7);paint(dir/"prefab14.png");openPrefab3D=false;draw(3);
+    select3D(1);auto* hiker=wild.find(1);
+    orbit.target=hiker->pos;orbit.pitch=8;orbit.yaw=hiker->rotation.y-151;orbit.distance=hiker->size.y*1.87f;
+    showMatch=true;showFootIK=showBodyIK=false;revealPanel(Timeline);draw(18);paint(dir/"match14.png");showMatch=false;
+    select3D(0);recallView(2);draw(8);paint(dir/"ridge14.png");recallView(0);
+    go(Op::PlayHere);draw(6);pad={};pad.interact=true;tick();pad={};tick();
+    for(int i=0;i<190;++i){pad.up=true;pad.walk=i<52;pad.sprint=i>=98;tick();if(i%12==0)draw(1);}
+    pad={};revealPanel(Monitor);draw(18);paint(dir/"profile14.png");
+    check(s.running&&s.game.world().journal.node==2&&stage.streaming().terrainBytes,"Wilds game");
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export Wilds");
+    fs::copy_file(s.exported,dir/"Wilds.exe",fs::copy_options::overwrite_existing);
+    select3D(guideId);revealPanel(Materials);draw(5);library.expandSurface=true;draw(9);paint(dir/"nodes14.png");
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }

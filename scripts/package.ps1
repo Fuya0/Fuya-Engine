@@ -1,7 +1,7 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-$bin=Join-Path $root '.codex\bin-1.3'
-$out=Join-Path $root '.codex\artifacts\1.3.0'
+$bin=Join-Path $root '.codex\bin-1.4'
+$out=Join-Path $root '.codex\artifacts\1.4.0'
 [void][IO.Directory]::CreateDirectory($out)
 & (Join-Path $PSScriptRoot 'build.ps1')
 & (Join-Path $PSScriptRoot 'smoke.ps1')
@@ -11,8 +11,8 @@ $version=(Get-Item -LiteralPath $files[0]).VersionInfo.ProductVersion -replace '
 $name="Fuya-Engine-$version-win64.zip"
 $zip=Join-Path $out $name
 Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
-$sample=Join-Path $out 'Tides.exe'
-Copy-Item -LiteralPath (Join-Path $root '.codex\qa\Tides.exe') -Destination $sample -Force
+$sample=Join-Path $out 'Wilds.exe'
+Copy-Item -LiteralPath (Join-Path $root '.codex\qa\Wilds.exe') -Destination $sample -Force
 $checks=foreach($artifact in @($zip,$sample)){
     $sha=(Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
     "$sha  $(Split-Path -Leaf $artifact)"

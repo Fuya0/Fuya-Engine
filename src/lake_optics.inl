@@ -105,6 +105,8 @@ float4 livingWater(Pixel p):SV_TARGET{
     water*=.758+.242*shadow;
     water+=tint*shadow*spark;
     water=lerp(water,palette(float3(.846,1,.97),float3(1,.857,.696),float3(.352,.766,.937)),foam);
-    return float4(aerialPerspective(saturate(water),p.world,-v,dist),1);
+    water=aerialPerspective(saturate(water),p.world,-v,dist);
+    [branch] if(fogGrid.z>0)water=fogLighting(water,p.world);
+    return float4(water,1);
 }
 )sh"
