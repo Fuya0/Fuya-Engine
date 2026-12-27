@@ -7,7 +7,7 @@ bool hitTerrain(const Terrain& t,V3 eye,V3 ray,V3& hit){
     if(!t.valid())return false;
     float delta=std::clamp(t.step()*.35f,.05f,1.f);
     float last=0;
-    for(float f=delta;f<1100;f+=delta){
+    for(float f=delta;f<std::max(1100.f,t.span*2.5f);f+=delta){
         V3 p=eye+ray*f;
         if(std::abs(p.x)>t.span*.5f||std::abs(p.z)>t.span*.5f)continue;
         if(p.y>t.height(p.x,p.z)){last=f;continue;}

@@ -1524,7 +1524,7 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     const Vec2 half{p.width*.5f,p.height*.5f};
     const Vec2 center=world?cameraCenter(scene,p.width,p.height,entities):half;
     const float zoom=world?scene.zoom:1;
-    const Project& visuals=world ? impl_->stream.bind(p,scene) : p;
+    const Project& visuals=world ? impl_->stream.view(p,scene,world->space,world->space.camera.target) : p;
     if(scene.space.enabled) canvas.spatial(visuals,world&&world->space.enabled?world->space:scene.space,time);
     else if (scene.industrial) impl_->foundry.draw(canvas,p,time,center-half);
     else if (scene.stars && scene.cinematic) impl_->cosmos.draw(canvas,p,scene,time,center-half);
@@ -1587,7 +1587,7 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
         c.text(tip,width*.5f-158,height-55,316,36,15,hint?accent:rgb(0xf0fbff),Align::Center,true);
     }else if(scene.hud&&scene.industrial)rangeHud(canvas,p,scene,world);
     else if(world&&scene.hud)hud(canvas,p,scene,*world);
-    drawLayer(true);
+    if(!world||!world->atlas)drawLayer(true);
     if(!world) return;
     if(!world->expedition.player&&world->journal.available&&scene.sceneId==p.entry){
         canvas.rect(p.width-232.f,p.height-58.f,209,37,rgb(0x0b1927,.92f),8);

@@ -25,7 +25,16 @@ struct GltfBlend {
     float previousTime{};
     bool previousLoop{true};
     float blend{1}; // 0 = previous pose, 1 = current
+    const ChoreoTrack* track{};
+    const ChoreoTrack* previousTrack{};
 };
+inline void bindTracks(GltfBlend& state,const Object3D& item){
+    if(item.animTime<0)return;
+    state.track=stateTrack(item.tracks,int(item.motion));
+    state.previousTrack=stateTrack(item.tracks,int(item.lastMotion));
+    if(!state.previous.empty())state.previousLoop=item.lastMotion!=Motion3D::Attack&&
+        item.lastMotion!=Motion3D::Death&&item.lastMotion!=Motion3D::Hit;
+}
 struct GltfClip {
     std::string name;
     float duration{};
@@ -41,10 +50,12 @@ struct GltfModel {
     unsigned triangles{},joints{},vertices{};
     V3 extent{};
     std::vector<GltfClip> clips;
+    std::vector<std::string> nodeNames; // glTF scene index used for subtree masks
     std::vector<GltfPart> parts;
     std::shared_ptr<const GltfPoseData> pose;
     std::vector<std::string> images; // compressed, self-contained PNG or JPEG
 };
+const GltfClip* resolvedClip(const GltfModel&,std::string_view);
 bool gltfName(std::string_view filename);
 bool parseGltf(std::string_view bytes,GltfModel& model,std::string& error);
 // Animated triangle list, bind-pose centre at 0 and height 1. The empty

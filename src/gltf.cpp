@@ -144,21 +144,52 @@ std::vector<Node> localPose(const GltfModel& model,std::string_view clip,float t
     return pose;
 }
 
+void mixNode(Node& n,const Node& a,float w){
+    if(n.fixed)return;
+    XMStoreFloat4(&n.t,XMVectorLerp(XMLoadFloat4(&a.t),XMLoadFloat4(&n.t),w));
+    XMStoreFloat4(&n.s,XMVectorLerp(XMLoadFloat4(&a.s),XMLoadFloat4(&n.s),w));
+    XMStoreFloat4(&n.q,XMQuaternionSlerp(unit(XMLoadFloat4(&a.q)),unit(XMLoadFloat4(&n.q)),w));
+}
+std::vector<Node> layerPose(const GltfModel& m,std::string_view clip,float time,bool loop,const ChoreoTrack* tr){
+    auto pose=localPose(m,clip,time,loop);
+    if(!tr||tr->root < -1||tr->root>=int(pose.size())||
+       !(tr->duration>0)||!std::isfinite(time))return pose;
+    float phase=std::max(0.f,time)/tr->duration;
+    phase=loop?phase-std::floor(phase):std::min(1.f,phase);
+    auto key=poseKey(*tr,phase);
+    float w=key.weight;
+    if(w>0&&!tr->layer.empty())for(auto& layer:m.clips)if(layer.name==tr->layer){
+        // Cycle-match the overlay even when the clip lengths differ.
+        float clock=std::max(0.f,time)/tr->duration*tr->speed*layer.duration;
+        auto extra=localPose(m,layer.name,clock,loop);
+        std::vector<bool> mask(pose.size());
+        for(unsigned index:m.pose->order){
+            auto& base=pose[index];
+            mask[index]=tr->root==-1||int(index)==tr->root||(base.parent>=0&&mask[base.parent]);
+            if(mask[index])mixNode(base,extra[index],1-std::min(1.f,w));
+        }
+        break;
+    }
+    // Offset the selected joint in its local frame before propagating FK.
+    // Coordinate conversion matches the Z reflection in the skin palette.
+    if(tr->root>=0&&!pose[tr->root].fixed&&key.rotation!=std::array<float,3>{}){
+        auto& joint=pose[tr->root];
+        auto& v=key.rotation;
+        constexpr float rad=.01745329252f;
+        auto offset=XMQuaternionRotationRollPitchYaw(-v[0]*rad,-v[1]*rad,v[2]*rad);
+        XMStoreFloat4(&joint.q,unit(XMQuaternionMultiply(offset,unit(XMLoadFloat4(&joint.q)))));
+    }
+    return pose;
+}
 std::vector<Node> mixedPose(const GltfModel& model,const GltfBlend& state){
     const float mix=std::isfinite(state.blend)?std::clamp(state.blend,0.f,1.f):1.f;
-    if(mix==0)return localPose(model,state.previous,state.previousTime,state.previousLoop);
-    auto pose=localPose(model,state.clip,state.time,state.loop);
+    if(mix==0)return layerPose(model,state.previous,state.previousTime,state.previousLoop,state.previousTrack);
+    auto pose=layerPose(model,state.clip,state.time,state.loop,state.track);
     if(mix==1)return pose;
-    auto from=localPose(model,state.previous,state.previousTime,state.previousLoop);
-    // Interpolate in parent space, before propagating through the hierarchy.
-    // A missing track samples its bind transform rather than the other clip.
-    for(size_t i=0;i<pose.size();++i){
-        auto& n=pose[i];auto& a=from[i];
-        if(n.fixed)continue;
-        XMStoreFloat4(&n.t,XMVectorLerp(XMLoadFloat4(&a.t),XMLoadFloat4(&n.t),mix));
-        XMStoreFloat4(&n.s,XMVectorLerp(XMLoadFloat4(&a.s),XMLoadFloat4(&n.s),mix));
-        XMStoreFloat4(&n.q,XMQuaternionSlerp(unit(XMLoadFloat4(&a.q)),unit(XMLoadFloat4(&n.q)),mix));
-    }
+    auto from=layerPose(model,state.previous,state.previousTime,state.previousLoop,state.previousTrack);
+    // Blend the complete masked states in parent space, including the outgoing
+    // overlay. Dropping it at the start of a transition would pop the arms.
+    for(size_t i=0;i<pose.size();++i)mixNode(pose[i],from[i],mix);
     return pose;
 }
 
@@ -386,6 +417,7 @@ void parse(const cgltf_data& d,GltfModel& model){
     data.nodes.resize(d.nodes_count);
     for(unsigned i=0;i<d.nodes_count;++i){
         auto& node=d.nodes[i];
+        model.nodeNames.emplace_back(node.name&&node.name[0]?node.name:"Node");
         auto& n=data.nodes[i];
         n.parent=node.parent?int(id(node.parent)):-1;
         n.fixed=node.has_matrix!=0;
@@ -551,6 +583,11 @@ void parse(const cgltf_data& d,GltfModel& model){
     data.centre=(high+low)*.5f;
     model.extent=size*data.scale;
 }
+}
+const GltfClip* resolvedClip(const GltfModel& m,std::string_view request){
+    auto name=resolveMotion(m,request);
+    for(auto& clip:m.clips)if(clip.name==name)return &clip;
+    return nullptr;
 }
 bool gltfName(std::string_view file){
     auto dot=file.rfind('.');

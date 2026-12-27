@@ -265,7 +265,9 @@ bool Session::removeResource(std::size_t i) {
         return e.script==name||e.image==name||e.sound==name;});};
     auto linked=[&](const Scene& scene){
         const auto& terrain=scene.space.terrain;
-        if(terrain.grass==name||terrain.rock==name)return true;
+        if(terrain.grass==name||terrain.rock==name||scene.space.frontier.canopy==name)return true;
+        for(auto& o:scene.space.objects)for(auto& track:o.tracks)for(auto& event:track.events)
+            if(event.sound==name)return true;
         for(auto& o:scene.space.objects)
             if(o.mesh==name||o.albedoMap==name||o.normalMap==name||o.aoMap==name||
                o.metalRoughMap==name||o.emissiveMap==name)return true;
@@ -332,11 +334,26 @@ bool Session::newScript() {
     std::string key="motion.lua";
     for(int i=2;project.asset(key)||fs::exists(document.parent_path()/"assets"/key);++i)
         key="motion"+std::to_string(i)+".lua";
-    project.assets.push_back({key,Kind::Lua,
+    const char* rotation=
         "-- 修改转速后按 Ctrl+S，预览中的对象会立即变化\n"
         "function update(self, dt)\n"
         "    self.angle = (self.angle + 50 * dt) % 360\n"
-        "end\n"});
+        "end\n";
+    const char* diary=R"lua(-- 保存字段，顶层在载入时可直接读取。按 F2 存档，F3 恢复。
+local data = fuya.state
+data.cells = data.cells or {}
+data.visits = data.visits or 0
+function update(self, dt)
+    if not player_x then return end
+    local tile = math.floor(player_x / 32) .. "," .. math.floor(player_z / 32)
+    if not data.cells[tile] then
+        data.cells[tile] = true
+        data.visits = data.visits + 1
+    end
+    self.text = "已探索 " .. data.visits .. " 个分区"
+end
+)lua";
+    project.assets.push_back({key,Kind::Lua,project.space.adventure?diary:rotation});
     auto previous=selected()->script;
     selected()->script=key;
     if(!save()){

@@ -11,17 +11,23 @@ struct StreamProfile {
     std::size_t residentBytes{}, readyBytes{}, sourceBytes{}, decodedBytes{};
     unsigned residentCount{}, hits{}, misses{}, evicted{}, prefetched{}, reused{};
     bool pending{};
+    int cellX{},cellZ{},cells{},instances{};
+    unsigned built{},retired{},cellImports{},cellDrops{};
+    bool streaming{};
 };
 
 // A view owns only the visuals required by one scene. The next scene is
 // speculative and never modifies the playing world. Use one stream per view.
 // A reset is required when a visual's bytes change, not when a scene changes.
+void previewRegion(Space&,V3 focus);
 class SceneStream {
 public:
     SceneStream();
     ~SceneStream();
     void reset(const Project&);
     const Project& bind(const Project&, const Scene&);
+    // Pass an active simulation space, where streamed decoration is excluded.
+    const Project& view(const Project&,const Scene&,const Space& live,V3 focus);
     StreamProfile profile() const;
 private:
     struct Impl;

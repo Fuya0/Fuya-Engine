@@ -1,0 +1,96 @@
+// Relief chart built from the physical height field and the painted trails.
+struct Survey {
+    Terrain source;
+    bool water{};
+    std::string pixels;
+    std::uint64_t revision{0x4641594100000000ull};
+    static constexpr int size=512;
+    ImageView raster(const Terrain& t,bool lake){
+        if(t!=source||water!=lake){
+            source=t;water=lake;++revision;
+            pixels.resize(size*size*4);
+            for(int row=0;row<size;++row)for(int col=0;col<size;++col){
+                float x=(col/float(size)-.5f)*t.span,z=(.5f-row/float(size))*t.span;
+                float h=t.height(x,z);
+                float slope=std::clamp((h-t.height(x-2,z+2))*.22f,-.36f,.4f);
+                V3 base=V3{34,83,75}+V3{3.7f,2.1f,1.9f}*std::clamp(h,0.f,36.f);
+                base=base*(1-slope);
+                if(std::abs(h-std::round(h/3)*3)<.11f)base=base*1.23f;
+                int i=int(std::round((z/t.span+.5f)*(t.n-1)))*t.n+int(std::round((x/t.span+.5f)*(t.n-1)));
+                if(t.paint[i]>100)base={193,171,115};
+                if(lake&&h<.12f)base=h<0?V3{33,105,145}:V3{131,212,205};
+                int off=(row*size+col)*4;
+                auto byte=[](float value){return char(std::clamp(int(value),0,255));};
+                pixels[off]=byte(base.z);pixels[off+1]=byte(base.y);pixels[off+2]=byte(base.x);pixels[off+3]='\xff';
+            }
+        }
+        return {revision,pixels,size,size};
+    }
+};
+void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& hero,float w,float h){
+    static thread_local Survey sheet;
+    auto& m=world.space;float side=std::min(h-86,w-398),x=w*.5f-side*.5f-133,y=(h-side)*.5f;
+    float rail=x+side+26;
+    auto cream=rgb(0xffedcd),gold=rgb(0xffcd72),jade=rgb(0x75f1db),mist=rgb(0xadcccf),ink=rgb(0x0a1d2a,.94f);
+    auto title=[&](std::wstring text,float at,float line,float s,Color hue){
+        c.text(text,at,line,235,28,s,hue,Align::Left,true);
+    };
+    c.rect(0,0,w,h,rgb(0x061827,.73f));
+    c.rect(x-12,y-12,side+294,side+24,ink,14);
+    c.sprite(sheet.raster(m.terrain,m.frontier.lake),x,y,side,side);
+    for(int i=1;i<8;++i){
+        float d=i*side/8;
+        c.line(x+d,y,x+d,y+side,rgb(0xcfefe5,.15f),1);c.line(x,y+d,x+side,y+d,rgb(0xcfefe5,.15f),1);
+    }
+    c.outline(x,y,side,side,rgb(0xd7c996,.7f),1);
+    auto point=[&](V3 v){return Vec2{x+(.5f+v.x/m.terrain.span)*side,y+(.5f-v.z/m.terrain.span)*side};};
+    title(L"N",x+16,y+4,16,cream);
+    face(c,cream,{{x+22,y+27},{x+16,y+45},{x+22,y+41},{x+28,y+45}});
+    for(auto& o:m.objects){
+        bool boss=o.id==scene.story.boss;
+        if(o.role!=Role3D::Pickup&&o.role!=Role3D::Beacon&&o.role!=Role3D::Exit&&!boss)continue;
+        Vec2 p=point(o.pos);
+        if(p.x<x||p.y<y||p.x>x+side||p.y>y+side)continue;
+        if(o.role==Role3D::Beacon){
+            c.circle(p.x,p.y,4,ink);c.circle(p.x,p.y,2.8f,rgb(0xff9e62));
+            if(o.name.find("篝火")==std::string::npos){
+                auto tag=wide(o.name).substr(0,6);
+                float width=16+14.f*tag.size();
+                float sx=std::clamp(p.x-width*.5f,x,x+side-width),sy=p.y+12;
+                c.rect(sx,sy,width,21,ink,4);c.text(tag,sx,sy,width,21,12,cream,Align::Center,true);
+            }
+            continue;
+        }
+        auto tone=!o.visible?mist:boss?rgb(0xff8765):o.role==Role3D::Exit?jade:gold;
+        c.circle(p.x,p.y,8,ink);c.ring(p.x,p.y,7,tone,1.1f);
+        if(o.visible)face(c,tone,{{p.x,p.y-5},{p.x+3,p.y},{p.x,p.y+5},{p.x-3,p.y}});
+        if(o.role==Role3D::Exit)continue; // The exit sits above the tower.
+        auto label=wide(o.name.substr(0,o.name.find("  ·"))).substr(0,8);
+        float width=std::min(128.f,16+14.f*label.size());
+        float sx=std::clamp(p.x-width*.5f,x,x+side-width),sy=p.y+10;
+        c.rect(sx,sy,width,21,ink,5);c.text(label,sx,sy,width,21,12,tone,Align::Center,true);
+    }
+    auto pos=point(hero.pos);
+    float a=m.camera.yaw*.0174532925f;
+    auto tip=[&](float r,float angle){return Vec2{pos.x+r*std::sin(angle),pos.y-r*std::cos(angle)};};
+    c.circle(pos.x,pos.y,11,ink);c.ring(pos.x,pos.y,10,jade,1.5f);
+    face(c,jade,{tip(8,a),tip(7,a+2.4f),pos,tip(7,a-2.4f)});
+    title(L"F U Y A   /   A T L A S",rail,y+3,12,gold);
+    title(wide(scene.sceneName),rail,y+39,22,cream);
+    for(auto& e:world.entities)if(e.visible&&e.ui&&e.shape==Shape::Label&&!e.script.empty()&&e.x<0){title(wide(e.text).substr(0,27),rail,y+75,14,jade);break;}
+    c.line(rail,y+114,rail+224,y+114,rgb(0x355260),1);
+    title(L"最近地标   /   直线距离",rail,y+125,13,mist);
+    std::vector<std::pair<float,std::wstring>> entries;
+    for(auto& o:m.objects)if(o.visible&&(o.role==Role3D::Beacon||o.role==Role3D::Pickup||o.id==scene.story.boss||o.role==Role3D::Exit))
+        entries.emplace_back(std::hypot(hero.pos.x-o.pos.x,hero.pos.z-o.pos.z),wide(o.name));
+    std::sort(entries.begin(),entries.end());
+    for(int i=0;i<std::min(int(entries.size()),6);++i){
+        auto& [d,name]=entries[i];float at=y+160+30*i;
+        title(name.substr(0,name.find(L"  ·")).substr(0,9),rail,at,14,cream);
+        c.text(std::to_wstring(int(std::round(d)))+L" m",rail+152,at,70,28,13,jade,Align::Right,true);
+    }
+    c.line(rail,y+354,rail+224,y+354,rgb(0x355260),1);
+    title(L"◆   目标      ●   营火      ▲   你",rail,y+364,14,gold);
+    title(std::to_wstring(int(m.terrain.span))+L" m     /     北向上",rail,y+394,13,mist);
+    title(L"松开 M   返回原野",rail,y+side-29,14,jade);
+}

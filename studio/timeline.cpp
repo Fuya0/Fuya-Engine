@@ -1,4 +1,5 @@
 #include "editor.hpp"
+#include "fuya/gltf.hpp"
 #include "imgui.h"
 #include <algorithm>
 #include <cmath>
@@ -298,7 +299,11 @@ void App::sceneList(){
     ui::EndDisabled();
 }
 
+#include "choreography.inl"
 void App::animation(){
+    if(s.project.space.enabled||(s.running&&s.game.world().space.enabled)){
+        rigPanel(*this);return;
+    }
     if(s.running){ui::TextColored(muted,"停止运行后可编辑动画，F5 返回场景");return;}
     auto e=s.selected();
     const float fs=ui::GetFontSize();

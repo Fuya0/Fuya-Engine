@@ -420,6 +420,17 @@ bool Dynamics::build(const Space& m,std::string& error){
         if(!scene->add(m.objects[i],i)){error="无效的 3D 碰撞体或重复编号 "+m.objects[i].name;return false;}
     }
     for(auto& [id,b]:scene->bodies)if(actor(b.role))scene->settle(b);
+    // Avoid a full navigation bake on the first frame an enemy wakes up.
+    if(m.frontier.enabled&&m.terrain.valid()){
+        std::vector<int> widths;
+        for(auto& o:m.objects)if(o.visible&&o.role==Role::Enemy&&!o.brain.empty()){
+            int key=int(std::ceil(std::clamp(o.size.x*.51f,.05f,5.f)*20));
+            if(std::find(widths.begin(),widths.end(),key)!=widths.end())continue;
+            scene->surface(key);
+            widths.push_back(key);
+            if(widths.size()==2)break;
+        }
+    }
     impl_=std::move(scene);
     return true;
 }

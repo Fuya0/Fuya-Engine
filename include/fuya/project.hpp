@@ -313,7 +313,7 @@ struct Pad {
     float mx{}, my{};
     bool attack{}, dodge{}, sprint{}, leftCam{}, rightCam{}, interact{};
     float lookX{},lookY{};
-    bool choice{},storm{},ward{},gear{},save{},load{},resume{};
+    bool choice{},storm{},ward{},gear{},save{},load{},resume{},atlas{};
 };
 enum class Phase { Playing, Won, Lost };
 struct ScriptMessage {
@@ -361,7 +361,7 @@ struct World {
     int ground{}, gems{}, lastGate{};
     float coyote{}, jumpQueue{}, finishClock{}, messageClock{}, roll{};
     std::string hint;
-    bool jumpHeld{}, success{};
+    bool jumpHeld{}, success{},atlas{};
     std::vector<ScriptMessage> console; // active scene only, bounded per tick
 };
 // CPU costs cover the most recent tick (including all fixed substeps).

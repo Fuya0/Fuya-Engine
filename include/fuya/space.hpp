@@ -1,4 +1,6 @@
 #pragma once
+#include "fuya/choreography.hpp"
+#include <memory>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -23,7 +25,7 @@ struct Terrain {
     std::vector<unsigned char> paint;
     std::string grass,rock;
     bool operator==(const Terrain&) const=default;
-    bool valid() const{return n>=2&&n<=257&&span>=16&&span<=512&&heights.size()==size_t(n*n)&&paint.size()==heights.size();}
+    bool valid() const{return n>=2&&n<=257&&span>=16&&span<=2048&&heights.size()==size_t(n*n)&&paint.size()==heights.size();}
     float step() const{return n>1?span/(n-1):0;}
     V3 point(int x,int z) const{return {x*step()-span*.5f,heights[z*n+x],z*step()-span*.5f};}
     float height(float x,float z) const{
@@ -78,6 +80,9 @@ struct Object3D {
     std::array<State3D,8> states{};
     std::vector<Branch3D> brain;
     float patrol{4},memory{5},vision{160};
+    bool streamed{}; // Optional cell-local decoration. Interactive objects remain authoritative.
+    std::vector<ChoreoTrack> tracks;
+    Motion3D lastMotion{Motion3D::Idle};
     // Transient pose of the two playing clips.
     std::string previousClip;
     float previousTime{},blend{1};
@@ -98,6 +103,13 @@ struct Spark3D {
     unsigned color{};
     bool operator==(const Spark3D&) const=default;
 };
+struct Frontier {
+    bool enabled{};
+    int seed{43},density{26},radius{2};
+    std::string canopy;
+    bool lake{};
+    bool operator==(const Frontier&) const=default;
+};
 struct Space {
     bool enabled{};
     bool adventure{};
@@ -108,7 +120,9 @@ struct Space {
     float light{1.1f},gravity{25},speed{6.8f},jump{10.5f},fall{-7};
     Terrain terrain;
     std::vector<Object3D> objects;
+    Frontier frontier;
     // Transient rendering state, never saved in the project.
+    mutable std::shared_ptr<const std::vector<Object3D>> scenery;
     std::vector<Spark3D> sparks;
     bool unlocked{};
     bool operator==(const Space&) const=default;

@@ -299,7 +299,7 @@ void App::views(bool game){
                 pad.action=held(ImGuiKey_Space,ImGuiKey_Enter);
                 pad.attack=ui::IsKeyDown(ImGuiKey_J);pad.dodge=ui::IsKeyDown(ImGuiKey_K);pad.sprint=io.KeyShift;
                 pad.leftCam=ui::IsKeyDown(ImGuiKey_Q);pad.rightCam=ui::IsKeyDown(ImGuiKey_E);pad.interact=ui::IsKeyDown(ImGuiKey_F);
-                pad.gear=ui::IsKeyDown(ImGuiKey_I);pad.choice=ui::IsKeyDown(ImGuiKey_G);
+                pad.atlas=ui::IsKeyDown(ImGuiKey_M);pad.gear=ui::IsKeyDown(ImGuiKey_I);pad.choice=ui::IsKeyDown(ImGuiKey_G);
                 pad.storm=ui::IsKeyDown(ImGuiKey_1);pad.ward=ui::IsKeyDown(ImGuiKey_2);
                 pad.save=ui::IsKeyDown(ImGuiKey_F2);pad.load=ui::IsKeyDown(ImGuiKey_F3);pad.resume=ui::IsKeyDown(ImGuiKey_C);
                 if(over&&ui::IsMouseDown(1)){pad.lookX+=io.MouseDelta.x*.24f;pad.lookY+=io.MouseDelta.y*.24f;}

@@ -144,7 +144,7 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         // Lit grass and leaves.
         n=normalize(n+float3(0,.83,0));
         base*=.87+.27*q.y;
-        edgeLight=base*(.06+.12*max(0.,dot(-n,SUN)))*(THEME>1.5?.32:1.);
+        edgeLight=base*(.06+.12*max(0.,dot(-n,SUN)))*lerp(1.,.32,smoothstep(1.,2.,THEME));
     }
     float3 albedo=toLinear(saturate(base));
     float3 emissive=(albedo+base*.211)*max(0.,emission);
@@ -176,6 +176,16 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         float2 uvGround=(pos.xz-contactOrigin.xy)*contactOrigin.z;
         float2 border=abs(uvGround-.5);
         contact=contactAO.SampleLevel(tile,uvGround,0).r*(1.-smoothstep(.39,.492,max(border.x,border.y)));
+        if(FRONTIER){
+            // Cohesive meadow patches across cell boundaries. Sparse sunlit
+            // tips break up the transition from actual blades to the slope.
+            float field=noise(pos.xz*.061+float2(19,13));
+            float fleck=smoothstep(.692,.854,fine)*meadow*fidelity;
+            float3 grade=lerp(float3(.623,.93,1.238),float3(1.26,1.157,.777),field);
+            albedo*=lerp(grade+fleck*float3(.64,.29,.076),1.,rockWeight);
+            float lichen=smoothstep(.36,.83,wash+.18*(fine-.5));
+            albedo*=1.-.27*lichen*rockWeight*(1.-mask);
+        }
         float bump=.008*(fine-.5)+.042*(wash-.5);
         float3 x=ddx(pos),y=ddy(pos),d1=cross(y,n),d2=cross(n,x);
         float det=dot(x,d1);
@@ -246,6 +256,15 @@ float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int ma
         float3 lum=dot(color,float3(.2126,.7152,.0722)).xxx;
         color=lerp(lum,color,1.09);
         color=saturate((color-.424)*1.13+.418);
+    }
+    if(FRONTIER){
+        float layer=1.-smoothstep(-4.,14.,pos.y-EYE.y);
+        float path=max(0.,dist-rightRay.w);
+        fog=1.-exp2(-path*(.0057+.0059*layer));
+        float silver=pow(saturate(dot(-v,keyDirection())),12.);
+        float3 air=lerp(vapor(),sunColor,.224*silver);
+        if(mat==13)color+=float3(.147,.102,.07)*rim*silver;
+        return float4(lerp(color,air,fog),1);
     }
     if(mat==14)fog=max(fog,saturate(.25+dist*.007));
     float3 hazeColor=lerp(haze(),sunColor,.14*saturate(dot(SUN,-v)));

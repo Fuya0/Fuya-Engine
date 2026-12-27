@@ -167,6 +167,64 @@ void skin(bool enemy){
              <<"  joints "<<m.joints<<"  clips "<<m.clips.size()<<"\n";
     check(!parseGltf(std::string_view(blob).substr(0,blob.size()/2),m,error)&&!m.pose&&!error.empty(),"truncation");
 }
+void layered(){
+    Object3D ranger;
+    applyTrailPreset(ranger);
+    check(validTracks(ranger.tracks),"preset validates");
+    auto& tr=ranger.tracks.front();
+    check(stateTrack(ranger.tracks,1)==&tr&&stateTrack(ranger.tracks,6)==nullptr,"sparse per-state tracks");
+    check(poseWeight(tr,0)==.2f&&poseWeight(tr,.25f)==.61f&&
+          std::abs(poseWeight(tr,.125f)-.405f)<1e-5f,"normalized smooth keys");
+    auto dup=ranger.tracks;dup.push_back(tr);
+    check(!validTracks(dup),"duplicate states");
+    dup=ranger.tracks;dup[0].keys[1].phase=0;
+    check(!validTracks(dup),"time collisions");
+    dup=ranger.tracks;dup[0].events[0].phase=1;
+    check(!validTracks(dup),"loop boundary");
+    dup=ranger.tracks;dup[0].events[0].kind=3;
+    check(!validTracks(dup),"missing cue");
+    std::vector<int> events;
+    auto marker=[&](const PoseEvent& e){events.push_back(e.kind);};
+    ChoreoTrack action;action.events={{0,1,{}},{.125f,2,{}},{.75f,3,"crystal.wav"}};
+    dispatchPoseEvents(action,-1,.125f,true,marker);
+    dispatchPoseEvents(action,.125f,.125f,true,marker);
+    dispatchPoseEvents(action,.125f,.99f,true,marker);
+    dispatchPoseEvents(action,.99f,1.f,true,marker);
+    dispatchPoseEvents(action,1,1.19f,false,marker);
+    check(events==std::vector<int>{1,2,3,1},"event crossing, pause, wrap and one-shot");
+    GltfModel m;std::string why;
+    check(parseGltf(heroGlb(false),m,why),why);
+    check(m.nodeNames.size()>10&&m.nodeNames[1]=="Spine"&&m.nodeNames[7]=="R.thigh","node map");
+    check(resolvedClip(m,"sprint")->name=="sprint","clip resolver");
+    GltfBlend state{"run",.165f,true};
+    ranger.motion=Motion3D::Run;ranger.animTime=state.time;
+    std::vector<GltfBone> a,b;
+    check(gltfPalette(m,state,a),"unmasked");
+    bindTracks(state,ranger);check(state.track==&tr&&gltfPalette(m,state,b),"masked");
+    // The first palette maps glTF scene nodes before the inverse-bind matrices.
+    auto delta=[&](int i){
+        float sum=0;
+        for(int k=0;k<16;++k)sum+=std::abs(a.at(i).position[k]-b.at(i).position[k]);
+        return sum;
+    };
+    check(delta(7)<1e-6f&&delta(0)<1e-6f&&delta(4)>.0001f,"spine changes forearm, preserves hip and thigh");
+    // Non-destructive pose correction must also work without a second clip.
+    auto copy=tr;
+    tr.layer.clear();tr.keys={{0,0},{.5f,0,{36,-18,7}},{1,0}};
+    check(poseKey(tr,.25f).rotation[0]==18,"interpolated local offset");
+    check(gltfPalette(m,state,b)&&delta(7)<1e-6f&&delta(4)>.001f,"FK mask rotation reaches forearm only");
+    tr.keys[1].rotation[0]=361;
+    check(!validTracks(ranger.tracks),"reject excessive pose channels");
+    tr=copy;check(gltfPalette(m,state,b),"restore layered pose");
+    verifyPalette(m,state);
+    GltfBlend fading{"attack",.09f,false,"run",.165f,true,0};
+    ranger.lastMotion=ranger.motion;ranger.motion=Motion3D::Attack;
+    bindTracks(fading,ranger);
+    check(gltfPalette(m,fading,a)&&delta(4)<1e-6f,"outgoing mask persists during fade");
+    fading.blend=.47f;
+    verifyPalette(m,fading);
+    std::cout<<"Layered motion: mask / curves / events / fade / CPU and GPU palette OK\n";
+}
 void basic(){
     check(gltfName("a.GLB")&&gltfName("a.gltf")&&!gltfName("asset.obj"),"file type");
     auto json=[](const std::string& uri){
@@ -184,6 +242,6 @@ void basic(){
 }
 }
 int main(){
-    try{basic();texturesAndMix();skin(false);skin(true);return 0;}
+    try{basic();texturesAndMix();layered();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

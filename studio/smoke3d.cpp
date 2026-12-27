@@ -187,6 +187,25 @@ void App::smokeHighlands(const fs::path& dir){
     draw(7);paint(dir/"play10.png");go(Op::Stop);go(Op::Export);
     check(!s.exported.empty()&&fs::exists(s.exported),"export story");
     fs::copy_file(s.exported,dir/"Dawn.exe",fs::copy_options::overwrite_existing);
+    auto world=root/"Mist"/"Mist.fuya";
+    check(s.ruins(world,false,true,false,true)&&s.open(world),"create frontier");
+    defaults();setup=0;selectedLayout=0;messages.clear();draw(5);select3D(0);resetOrbit();draw(6);
+    paint(dir/"world11.png");
+    select3D(1);orbit.target=s.project.space.find(1)->pos;orbit.pitch=8;orbit.yaw=-145;orbit.distance=3.25f;
+    revealPanel(Timeline);draw(7);paint(dir/"motion11.png");
+    resetOrbit();go(Op::PlayHere);draw(5);pad={};pad.interact=true;tick();pad={};tick();
+    for(int i=0;i<108;++i){pad.sprint=true;pad.up=true;tick();if(i%16==0)draw(1);}
+    pad={};revealPanel(Monitor);draw(6);paint(dir/"profile11.png");
+    check(s.running&&s.game.world().journal.node==2&&stage.streaming().cells>0,"live world view");
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export frontier");
+    fs::copy_file(s.exported,dir/"Mist.exe",fs::copy_options::overwrite_existing);
+    // Script creation from the environment inspector uses this same path.
+    s.selection=1;
+    check(s.newScript()&&s.play(true),"author persistent Lua module");
+    s.game.tick(.02f,{});
+    check(s.game.world().entities.front().text=="已探索 1 个分区","authored Lua region counter");
+    go(Op::Stop);
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }

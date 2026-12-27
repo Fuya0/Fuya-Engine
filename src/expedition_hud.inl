@@ -1,5 +1,6 @@
 // The adventure HUD is a screen-space layer shared by editor and player.
 namespace {
+#include "atlas.inl"
 void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const World* world,bool debug){
     const auto& m=world&&world->space.enabled?world->space:scene.space;
     const Object3D* hero=nullptr;
@@ -9,6 +10,16 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
     const float w=project.width/unit,h=project.height/unit;
     Local frame(c,0,0,0,unit,unit);
     const auto ink=rgb(0x0c1926,.89f),gold=rgb(0xffd685),fog=rgb(0xe7f4f0),mint=rgb(0x70edcb);
+    if(world&&world->atlas&&m.frontier.enabled&&m.terrain.valid()){
+        atlasHud(c,scene,*world,*hero,w,h);return;
+    }
+    if(m.frontier.enabled){
+        c.rect(18,131,217,29,ink,8);
+        c.text(L"M",27,132,22,26,13,gold,Align::Center,true);
+        std::wstring readout=L"按住打开地图";
+        if(world)for(auto& e:world->entities)if(e.visible&&e.ui&&e.shape==Shape::Label&&!e.script.empty()&&e.x<0&&!e.text.empty()){readout=wide(e.text).substr(0,25);break;}
+        c.text(readout,56,132,174,26,13,mint,Align::Left,true);
+    }
     auto* state=world&&world->expedition.player?&world->expedition:nullptr;
     auto* pilot=state?&state->actors.front():nullptr;
     int hp=pilot?pilot->hp:hero->health,maxHp=pilot?pilot->maxHp:hero->health;
@@ -74,7 +85,7 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
         c.text(state&&state->kills==enemies?L"首领已击败":L"首领挑战",46,91,106,33,14,gold,Align::Left,true);
         c.text(L"最终战",140,91,82,33,14,fog,Align::Left,true);
     }else{
-        c.text((scene.story.entry?(scene.goal?L"线索  ":L"封印  "):m.terrain.valid()?L"风印  ":L"符石  ")+std::to_wstring(world?world->score:0)+L" / "+std::to_wstring(scene.goal),46,91,85,33,14,gold,Align::Left,true);
+        c.text((m.frontier.enabled?L"风印  ":scene.story.entry?(scene.goal?L"线索  ":L"封印  "):m.terrain.valid()?L"风印  ":L"符石  ")+std::to_wstring(world?world->score:0)+L" / "+std::to_wstring(scene.goal),46,91,85,33,14,gold,Align::Left,true);
         c.text(L"守卫  "+std::to_wstring(state?state->kills:0)+L" / "+std::to_wstring(enemies),133,91,96,33,14,fog,Align::Left,true);
     }
     // Heading-relative radar with clamped edge markers for distant objectives.
@@ -86,7 +97,8 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
     for(auto& o:m.objects){
         if(!o.visible)continue;
         auto delta=o.pos-hero->pos;float x=dot(delta,right),y=delta.x*right.z-delta.z*right.x;
-        float k=std::min(3.1f,52/std::max(.01f,std::hypot(x,y)));x=rx+x*k;y=ry+y*k;
+        if(m.frontier.enabled&&std::hypot(x,y)>55&&o.role!=Role3D::Pickup&&o.role!=Role3D::Exit&&o.id!=scene.story.boss)continue;
+        float k=std::min(m.frontier.enabled?1.1f:3.1f,52/std::max(.01f,std::hypot(x,y)));x=rx+x*k;y=ry+y*k;
         switch(o.role){
         case Role3D::Pickup:diamond(x,y,3.7f,gold);break;
         case Role3D::Enemy:c.circle(x,y,3.6f,rgb(0xff6d62));break;
@@ -101,17 +113,19 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
         float best=1e9f;
         const Object3D* target=nullptr;
         for(auto& o:m.objects)if(o.visible){
-            if(m.unlocked?o.role!=Role3D::Exit:(o.role!=Role3D::Pickup&&(!m.clearEnemies||o.role!=Role3D::Enemy)))continue;
+            if(m.frontier.enabled&&!m.unlocked&&world&&world->score>=scene.goal&&scene.story.boss){
+                if(o.id!=scene.story.boss)continue;
+            }else if(m.unlocked?o.role!=Role3D::Exit:(o.role!=Role3D::Pickup&&(!m.clearEnemies||o.role!=Role3D::Enemy)))continue;
             float r=std::hypot(o.pos.x-hero->pos.x,o.pos.z-hero->pos.z);
             if(r<best){best=r;target=&o;}
         }
         if(target){
-            const wchar_t* tag=target->role==Role3D::Exit?L"风门":target->role==Role3D::Enemy?(target->id==scene.story.boss?L"首领":L"守卫"):scene.story.entry?L"线索":L"风印";
+            const wchar_t* tag=target->role==Role3D::Exit?L"风门":target->role==Role3D::Enemy?(target->id==scene.story.boss?L"首领":L"守卫"):(scene.story.entry&&!m.frontier.enabled)?L"线索":L"风印";
             c.rect(rx-58,ry+67,116,24,ink,8);
             c.text(std::wstring(tag)+L"    "+std::to_wstring(int(std::round(best)))+L" m",rx-56,ry+67,112,24,13,gold,Align::Center,true);
         }
     }
-    if(state&&state->comboWindow>0&&pilot->chain>1){
+    if(state&&!m.frontier.enabled&&state->comboWindow>0&&pilot->chain>1){
         c.text(std::to_wstring(pilot->chain)+L" 连击",27,132,135,36,23,ink,Align::Left,true);
         c.text(std::to_wstring(pilot->chain)+L" 连击",26,130,135,36,23,gold,Align::Left,true);
     }
@@ -123,6 +137,10 @@ void expeditionHud(Canvas& c,const Project& project,const Scene& scene,const Wor
             c.text(v,x,y,width,24,size,col,align,true);
         };
         for(auto& a:state->actors)if(a.id==scene.story.boss&&a.hp>0){
+            if(m.frontier.enabled){
+                auto delta=m.find(a.id)->pos-hero->pos;
+                if(std::hypot(delta.x,delta.z)>32)continue;
+            }
             auto mid=w*.5f;
             c.rect(mid-178,17,356,54,panel,10);
             diamond(mid-156,36,7,pink);

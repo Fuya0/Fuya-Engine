@@ -1,6 +1,7 @@
 #include "fuya/stage.hpp"
 #include "../tests/sky_route.hpp"
 #include "../tests/ruins_route.hpp"
+#include "../tests/frontier_route.hpp"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -29,13 +30,15 @@ std::wstring wide(std::string_view source) {
 }
 
 struct Options {
-    bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{},valley{},dawn{},resume{};
+    bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{},valley{},dawn{},resume{},mist{},mistLoad{};
     Options() {
         int count{};
         auto** args = CommandLineToArgvW(GetCommandLineW(), &count);
         if (!args) return;
         for (int i=1;i<count;++i) {
             const std::wstring_view arg=args[i];
+            mist |= arg==L"--smoke-mist";
+            mistLoad |= arg==L"--resume-mist";
             dawn |= arg==L"--smoke-dawn";
             resume |= arg==L"--smoke-resume";
             valley |= dawn||arg==L"--smoke-valley";
@@ -48,7 +51,7 @@ struct Options {
             smoke |= arg==L"--smoke";
         }
         LocalFree(args);
-        smoke |= resume||ruins||arena||blank3D||sky||flow||reactor;
+        smoke |= mist||mistLoad||resume||ruins||arena||blank3D||sky||flow||reactor;
     }
 };
 
@@ -81,7 +84,7 @@ struct Window {
                   down(VK_SPACE) || down(VK_RETURN), down(VK_LBUTTON), world.x, world.y};
         state.attack=down('J');state.sprint=down(VK_SHIFT);state.dodge=down('K');
         state.leftCam=down('Q');state.rightCam=down('E');state.interact=down('F');
-        state.gear=down('I');state.choice=down('G');state.storm=down('1');state.ward=down('2');
+        state.atlas=down('M');state.gear=down('I');state.choice=down('G');state.storm=down('1');state.ward=down('2');
         state.save=down(VK_F2);state.load=down(VK_F3);state.resume=down('C');
         state.lookX=look.x;state.lookY=look.y;look={};
         pressed.fill(false);
@@ -293,6 +296,7 @@ int run(HINSTANCE instance, const Options& options) {
     sky_qa::Route route;
     ruins_qa::Route expedition;expedition.story=options.dawn;
     bool bossShot=false;
+    survey_qa::Route survey;
     BlastCheck blast;
     Project project;
     std::string error;
@@ -347,17 +351,22 @@ int run(HINSTANCE instance, const Options& options) {
             clock.reset();
             last = Timer::now();
         }
+        if(options.mistLoad&&frame==6)SendMessageW(window.handle,WM_KEYDOWN,'C',0);
+        if(options.mistLoad&&frame==7)SendMessageW(window.handle,WM_KEYUP,'C',0);
         if(options.resume&&frame==7)SendMessageW(window.handle,WM_KEYDOWN,'C',0);
         if(options.resume&&frame==8)SendMessageW(window.handle,WM_KEYUP,'C',0);
-        if(options.sky||options.ruins||options.arena){
+        if(options.sky||options.ruins||options.arena||options.mist){
             Pad p;
-            if(options.sky)p=route.next(game.world());
+            if(options.mist){
+                p=survey.next(game.world());window.look.x=p.lookX;
+            }else if(options.sky)p=route.next(game.world());
             else if(options.ruins)p=expedition.next(game.world());
             else{p.up=frame>=16;p.attack=frame>=30;}
             auto key=[&](int vk,bool down){
                 if(window.held[vk]!=down)SendMessageW(window.handle,down?WM_KEYDOWN:WM_KEYUP,vk,0);
             };
             key(VK_LEFT,p.left);key(VK_RIGHT,p.right);key(VK_UP,p.up);key(VK_DOWN,p.down);key(VK_SPACE,p.action);key('J',p.attack);
+            key(VK_SHIFT,p.sprint);key('M',p.atlas);
             key('F',p.interact);key('1',p.storm);key('2',p.ward);
         }
         if(options.blank3D&&frame==20)SendMessageW(window.handle,WM_KEYDOWN,VK_UP,0);
@@ -391,6 +400,8 @@ int run(HINSTANCE instance, const Options& options) {
         }
         // Keep input and fixed steps at full frequency in the unattended route.
         // Render key frames and every eighth frame to bound software-GPU time.
+        if(options.mist&&survey.frame>120&&!survey.end&&survey.frame%36!=0&&
+           (survey.boss||game.world().journal.windup<=0))continue;
         if(options.ruins&&expedition.frame>35&&expedition.frame%(options.valley?19:8)!=0&&
                 (expedition.fight||game.world().expedition.hitMarker<=0))continue;
         if (!canvas.begin({.013f, .019f, .04f})) {
@@ -404,7 +415,38 @@ int run(HINSTANCE instance, const Options& options) {
         if (window.paused && game.world().phase == Phase::Playing) pausedCard(canvas, w, h);
         canvas.unclip();
         bool complete=false;
-        if(options.resume){
+        if(options.mistLoad){
+            if(++frame==24){
+                auto& live=game.world();
+                if(live.sceneId!=2||live.score!=3||live.journal.gear!=15||live.entities.empty()||
+                   live.entities.front().text.find("7 / 7")==std::string::npos||!stage.streaming().cells)
+                    throw std::runtime_error("Lost exploration after process exit");
+                canvas.savePng(L".codex/qa/resume11.png");complete=true;
+            }
+        }else if(options.mist){
+            auto& live=game.world();auto info=stage.streaming();
+            if(survey.frame==12)canvas.savePng(L".codex/qa/title11.png");
+            if(survey.frame==39)canvas.savePng(L".codex/qa/intro11.png");
+            if(survey.frame==79&&live.atlas){canvas.savePng(L".codex/qa/atlas11.png");survey.mapped=true;}
+            if(survey.frame==113)canvas.savePng(L".codex/qa/meadow11.png");
+            if(live.expedition.player&&!survey.lake){
+                auto pos=live.space.find(live.expedition.player)->pos;
+                if(std::hypot(pos.x-115,pos.z+110)<35){
+                    canvas.savePng(L".codex/qa/lake11.png");survey.lake=true;
+                }
+            }
+            if(live.journal.windup>0&&!survey.boss){
+                canvas.savePng(L".codex/qa/boss11.png");survey.boss=true;
+            }
+            if(survey.end){
+                if(live.totalScore!=3||!survey.boss||!survey.mapped||!survey.lake||
+                   info.built<65||info.retired<40||info.cellImports<3||info.cellDrops<2)
+                    throw std::runtime_error("Incomplete open-world smoke route");
+                std::fprintf(stderr,"Survey passed. %u built, %u retired, %u imports, %u drops.\n",
+                             info.built,info.retired,info.cellImports,info.cellDrops);
+                canvas.savePng(L".codex/qa/harbor11.png");complete=true;
+            }
+        }else if(options.resume){
             if(++frame==35){
                 auto& wld=game.world();
                 if(wld.sceneId!=6||wld.expedition.kills!=1||wld.journal.gear!=15||wld.totalScore!=6)

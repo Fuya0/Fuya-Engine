@@ -20,7 +20,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4096;
-constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 8;
+constexpr unsigned maxEntities = 4096, maxFiles = 256, version = 9;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -388,7 +388,7 @@ void validate(const Project& p) {
         }
         const auto& m=s.space;const auto& c=m.camera;
         auto vectorOK=[](V3 v){return finiteValue(v.x)&&finiteValue(v.y)&&finiteValue(v.z);};
-        require(m.objects.size()<=1024&&m.theme>=0&&m.theme<=2&&vectorOK(m.sun)&&
+        require(m.objects.size()<=1024&&m.theme>=0&&m.theme<=(m.frontier.enabled?3:2)&&vectorOK(m.sun)&&
             m.light>=0&&m.light<=6&&m.gravity>=1&&m.gravity<=120&&m.speed>=.1f&&m.speed<=50&&
             m.jump>=0&&m.jump<=50&&finiteValue(m.fall),"3D 场景参数无效");
         require(vectorOK(c.target)&&finiteValue(c.yaw)&&std::abs(c.pitch)<=89&&c.distance>=.5f&&
@@ -402,8 +402,15 @@ void validate(const Project& p) {
         };
         const auto& t=m.terrain;
         require((t.valid()&&m.enabled&&m.adventure)||(!t.n&&t.heights.empty()&&t.paint.empty()),"地形尺寸或图层错误");
-        require(t.span>=16&&t.span<=512,"地形边长无效");
+        require(t.span>=16&&t.span<=2048,"地形边长无效");
         for(float h:t.heights)require(h>=-120&&h<=120,"地形高度无效");
+        const auto& grid=m.frontier;
+        require(!grid.enabled||t.valid(),"世界分区需要有效地形");
+        require(grid.seed>=0&&grid.seed<=999999&&grid.density>=0&&grid.density<=60&&grid.radius>=1&&grid.radius<=4,"世界分区参数无效");
+        if(!grid.canopy.empty()){
+            auto* a=p.asset(grid.canopy);
+            require(a&&a->kind==Kind::Mesh,"缺少树冠模型 "+grid.canopy);
+        }
         texture(t.grass);texture(t.rock);
         int players=0,enemies=0;
         for(auto& o:m.objects){
@@ -423,6 +430,14 @@ void validate(const Project& p) {
             require(o.memory>=0&&o.memory<=120&&o.vision>=1&&o.vision<=360&&o.patrol>=0&&o.patrol<=256&&o.brain.size()<=16,
                 "行为参数无效");
             for(auto& b:o.brain)require(unsigned(b.when)<8&&unsigned(b.task)<8,"行为树节点无效");
+            require(validTracks(o.tracks),"动画分层轨道无效 "+o.name);
+            for(auto& track:o.tracks){
+                checkText(track.layer,1024);
+                for(auto& event:track.events){
+                    checkText(event.sound,1024);
+                    if(event.kind==3)require(p.asset(event.sound)&&p.asset(event.sound)->kind==Kind::Audio,"未找到动画音效 "+event.sound);
+                }
+            }
             for(auto& st:o.states){
                 checkText(st.name,1024);
                 require(st.fade>=0&&st.fade<=3&&st.rate>=0&&st.rate<=8,"状态机参数无效");
@@ -555,6 +570,7 @@ void writeScene(Writer& out, const Scene& s) {
         for(auto* key:{&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})out.blob(*key);
         out.real(o.uvScale);out.real(o.intensity);out.real(o.radius);out.real(o.cone);out.real(o.pulse);
         for(auto& st:o.states){out.blob(st.name);out.real(st.fade);out.real(st.rate);}
+        writeTracks(out,o.tracks);out.word(o.streamed);
         out.real(o.patrol);out.real(o.memory);out.real(o.vision);
         out.word(unsigned(o.brain.size()));
         for(auto& b:o.brain){out.word(unsigned(b.when));out.word(unsigned(b.task));}
@@ -563,6 +579,8 @@ void writeScene(Writer& out, const Scene& s) {
     out.word(t.n);out.real(t.span);out.blob(t.grass);out.blob(t.rock);
     for(float h:t.heights)out.real(h);
     if(t.n)out.blob(View(reinterpret_cast<const char*>(t.paint.data()),t.paint.size()));
+    const auto& grid=m.frontier;
+    out.word(grid.enabled);out.word(grid.seed);out.word(grid.density);out.word(grid.radius);out.blob(grid.canopy);out.word(grid.lake);
     out.word(s.story.entry);out.word(s.story.boss);out.word(unsigned(s.story.nodes.size()));
     for(auto& q:s.story.nodes){
         out.word(q.id);out.real(q.x);out.real(q.y);out.word(unsigned(q.trigger));out.word(q.count);
@@ -658,6 +676,7 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
                 for(auto* key:{&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})*key=in.text();
                 o.uvScale=in.real();o.intensity=in.real();o.radius=in.real();o.cone=in.real();o.pulse=in.real();
                 for(auto& st:o.states){st.name=in.text();st.fade=in.real();st.rate=in.real();}
+                if(format>=9){readTracks(in,o.tracks);o.streamed=in.flag();}
                 o.patrol=in.real();o.memory=in.real();o.vision=in.real();
                 o.brain.resize(in.count(16));
                 for(auto& b:o.brain){b.when=Condition3D(in.count(7));b.task=Task3D(in.count(7));}
@@ -673,6 +692,10 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
                 t.paint.assign(bytes.begin(),bytes.end());
             }
         }
+    }
+    if(format>=9){
+        auto& grid=s.space.frontier;
+        grid.enabled=in.flag();grid.seed=in.integer();grid.density=in.integer();grid.radius=in.integer();grid.canopy=in.text();grid.lake=in.flag();
     }
     if(format>=8){
         s.story.entry=in.integer();s.story.boss=in.integer();s.story.nodes.resize(in.count(64));

@@ -511,6 +511,10 @@ void App::profiler() {
     }
     if(s.running&&s.game.world().space.enabled){
         auto flow=stage.streaming();
+        if(flow.cells){
+            ui::TextColored({.98f,.78f,.42f,1},"分区 [%d, %d]    %d 格    %d 实例    %s",flow.cellX,flow.cellZ,flow.cells,flow.instances,flow.streaming?"预取中":"就绪");
+            ui::SetItemTooltip("生成 %u 格   回收 %u 格    分区资源载入 %u / 释放 %u",flow.built,flow.retired,flow.cellImports,flow.cellDrops);
+        }
         ui::TextColored({.41f,.85f,.81f,1},"关卡 %d   /   驻留 %u    %.1f MiB    预读 %d   %s",flow.scene,flow.residentCount,
             double(flow.residentBytes)/1048576.,flow.next,flow.pending?"加载中":"就绪");
         ui::SetItemTooltip("下关预读 %.1f MiB    已解码 %.1f MiB    复用 %u    释放 %u",

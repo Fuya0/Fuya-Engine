@@ -29,6 +29,7 @@ V3 cross(V3 a,V3 b){return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
 V3 axisVector(int i,float amount=1){return {i==0?amount:0.f,i==1?amount:0.f,i==2?amount:0.f};}
 }
 void App::resetOrbit(){
+    cachedFoliage.reset();
     auto& m=s.project.space;orbit=m.camera;lastScene3D=s.project.sceneId;
     if(orbit.follow){
         for(auto& o:m.objects)if(o.role==R::Player&&o.visible){orbit.target=orbit.target+o.pos;break;}
@@ -265,6 +266,10 @@ void App::spaceInspector(){
     if(auto* o=m.find(object3D)){
         ui::TextColored({.41f,.75f,1,1},"3D    /    %s    #%d",roles[int(o->role)],o->id);
         name(o->name);
+        if(m.frontier.enabled&&o->role==R::Decor){
+            toggle("随分区加载",o->streamed);
+            ui::SetItemTooltip("仅加载附近分区的装饰和独占贴图。大型地标建议常驻。");
+        }
         if(section("变换    Transform")){
             vec("位置",o->pos);vec("旋转",o->rotation,1);vec("尺寸",o->size,.02f,.01f,1000);
             if(ui::Button("聚焦    F"))spaceOp(Op::Center);
@@ -417,11 +422,99 @@ void App::spaceInspector(){
     }else{
         ui::TextColored({.41f,.75f,1,1},"3D    /    %zu 个对象",m.objects.size());
         name(p.sceneName);
+        if(m.adventure&&m.terrain.valid()&&section("世界分区    World")){
+            auto& cfg=m.frontier;auto& field=m.terrain;
+            toggle("连续流送",cfg.enabled);
+            if(!cfg.enabled&&m.theme==3)m.theme=0;
+            if(cfg.enabled){
+                ui::SameLine();toggle("零米水面",cfg.lake);
+                integer("预读半径",cfg.radius,1,4);integer("植被密度",cfg.density,0,60);
+                integer("随机种子",cfg.seed,0,999999);
+                line("树冠");
+                if(ui::BeginCombo("##canopy",cfg.canopy.empty()?"简模":cfg.canopy.c_str())){
+                    if(ui::Selectable("简模",cfg.canopy.empty())){s.mark();cfg.canopy.clear();}
+                    for(auto& asset:p.assets)if(asset.kind==Kind::Mesh&&ui::Selectable(asset.name.c_str(),asset.name==cfg.canopy)){
+                        s.mark();cfg.canopy=asset.name;
+                    }
+                    ui::EndCombo();
+                }
+                int edge=int(std::ceil(field.span/64)),side=edge*2;
+                int x=std::clamp(int(std::floor(orbit.target.x/32)),-edge,edge-1);
+                int z=std::clamp(int(std::floor(orbit.target.z/32)),-edge,edge-1);
+                ui::TextDisabled("%d x %d    /    32 m    /    [%d, %d]",side,side,x,z);
+                float span=std::min(218.f*scale,ui::GetContentRegionAvail().x);
+                if(span>=72){
+                    auto pos=ui::GetCursorScreenPos();float pitch=span/side;
+                    ui::InvisibleButton("##region_map",{span,span});
+                    auto* d=ui::GetWindowDrawList();
+                    for(int j=-edge;j<edge;++j)for(int i=-edge;i<edge;++i){
+                        float u=pos.x+(i+edge)*pitch,v=pos.y+(edge-1-j)*pitch;
+                        float height=field.height(i*32+16.f,j*32+16.f);
+                        bool active=std::max(std::abs(i-x),std::abs(j-z))<=cfg.radius;
+                        auto tint=active?IM_COL32(23,117,149,255):cfg.lake&&height<0?IM_COL32(43,94,142,255):IM_COL32(38,60+int(std::clamp(height,0.f,30.f)),76,255);
+                        d->AddRectFilled({u,v},{u+pitch-.75f,v+pitch-.75f},tint);
+                    }
+                    for(auto& item:m.objects){
+                        if(!item.visible)continue;
+                        unsigned tint=item.role==R::Player?IM_COL32(235,251,255,255):item.role==R::Pickup?IM_COL32(255,190,75,255):
+                            item.role==R::Enemy?IM_COL32(252,92,88,255):item.role==R::Beacon?IM_COL32(85,234,192,255):0;
+                        if(tint)d->AddCircleFilled({pos.x+(edge+item.pos.x/32)*pitch,pos.y+(edge-item.pos.z/32)*pitch},2.8f*scale,tint);
+                    }
+                    d->AddRect({pos.x+(x+edge)*pitch,pos.y+(edge-1-z)*pitch},{pos.x+(x+edge+1)*pitch,pos.y+(edge-z)*pitch},IM_COL32(126,250,204,255));
+                    if(ui::IsItemActive()){
+                        auto mapCursor=ui::GetIO().MousePos;
+                        float wx=std::clamp(((mapCursor.x-pos.x)/pitch-edge)*32,-field.span*.5f,field.span*.5f);
+                        float wz=std::clamp((edge-(mapCursor.y-pos.y)/pitch)*32,-field.span*.5f,field.span*.5f);
+                        orbit.target={wx,field.height(wx,wz)+1,wz};orbit.pitch=32;orbit.distance=24;
+                    }
+                    ui::SetItemTooltip("点击或拖动定位视口。青色为预读区域，黄色为收集品。");
+                }
+                ui::TextDisabled("点击地图定位    /    游戏中按住 M");
+                bool daylight=m.theme==3;
+                if(ui::Checkbox("昼夜循环",&daylight)){s.mark();m.theme=daylight?3:0;}
+                ui::SetItemTooltip("游戏内 200 秒一天。读档后从原来的时间继续。");
+            }
+        }
+        if(m.adventure&&section("场景脚本    Lua")){
+            // A screen-space label outside the canvas hosts a script. The
+            // first active host supplies the compact exploration readout.
+            for(auto& entity:p.entities)if(entity.shape==Shape::Label&&entity.ui&&entity.x<0){
+                ui::PushID(entity.id);
+                ui::TextDisabled("#%d   %s",entity.id,entity.name.c_str());
+                ui::SetNextItemWidth(-1);
+                if(ui::BeginCombo("##lua",entity.script.empty()?"挂载脚本":entity.script.c_str())){
+                    if(ui::Selectable("解除挂载",entity.script.empty())){s.mark();entity.script.clear();}
+                    for(auto& a:p.assets)if(a.kind==Kind::Lua&&ui::Selectable(a.name.c_str(),a.name==entity.script)){
+                        s.mark();entity.script=a.name;
+                    }
+                    ui::EndCombo();
+                }
+                toggle("运行",entity.visible);
+                if(!entity.script.empty()){
+                    ui::SameLine();
+                    if(ui::Button("编辑脚本"))for(int i=0;i<int(p.assets.size());++i)
+                        if(p.assets[i].name==entity.script){openScript(i);break;}
+                }
+                ui::PopID();
+            }
+            if(ui::Button("+ 新建持久脚本",{-1,0})&&closeScript()){
+                Entity host;host.id=1;
+                while(p.find(host.id))++host.id;
+                host.name="手记 "+std::to_string(host.id);host.shape=Shape::Label;host.ui=true;
+                host.x=-350;host.y=-65;host.w=212;host.h=16;
+                s.mark();p.entities.push_back(host);
+                int old=s.selection;s.selection=host.id;
+                if(s.newScript())openScript(int(p.assets.size())-1);
+                else p.entities.pop_back();
+                s.selection=old;
+            }
+            ui::SetItemTooltip("fuya.state 保存脚本字段。首个启用脚本的 self.text 将显示在地图与手记栏。");
+        }
         if(m.adventure&&ui::CollapsingHeader("地形    Landscape",ImGuiTreeNodeFlags_DefaultOpen)){
-            auto& t=m.terrain;
+            auto& t = m.terrain;
             if(!t.valid()){
                 ui::TextDisabled("Y 向上   /   原点居中");
-                number("边长 m",newSpan,1,16,512);
+                number("边长 m",newSpan,1,16,2048);
                 if(ui::RadioButton("65",newResolution==65))newResolution=65;
                 for(int size:{129,257}){ui::SameLine();if(ui::RadioButton(std::to_string(size).c_str(),newResolution==size))newResolution=size;}
                 if(ui::Button("新建平地  +",{-1,0})){
@@ -446,7 +539,7 @@ void App::spaceInspector(){
                 ui::SameLine();if(ui::Button("出生点"))resetOrbit();
                 ui::TextDisabled("左键绘制    Shift 反向    Ctrl+Z 撤销");
                 texture("草地贴图",t.grass);texture("路面贴图",t.rock);
-                if(ui::Button("移除地形")){s.mark();t={};sculpt=sculptStroke=false;}
+                if(ui::Button("移除地形")){s.mark();m.frontier.enabled=false;if(m.theme==3)m.theme=0;t={};sculpt=sculptStroke=false;}
             }
         }
         if(section("关卡流程    Scene")){
@@ -481,7 +574,7 @@ void App::spaceInspector(){
         }
         if(section("光照与天空    Lighting")){
             line("天空");int idx=m.theme;
-            if(ui::Combo("##sky",&idx,"云海\0日落\0星夜\0")){s.mark();m.theme=idx;}
+            if(ui::Combo("##sky",&idx,m.frontier.enabled?"云海\0日落\0星夜\0昼夜循环\0":"云海\0日落\0星夜\0")){s.mark();m.theme=idx;}
             vec("光源方向",m.sun,.01f,-1,1);number("强度",m.light,.01f,0,6);
         }
         if(section("运动    Motion")){
@@ -586,7 +679,7 @@ void App::spaceView(){
     ui::InvisibleButton("##space",size,ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight|ImGuiButtonFlags_MouseButtonMiddle);
     bool hover=ui::IsItemHovered(),active=ui::IsItemActive();
     bool clicked=ui::IsItemClicked(0)&&b.hit({mousePos.x,mousePos.y});
-    if(hover&&io.MouseWheel!=0)orbit.distance=std::clamp(orbit.distance*std::pow(.86f,io.MouseWheel),.5f,500.f);
+    if(hover&&io.MouseWheel!=0)orbit.distance=std::clamp(orbit.distance*std::pow(.86f,io.MouseWheel),.5f,std::max(500.f,m.terrain.span*1.35f));
     if(active&&ui::IsMouseDown(1)){
         orbit.yaw=std::remainder(orbit.yaw-io.MouseDelta.x*.27f,360.f);
         orbit.pitch=std::clamp(orbit.pitch+io.MouseDelta.y*.27f,-89.f,89.f);
@@ -665,6 +758,16 @@ void App::spaceView(){
         auto previewSpace=m;previewSpace.camera=orbit;previewSpace.unlocked=!p.goal;
         if(previewPose8>=0)if(auto* inspect=previewSpace.find(object3D)){
             inspect->animationSpeed=1;inspect->animTime=previewPose8;
+        }
+        previewChoreography(previewSpace);
+        if(m.frontier.enabled&&m.terrain.valid()){
+            int tile=int(std::floor(orbit.target.x/32))+256*int(std::floor(orbit.target.z/32));
+            if(!cachedFoliage||tile!=foliageTile||foliageConfig!=m.frontier||foliageField!=m.terrain){
+                previewRegion(previewSpace,orbit.target);
+                cachedFoliage=previewSpace.scenery;
+                foliageConfig=m.frontier;foliageField=m.terrain;foliageTile=tile;
+            }
+            previewSpace.scenery=cachedFoliage;
         }
         c.spatial(p,previewSpace,artClock,object3D);c.unclip();
     });

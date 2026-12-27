@@ -32,7 +32,9 @@ Names references(const Scene& scene) {
     if (scene.space.enabled) {
         add(scene.space.terrain.grass);
         add(scene.space.terrain.rock);
+        if(scene.space.frontier.enabled)add(scene.space.frontier.canopy);
         for (const auto& o : scene.space.objects) {
+            if(scene.space.frontier.enabled&&o.streamed&&o.role==Role3D::Decor)continue;
             add(o.mesh);
             add(o.albedoMap);
             add(o.normalMap);
@@ -45,6 +47,7 @@ Names references(const Scene& scene) {
 }
 
 const Scene* predict(const Project& p, const Scene& current) {
+    if(current.space.frontier.enabled)return nullptr;
     const auto follow=[&](int id) -> const Scene* {
         return id && id != current.sceneId ? p.scene(id) : nullptr;
     };
@@ -71,7 +74,10 @@ Asset snapshot(const Project& p, const std::string& name) {
 
 } // namespace
 
+#include "regions.inl"
+
 struct SceneStream::Impl {
+    std::unique_ptr<RegionStream> regions;
     Project active;
     Names current;
     StreamProfile stats;
@@ -141,6 +147,7 @@ struct SceneStream::Impl {
             return active;
         }
 
+        regions.reset();stats.streaming=false;stats.cells=stats.instances=0;
         const bool predicted=stats.next==scene.sceneId;
         if (!predicted && cancel) cancel->store(true);
         poll(true);
@@ -199,6 +206,19 @@ void SceneStream::reset(const Project& p) {
 
 const Project& SceneStream::bind(const Project& p, const Scene& scene) {
     return impl_->bind(p,scene);
+}
+
+const Project& SceneStream::view(const Project& p,const Scene& scene,const Space& live,V3 focus) {
+    // Scene definitions are immutable during play. Avoid rebuilding the full
+    // mesh and texture name set at frame rate while walking within this map.
+    const auto& assets=impl_->regions&&impl_->stats.scene==scene.sceneId&&scene.space.frontier.enabled?
+        impl_->active:impl_->bind(p,scene);
+    if(scene.space.frontier.enabled&&scene.space.terrain.valid()){
+        auto& pages=impl_->regions;
+        if(!pages)pages=std::make_unique<RegionStream>(p,scene.space,impl_->current);
+        pages->update(focus,live,impl_->active.assets,impl_->stats);
+    }else live.scenery.reset();
+    return assets;
 }
 
 StreamProfile SceneStream::profile() const {

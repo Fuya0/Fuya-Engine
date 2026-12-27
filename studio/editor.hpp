@@ -27,7 +27,7 @@ enum class Op {
     RemoveAsset,Unbind,Edit,Color,Toggle,Choose,Music,Reload,Undo,Redo,Fit,Prev,Next,
     Tab,SceneSelect,AddScene,SceneRename,SceneCopy,Entry,SceneRemove,Destination,PlayHere,Camera,
     MakePrefab,PlacePrefab,SyncPrefab,RevertPrefab,Detach,RemovePrefab,MotionType,Preview,Rewind,Seek,Classic,KeyValue,Reactor,
-    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay,NewSpace,Island,Ruins,EmptyQuest,Highlands,Dawn
+    Inspector,Device,Tool,Center,OverlayPhysics,OneFrame,Slow,Parameter,BodyMode,Role,Paint,PresetFx,Program,Menu,SetupWorld,Replay,NewSpace,Island,Ruins,EmptyQuest,Highlands,Dawn,FrontierGame
 };
 enum Field {Name, X, Y, Width, Height, Angle, Speed, Gravity, VX, VY, Text, Tint, Amount, Period, Title, Goal, Lives, Back, Zoom, CenterX, CenterY};
 enum Switch {Show, Body, Collider, Control, Pickup, Hazard, Bounce, Overlay, ResetScore, Stars, Hud, Follow, Cinematic};
@@ -84,6 +84,11 @@ struct App {
     float brushSize{4},brushRate{3},plane{},newSpan{160};
     bool brushTerrain(V3 point,float dt,bool reverse=false);
     void smokeHighlands(const fs::path& dir);
+    void previewChoreography(Space&);
+    std::shared_ptr<const std::vector<Object3D>> cachedFoliage;
+    Frontier foliageConfig;
+    Terrain foliageField;
+    int foliageTile{-1};
     float previewPose8{-1};
     void smokeQuest(const fs::path& dir);
     void smoke3D(const fs::path& dir);

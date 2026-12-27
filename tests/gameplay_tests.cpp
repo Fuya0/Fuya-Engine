@@ -1,6 +1,7 @@
 #include "fuya/project.hpp"
 
 #include <chrono>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -642,6 +643,160 @@ void testLauncher(){
     check(game.world().phase==Phase::Lost,"missed last shot did not finish");
 }
 
+void testScriptSnapshots() {
+    auto project = scripted(R"(
+        local s = fuya.state
+        if s.visits then
+            assert(s.links[1] == s and s.links == s.alias)
+            assert(s.links[true] == "旅\0程\n" and s[false] == false and s[1.25] == -7.125)
+            assert(math.type(s.large) == "integer" and s.large == 9007199254740993)
+        end
+        function update(self,dt)
+            assert(player_x == 3 and player_z == -7 and player_y > 0 and quest_id == 0 and checkpoint_id == 0)
+            if s.owner then assert(self.id == s.owner and s.scene == scene_id) end
+            s.owner, s.scene = self.id, scene_id
+            s.links = { s, [true] = "旅\0程\n" }
+            s.alias, s[false], s[1.25], s.large = s.links, false, -7.125, 9007199254740993
+            s.visits = (s.visits or 0) + 1
+            self.text = tostring(s.visits)
+            if key("click") then goto_scene(3 - scene_id) end
+            if key("action") then goto_scene(1, true) end
+        end
+    )");
+    project.entities[0].ui = true;
+    auto twin = project.entities.front();
+    twin.id = 2;
+    project.entities.push_back(twin);
+    project.space.enabled = project.space.adventure = true;
+    Object3D hero, floor;
+    hero.id = 1; hero.role = Role3D::Player; hero.pos = {3, 1, -7}; hero.size = {.8f, 2, .8f};
+    floor.id = 2; floor.role = Role3D::Platform; floor.size = {64, 1, 64}; floor.pos = {0, -.5f, 0};
+    project.space.objects = {hero, floor};
+    Scene other = project;
+    other.sceneId = 2;
+    project.scenes.push_back(other);
+    auto folder = fs::current_path()/".codex"/"lua11"/std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    auto file = folder/"journey.sav";
+    Game original;
+    std::string error;
+    if (!original.start(project, error)) throw std::runtime_error(error);
+    original.tick(dt, {});
+    std::swap(project.entities[0], project.entities[1]);
+    if (!original.reload(project, error)) throw std::runtime_error(error);
+    original.tick(dt, {});
+    check(original.world().entities[0].text == "2" && original.error().empty(), "state hot reload by ID");
+    auto broken = project;
+    broken.assets[0].data = "if fuya.state.visits then error('reject') end\n" + project.assets[0].data;
+    check(!original.reload(broken, error), "failed migration accepted");
+    original.tick(dt, {.click=true});
+    original.tick(dt, {});
+    check(original.world().sceneId == 2 && original.world().entities[0].text == "1", "scene isolation");
+    if (!original.saveSlot(file, error)) throw std::runtime_error(error);
+    Game fresh;
+    if (!fresh.start(project, error) || !fresh.loadSlot(file, error)) throw std::runtime_error(error);
+    fresh.tick(dt, {});
+    check(fresh.world().sceneId == 2 && fresh.world().entities[0].text == "2", "active state after restart");
+    fresh.tick(dt, {.click=true});
+    fresh.tick(dt, {});
+    check(fresh.world().sceneId == 1 && fresh.world().entities[1].text == "4" && fresh.error().empty(),
+          "dormant scene state after restart");
+    fresh.tick(dt, {.action=true});
+    fresh.tick(dt, {});
+    check(fresh.world().entities[0].text == "1", "new run resets persistent state");
+    check(fresh.start(broken, error) && !fresh.loadSlot(file, error) && fresh.world().sceneId == 1,
+          "migration failure replaced live game");
+
+    auto read = [&] {
+        std::ifstream input(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto bytes = read();
+    const auto body = bytes.substr(bytes.find('\n') + 1);
+    const auto bank = body.find("LUA 4\n");
+    check(bank != std::string::npos, "missing active and dormant records");
+    Project menu = project;
+    Scene home;
+    home.sceneId = 3;
+    home.entities.push_back(project.entities[0]);
+    menu.scenes.push_back(home);
+    menu.entry = home.sceneId;
+    menu.assets[0].data = "function update(self,dt) fuya.state.clicks=1 end";
+    check(fresh.start(menu,error), "title start");
+    fresh.tick(dt,{});
+    check(!fresh.saveSlot(file,error) && read()==bytes, "title overwrote adventure slot");
+    check(fresh.loadSlot(file,error) && fresh.world().sceneId==2, "title can restore adventure");
+    auto frontier = project;
+    frontier.space.frontier.enabled=true;
+    frontier.space.terrain.n=3;
+    frontier.space.terrain.span=64;
+    frontier.space.terrain.heights.resize(9);
+    frontier.space.terrain.paint.resize(9);
+    const auto key = folder/"world.sav";
+    check(fresh.start(frontier,error), "frontier start");
+    fresh.tick(dt,{});
+    check(fresh.saveSlot(key,error) && fresh.loadSlot(key,error), "frontier checkpoint");
+    frontier.space.frontier.seed++;
+    check(fresh.start(frontier,error) && !fresh.loadSlot(key,error), "wrong frontier seed accepted");
+    auto fixture = [&](int version, std::string data) {
+        auto path = folder/"fixture.sav";
+        unsigned hash = 2166136261u;
+        for (unsigned char c : data) hash = (hash ^ c) * 16777619u;
+        std::ofstream(path, std::ios::binary) << "FUYA-SAVE-" << version << ' ' << hash << '\n' << data;
+        return path;
+    };
+    check(fresh.start(project,error) && fresh.loadSlot(fixture(1, body.substr(0, bank)), error),
+          "legacy save compatibility");
+    fresh.tick(dt,{});
+    check(fresh.world().entities[0].text == "1", "legacy scripts start with fresh table");
+    auto malformed = body;
+    auto dormant = malformed.find('\n', bank + 6) + 1;
+    malformed[dormant + 1] = '!'; // re-sign a corrupt dormant record to exercise the decoder
+    check(!fresh.loadSlot(fixture(2, malformed),error) && fresh.world().entities[0].text == "1",
+          "corrupt dormant table accepted");
+    for (const auto* assignment : {"fuya.state.fn = update", "fuya.state.bad = 0/0",
+                                  "fuya.state[{}] = true", "fuya.state = 1", "fuya.state = {}",
+                                  "fuya.state.big = string.rep('x',65536)",
+                                  "for i=1,4100 do fuya.state[i]=true end"}) {
+        auto invalid = project;
+        invalid.assets[0].data = std::string("function update(self,dt) ") + assignment + " end";
+        if (!fresh.start(invalid, error)) throw std::runtime_error(error);
+        fresh.tick(dt,{});
+        check(!fresh.saveSlot(file,error) && error.find("fuya.state") != std::string::npos && read() == bytes,
+              "invalid script data overwrote the prior save");
+    }
+
+    auto flat = scripted(R"(
+        local s = fuya.state
+        function update(self,dt)
+            s.clicks = (s.clicks or 0) + 1
+            self.text = tostring(s.clicks)
+        end
+    )");
+    check(fresh.start(flat,error), "2D script-only start");
+    fresh.saveFolder(folder);
+    fresh.tick(dt,{});
+    fresh.tick(dt,{.save=true});
+    check(fs::is_regular_file(folder/"scripts.sav") && !fs::exists(folder/"manual.sav"),
+          "script-only slot separate from adventure");
+    Game restarted;
+    check(restarted.start(flat,error), "2D restart");
+    restarted.saveFolder(folder);
+    restarted.tick(dt,{.load=true});
+    restarted.tick(dt,{});
+    check(restarted.world().entities.front().text=="2", "F2/F3 script-only restore");
+    flat.assets[0].data = "fuya.state={} function update(self,dt) end";
+    check(!restarted.reload(flat,error), "root overwrite at initialization accepted");
+    flat.assets[0].data = "function update(self,dt) fuya.state.val=string.rep('x',61000) end";
+    for(int i=2;i<=9;i++){
+        Entity extra=flat.entities.front();extra.id=i;flat.entities.push_back(extra);
+    }
+    check(restarted.start(flat,error), "large Lua scene");
+    restarted.tick(dt,{});
+    check(!restarted.saveSlot(file,error) && error.find("512 KiB")!=std::string::npos && read()==bytes,
+          "combined script budget");
+}
+
 void testPhysicsLua(){
     auto p=scripted(
         "function update(self, dt)\n"
@@ -704,7 +859,8 @@ int main() {
         testTower();
         testLauncher();
         testPhysicsLua();
-        std::cout << "Gameplay tests passed: physics, animation, UI, campaigns, Lua, reload and limits\n";
+        testScriptSnapshots();
+        std::cout << "Gameplay tests passed: physics, animation, UI, campaigns, Lua state, reload and limits\n";
     } catch (const std::exception& error) {
         std::cerr << "Gameplay test failed: " << error.what() << '\n';
         return 1;

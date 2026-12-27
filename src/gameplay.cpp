@@ -13,6 +13,9 @@
 #include <fstream>
 
 #include <algorithm>
+#include <bit>
+#include <cstring>
+#include <tuple>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -142,6 +145,8 @@ void readEntity(lua_State* L, Entity& e) {
 }
 
 // Each attached component has a private VM and a persistent self table.
+#include "script_state.inl"
+
 // Run setup, field marshalling and callback code under the same protected call:
 // a script exhausting its quota can also leave no space for the next field write.
 class Script {
@@ -154,6 +159,28 @@ class Script {
     const Entity* other_{};
     const Asset* source_{};
     int table_{LUA_NOREF};
+    int state_{LUA_NOREF};
+    std::string_view seed_;
+    std::string* snapshot_{};
+
+    static void checkRoot(lua_State* L) {
+        auto base = lua_gettop(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, script(L).state_);
+        if (lua_getglobal(L, "fuya") != LUA_TTABLE ||
+            lua_getfield(L, -1, "state") != LUA_TTABLE || !lua_rawequal(L, -1, -3))
+            luaL_error(L, "assign fields of fuya.state; do not replace the table");
+        lua_settop(L, base);
+    }
+
+    static int encode(lua_State* L) {
+        checkRoot(L);
+        script_state::Writer{L, *script(L).snapshot_}.write();
+        return 0;
+    }
+    static int decode(lua_State* L) {
+        script_state::Reader{L, script(L).seed_}.read();
+        return 0;
+    }
 
     static Script& script(lua_State* L) {
         void* data{};
@@ -322,6 +349,18 @@ class Script {
         number(L_, "world_x", ctx_.cursor.x);
         number(L_, "world_y", ctx_.cursor.y);
         number(L_, "total_time", ctx_.world.totalTime);
+        const auto& w = ctx_.world;
+        if (w.expedition.player) {
+            if (auto* hero = w.space.find(w.expedition.player)) {
+                number(L_, "player_x", hero->pos.x);
+                number(L_, "player_y", hero->pos.y);
+                number(L_, "player_z", hero->pos.z);
+            }
+            lua_pushinteger(L_, w.journal.node);
+            lua_setfield(L_, -2, "quest_id");
+            lua_pushinteger(L_, w.expedition.checkpoint);
+            lua_setfield(L_, -2, "checkpoint_id");
+        }
         number(L_, "shots", ctx_.world.shots);
         number(L_, "detonations", ctx_.world.detonations);
         boolean(L_, "in_flight", ctx_.world.inFlight);
@@ -385,10 +424,20 @@ class Script {
         lua_register(L, "goto_scene", gotoScene);
         lua_register(L, "lose", lose);
         s.globals();
+        // Seed before executing the chunk so local aliases and migration
+        // code see the restored table on their very first access.
+        lua_newtable(L);
+        if (s.seed_.empty()) lua_newtable(L);
+        else decode(L);
+        lua_pushvalue(L, -1);
+        s.state_ = luaL_ref(L, LUA_REGISTRYINDEX);
+        lua_setfield(L, -2, "state");
+        lua_setglobal(L, "fuya");
         lua_newtable(L);
         s.table_ = luaL_ref(L, LUA_REGISTRYINDEX);
         syntax(L);
         lua_call(L, 0, 0);
+        checkRoot(L);
         if (lua_getglobal(L, "update") != LUA_TFUNCTION)
             return luaL_error(L, "expected function update(self, dt)");
         const auto collision = lua_getglobal(L, "on_collision");
@@ -433,11 +482,31 @@ public:
     Script& operator=(const Script&) = delete;
     ~Script() { if (L_) lua_close(L_); }
 
-    bool compile(const Asset& asset, std::string& error, bool syntaxOnly = false) {
+    bool save(std::string& bytes, std::string& error) {
+        bytes.clear();
+        bytes.reserve(script_state::maxBlob);
+        snapshot_ = &bytes;
+        bool ok = run(encode, error);
+        snapshot_ = nullptr;
+        return ok;
+    }
+
+    // Validate dormant scenes too. Do not run any project code here.
+    bool validate(std::string_view seed, std::string& error) {
         L_ = lua_newstate(allocate, this);
         if (!L_) { error = "Lua memory limit"; return false; }
+        seed_ = seed;
+        return run(decode, error);
+    }
+
+    bool compile(const Asset& asset, std::string& error, bool syntaxOnly = false,
+                 std::string_view seed = {}) {
+        L_ = lua_newstate(allocate, this);
+        if (!L_) { error = "Lua memory limit"; return false; }
+        seed_ = seed;
         source_ = &asset;
         const bool ok = run(syntaxOnly ? syntax : load, error);
+        seed_ = {};
         source_ = nullptr;
         return ok;
     }
@@ -521,6 +590,7 @@ struct Game::Impl {
     std::vector<ParentLink> hierarchy;
     std::vector<NodePose> priorPoses;
     std::vector<std::unique_ptr<Script>> scripts;
+    ScriptBank dormant; // inactive scenes only; the active VMs own live data
     RuntimeProfile tickCost;
     std::size_t scriptCount{};
     std::string diagnostic;
@@ -615,8 +685,62 @@ struct Game::Impl {
         }
     }
 
+    bool collect(ScriptBank& bank, std::string& error, const Project* reload = nullptr) const {
+        bank = dormant;
+        std::string bytes;
+        for (size_t i = 0; i < scripts.size(); ++i) {
+            const auto& e = ctx.world.entities[i];
+            if (e.script.empty()) continue;
+            if (!scripts[i]) {
+                if (reload) continue; // allow a disabled component to be repaired
+                error = e.script + ": 脚本出错，无法保存 fuya.state";
+                return false;
+            }
+            if (!scripts[i]->save(bytes, error)) {
+                error = e.script + ": " + error;
+                return false;
+            }
+            if (bytes != "1.") bank[{ctx.world.sceneId, e.id, e.script}] = bytes;
+        }
+        if (reload) {
+            std::erase_if(bank, [&](const auto& pair) {
+                const auto& [scene, id, name] = pair.first;
+                auto* e = script_state::owner(*reload, scene, id);
+                return !e || e->script != name;
+            });
+        }
+        return script_state::withinBudget(bank, error);
+    }
+
+    bool attachScripts(std::string& error, const ScriptBank* bank = nullptr) {
+        if (bank) dormant = *bank;
+        scripts.resize(ctx.world.entities.size());
+        for (std::size_t i = 0; i < scripts.size(); ++i) {
+            const auto& e = ctx.world.entities[i];
+            if (e.script.empty()) continue;
+            const auto* asset = ctx.project->asset(e.script);
+            if (!asset || asset->kind != Kind::Lua) {
+                error = e.script + ": missing Lua asset";
+                return false;
+            }
+            scripted = true;
+            ++scriptCount;
+            scripts[i] = std::make_unique<Script>(ctx);
+            auto seed = dormant.extract({ctx.world.sceneId, e.id, e.script});
+            std::string_view data;
+            if (seed) data = seed.mapped();
+            if (!scripts[i]->compile(*asset, error, false, data)) {
+                error = e.script + ": " + error;
+                return false;
+            }
+        }
+        active = true;
+        return true;
+    }
+
     bool prepare(Definition project, const Scene& scene, const Impl* old,
-                 const World* carry, std::string& error) {
+                 const World* carry, std::string& error, const ScriptBank* bank = nullptr,
+                 bool deferScripts = false) {
         ctx.project = std::move(project);
         ctx.scene = &scene;
         ctx.width = ctx.project->width;
@@ -675,25 +799,7 @@ struct Game::Impl {
         for (const auto& a : ctx.project->assets)
             if (a.kind == Kind::Audio) ctx.audio.push_back(a.name);
 
-        scripts.resize(ctx.world.entities.size());
-        for (std::size_t i = 0; i < scripts.size(); ++i) {
-            const auto& e = ctx.world.entities[i];
-            if (e.script.empty()) continue;
-            const auto* asset = ctx.project->asset(e.script);
-            if (!asset || asset->kind != Kind::Lua) {
-                error = e.script + ": missing Lua asset";
-                return false;
-            }
-            scripted = true;
-            ++scriptCount;
-            scripts[i] = std::make_unique<Script>(ctx);
-            if (!scripts[i]->compile(*asset, error)) {
-                error = e.script + ": " + error;
-                return false;
-            }
-        }
-        active = true;
-        return true;
+        return deferScripts || attachScripts(error, bank);
     }
 
     bool run(std::size_t index, const Entity* other = nullptr) {
@@ -896,6 +1002,8 @@ struct Game::Impl {
             error = "Missing entry or active scene";
             return {};
         }
+        ScriptBank bank;
+        if (old && !old->collect(bank, error, data.get())) return {};
         std::vector<const Scene*> scenes{data.get()};
         for (const auto& scene : data->scenes) scenes.push_back(&scene);
         std::set<int> ids;
@@ -946,14 +1054,14 @@ struct Game::Impl {
             if (std::none_of(scene->entities.begin(), scene->entities.end(),
                              [](const Entity& e) { return !e.script.empty(); })) continue;
             Impl probe;
-            if (!probe.prepare(data, *scene, scene == current ? old : nullptr, nullptr, error) ||
+            if (!probe.prepare(data, *scene, scene == current ? old : nullptr, nullptr, error, &bank) ||
                 !probe.step(stepTime, {})) {
                 error = scene->sceneName + ": " + (error.empty() ? probe.diagnostic : error);
                 return {};
             }
         }
         auto candidate = std::make_unique<Impl>();
-        if (!candidate->prepare(data, *current, old, nullptr, error)) return {};
+        if (!candidate->prepare(data, *current, old, nullptr, error, &bank)) return {};
         return candidate;
     }
 
@@ -963,8 +1071,10 @@ struct Game::Impl {
         auto& ctx = source->ctx;
         auto next = std::make_unique<Impl>();
         const auto* scene = ctx.project->scene(target);
+        ScriptBank bank;
+        if (!reset && !source->collect(bank, source->diagnostic)) return;
         if (!scene || !next->prepare(ctx.project, *scene, nullptr, reset ? nullptr : &ctx.world,
-                                     source->diagnostic)) return;
+                                     source->diagnostic, &bank)) return;
         next->tickCost = source->tickCost;
         next->input = source->input;
         next->input.blockClick = next->input.click;
@@ -982,10 +1092,28 @@ struct Game::Impl {
     // transfer. Roll back all gameplay state before retrying the old script.
     static bool advance(std::unique_ptr<Impl>& live, float seconds, const Pad& pad) {
         if (!live->scripted) return live->step(seconds, pad);
-        const auto saved = live->ctx.world;
+        // Lua can only read 3D state and the 3D step runs after the last Lua
+        // callback. Exclude streamed geometry, terrain and actor paths from
+        // this 120 Hz rollback copy; take a full snapshot only on failure.
+        auto& world = live->ctx.world;
+        World saved;
+        {
+            struct Hold {
+                World& active;
+                Space space;
+                Expedition expedition;
+                ~Hold() {
+                    active.space = std::move(space);
+                    active.expedition = std::move(expedition);
+                }
+            } hold{world, std::move(world.space), std::move(world.expedition)};
+            saved = world;
+        }
         const auto immunity = live->immunity;
         const auto physics = live->ctx.physics;
         if (live->step(seconds, pad)) return true;
+        saved.space = world.space;
+        saved.expedition = world.expedition;
         live->ctx.world = saved;
         live->immunity = immunity;
         live->ctx.physics = physics;
@@ -1057,7 +1185,7 @@ void Game::tick(float seconds, const Pad& pad) {
             if(pad.save)updateSave(false);
             else{
                 std::string error;
-                if(!loadSlot(saves_/(pad.resume?"journey.sav":"manual.sav"),error)){
+                if(!loadSlot(saves_/(pad.resume?"journey.sav":manualSlot(*impl_->ctx.project)),error)){
                     auto& j=impl_->ctx.world.journal;j.notice=error;j.noticeTime=2.3f;
                 }
             }

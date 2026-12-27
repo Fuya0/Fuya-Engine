@@ -40,6 +40,7 @@ SamplerComparisonState shadowFilter : register(s0);
 #define SUN sunLight.xyz
 #define ADVENTURE (upRay.w > .5)
 #define VALLEY (scene.y > .5)
+#define FRONTIER (scene.w > .5)
 
 struct Vertex {
     float3 p: POSITION;
@@ -121,6 +122,12 @@ Pixel worldVS(Vertex v){
     p.pos=mul(float4(p.world,1),viewProj);
     return p;
 }
+// The water and terrain passes address the very same immutable buffer.
+Pixel lakeVS(Vertex v){
+    v.pbr.z=-v.p.y;
+    v.p.y=0;
+    return worldVS(v);
+}
 struct SkyVertex{float4 pos: SV_POSITION; float3 ray: TEXCOORD0;};
 SkyVertex skyVS(uint id: SV_VertexID){
     SkyVertex v;
@@ -149,14 +156,17 @@ float cloud(float2 p){
     return v+.14*noise(p)+.06*noise(p*2.05);
 }
 float3 palette(float3 day,float3 dusk,float3 night) {
+    if(FRONTIER)return lerp(lerp(day,dusk,saturate(THEME)),night,saturate(THEME-1.));
     return THEME<.5?day:THEME<1.5?dusk:night;
 }
 float3 haze(){
     if(VALLEY)return palette(float3(.65,.835,.914),float3(1,.621,.444),float3(.155,.289,.534));
     return palette(float3(.633,.851,.991),float3(1,.678,.56),float3(.228,.32,.56));
 }
+float3 frontierSky(float3 d,bool mirror);
 float4 skyPS(SkyVertex v):SV_TARGET{
     float3 d=normalize(v.ray);
+    [branch] if(FRONTIER)return float4(frontierSky(d,false)+(hash(v.pos.xy)-.5)/255.,1);
     float3 sky=palette(float3(.125,.52,.823),float3(.343,.219,.561),float3(.024,.044,.161));
     float3 lower=palette(float3(.11,.418,.69),float3(.323,.193,.48),float3(.038,.065,.179));
     float3 white=palette(float3(1,1,.965),float3(1,.787,.583),float3(.299,.486,.7));
@@ -236,6 +246,7 @@ float visibility(float3 p,float3 n,float NoL){
     return lerp(shadow,1.,smoothstep(.835,.99,max(abs(q.x),abs(q.y))));
 }
 )sh"
+#include "frontier_sky.inl"
 #include "pbr.inl"
 R"sh(
 float4 landscapePS(Pixel p):SV_TARGET{
@@ -250,6 +261,7 @@ float4 shadeWorld(Pixel p,bool alphaTest){
     float3 q=p.local;
     int mat=(int)p.base.a;
     float emission=p.params.x,rough=p.params.y;
+    [branch] if(mat>=19)return grove(p,n,V,dist,mat);
     float nl=saturate(dot(n,SUN)),nv=saturate(dot(n,V));
     if(flags!=0||scene.x>0||ADVENTURE||mat>=10||p.material.x>.0001||p.material.y>.0001)
         return pbrShade(p,n,V,dist,base,q,mat,emission,rough,alphaTest);
@@ -347,7 +359,7 @@ void tessellate(Triangles& result,int columns,int rows,Sample at){
         result.insert(result.end(),{a,b,c,a,c,d});
     }
 }
-constexpr int aura=7, rock=8;
+constexpr int aura=7, rock=8, wing=10, trunk=11;
 Triangles shape(int id){
     Triangles result;
     if(id==int(Mesh3D::Box)){
@@ -382,6 +394,11 @@ Triangles shape(int id){
             V3 d{std::cos(a),0,std::sin(a)},v{d.z*.073f,0,-d.x*.073f};
             facet(result,d*.102f-v,d*.102f+v,d*.396f+V3{0,.564f+.082f*i,0});
         }
+    }else if(id==wing){
+        V3 a{0,0,.12f},b{0,0,-.09f},c{.44f,.117f,.11f},d{.43f,.133f,-.154f};
+        facet(result,b,a,c);facet(result,c,d,b);
+        facet(result,c,{1,.076f,-.24f},d);
+        facet(result,d,{.88f,.052f,-.318f},{.72f,.087f,-.14f});
     }else if(id==aura){
         tessellate(result,1,1,[](int x,int y)->Vertex3D{
             return {{float(x)-.5f,float(y)-.5f,0},{0,0,1}};
@@ -399,7 +416,7 @@ Triangles shape(int id){
             }else if(id==int(Mesh3D::Pyramid)){
                 facet(result,p+lo,q+lo,hi);facet(result,q+lo,p+lo,lo);
             }else{
-                float r=id==rock?.338f:1.f;
+                float r=id==rock?.338f:id==trunk?1.25f:1.f;
                 facet(result,p*r+lo,q*r+lo,q+hi);facet(result,q+hi,p+hi,p*r+lo);
                 facet(result,q*r+lo,p*r+lo,lo);facet(result,p+hi,q+hi,hi);
             }
@@ -444,7 +461,7 @@ void gatherLights(Camera& data,const studio::Space& space,float time){
         auto linear=[&](int n){return std::pow(float((o.color>>n)&255u)/255.f,2.2f);};
         lamp.rgbInvRange2={linear(16),linear(8),linear(0),1.f/(o.radius*o.radius)};
     }
-    data.scene={float(count),space.terrain.valid()?1.f:0.f,1.f/shadowSize,0};
+    data.scene={float(count),space.terrain.valid()?1.f:0.f,1.f/shadowSize,space.frontier.enabled?1.f:0.f};
 }
 Camera cameraFor(const studio::Space& space,float time,float aspect){
     const auto& cam=space.camera;
@@ -457,8 +474,21 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     float fov=XMConvertToRadians(std::clamp(cam.fov,10.f,140.f));
     float cot=std::tan(fov*.5f);
     V3 sun=normal(space.sun); // Zero-length input falls back to vertical light.
+    float theme=float(space.theme);
+    if(space.theme==3){
+        // The simulation clock is serialized, so reloading also restores the sky.
+        float angle=time*.03141592654f;
+        theme=space.frontier.enabled?1.f-std::cos(angle):0.f;
+        if(space.frontier.enabled){
+            float phase=angle*2,vertical=1-.55f*std::sin(angle)*std::sin(angle);
+            sun=normal({sun.x*std::cos(phase)+sun.z*std::sin(phase),sun.y*vertical,
+                sun.z*std::cos(phase)-sun.x*std::sin(phase)});
+        }
+    }
     auto view=XMMatrixLookToLH(point(eye),dir(d),dir(up));
-    auto proj=XMMatrixPerspectiveFovLH(fov,aspect,.075f,space.terrain.valid()?880.f:260.f);
+    float farPlane=space.terrain.valid()?880.f:260.f;
+    if(space.frontier.enabled)farPlane=std::max(farPlane,space.terrain.span*1.5f+cam.distance);
+    auto proj=XMMatrixPerspectiveFovLH(fov,aspect,.075f,farPlane);
     auto lightUp=std::abs(sun.y)>.985f?V3{1,0,0}:V3{0,1,0};
     auto light=XMMatrixLookAtLH(point(cam.target+sun*74),point(cam.target),dir(lightUp));
     float extent=std::clamp(1.8f*cam.distance,26.f,99.f);
@@ -474,7 +504,7 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     data.sunLight={sun.x,sun.y,sun.z,space.light};
     data.rightRay={right.x*cot*aspect,right.y*cot*aspect,right.z*cot*aspect,cam.distance+6};
     data.upRay={up.x*cot,up.y*cot,up.z*cot,space.adventure?1.f:0.f};
-    data.forward={d.x,d.y,d.z,float(space.theme)};
+    data.forward={d.x,d.y,d.z,theme};
     gatherLights(data,space,time);
     data.billboard=XMMATRIX(dir(right),dir(up),dir(d),XMVectorSet(0,0,0,1));
     return data;
@@ -696,16 +726,33 @@ struct Model {
     }
 };
 struct DrawList{
-    std::array<Mesh,10> primitives;
+    std::array<Mesh,12> primitives;
     std::map<std::string,Model> models;
     std::vector<Mesh*> batches;
     MapPool images;
     // Shared grid vertices, 16x16-cell blocks. Contiguous blocks are merged
     // into draw ranges separately for the sun and view, with no frame uploads.
-    struct Block { Bounds bounds; unsigned offset{},count{}; };
+    struct Range { unsigned offset{},count{}; };
+    struct Block {
+        Bounds bounds;
+        int x{},z{};
+        bool refine{};
+        std::array<Range,3> ranges{};
+        Range wet;
+        Range choose(const XMFLOAT4& eye,bool simplify) const{
+            if(!simplify||refine||!ranges[1].count)return ranges[0];
+            float dx=eye.x-std::clamp(eye.x,bounds.lo.x,bounds.hi.x);
+            float dz=eye.z-std::clamp(eye.z,bounds.lo.z,bounds.hi.z);
+            float d2=dx*dx+dz*dz;
+            // Preserve every terrain sample near the player, around props,
+            // in shadow maps and anywhere a shoreline crosses the block.
+            return ranges[d2<70*70?0:d2<145*145?1:2];
+        }
+    };
     ComPtr<ID3D11Buffer> fieldIndices;
     std::vector<Block> blocks;
-    Mesh ground;
+    Mesh ground,lake;
+    bool lakeEnabled{};
     Frustum eyeFrustum,lightFrustum;
     studio::Terrain cached;
     std::vector<studio::GltfBone> stream,palette;
@@ -724,7 +771,7 @@ struct DrawList{
         }
         std::erase_if(models,[](const auto& pair){return !pair.second.used;});
         for(auto& [_,m]:models){m.mesh.clear();m.used=false;}
-        batches.clear();stream.clear();overrides.clear();ground.clear();
+        batches.clear();stream.clear();overrides.clear();ground.clear();lake.clear();
         instances=skinned=paletteBase=0;
     }
     Mesh& lookup(ID3D11Device* device,const studio::Project& project,const Object3D& item,float time){
@@ -770,6 +817,7 @@ struct DrawList{
                 state.previousTime=item.previousTime*item.animationSpeed;
                 state.previousLoop=state.previous!="death"&&state.previous!="hit"&&state.previous!="attack";
                 state.blend=item.blend;
+                studio::bindTracks(state,item);
                 if(!studio::gltfPalette(m.imported,state,palette)||palette.empty()||
                    stream.size()+palette.size()>524288)return primitives[0];
                 paletteBase=UINT(stream.size());
@@ -793,10 +841,10 @@ struct DrawList{
         for(auto& sec:result.sections)sec.overrides(images,p,item);
         return result;
     }
-    void terrain(ID3D11Device* d,const studio::Project& project,const studio::Terrain& t){
+    void terrain(ID3D11Device* d,const studio::Project& project,const studio::Terrain& t,bool ocean){
         if(!t.valid())return;
-        if(!ground.geometry||cached!=t){
-            cached=t;ground={};
+        if(!ground.geometry||lakeEnabled!=ocean||cached!=t){
+            cached=t;ground={};lake={};lakeEnabled=ocean;
             std::vector<GltfVertex> grid(t.heights.size());
             for(int z=0;z<t.n;++z)for(int x=0;x<t.n;++x){
                 auto i=z*t.n+x;
@@ -811,18 +859,71 @@ struct DrawList{
             std::vector<unsigned> indices;
             indices.reserve(6*(t.n-1)*(t.n-1));
             constexpr int tile=16;
+            // The 16-cell boundary is never decimated. On coarser rings use
+            // a fan only in the cells touching it, so any two LODs share an
+            // identical edge, including corner cells and steep silhouettes.
             for(int z=0;z<t.n-1;z+=tile)for(int x=0;x<t.n-1;x+=tile){
                 Block b;
-                b.offset=UINT(indices.size());
-                for(int v=z;v<std::min(t.n-1,z+tile);++v)for(int u=x;u<std::min(t.n-1,x+tile);++u){
-                    int i=v*t.n+u;
-                    for(int k:{i,i+t.n,i+1,i+1,i+t.n,i+t.n+1}){
-                        indices.push_back(k);
-                        b.bounds.include(grid[k].pos);
-                    }
-                }
-                b.count=UINT(indices.size())-b.offset;
+                b.x=x;b.z=z;
+                int endX=std::min(t.n-1,x+tile),endZ=std::min(t.n-1,z+tile);
+                for(int v=z;v<=endZ;++v)for(int u=x;u<=endX;++u)
+                    b.bounds.include(grid[v*t.n+u].pos);
+                b.refine=endX-x<tile||endZ-z<tile||
+                         (lakeEnabled&&b.bounds.lo.y<0&&b.bounds.hi.y>=0);
                 blocks.push_back(b);
+            }
+            bool lod=t.n>=65;
+            for(int level=0;level<(lod?3:1);++level)for(auto& b:blocks){
+                if(level&&b.refine)continue;
+                int size=1<<level;
+                auto& range=b.ranges[level];
+                range.offset=UINT(indices.size());
+                int lastZ=std::min(t.n-1,b.z+tile),lastX=std::min(t.n-1,b.x+tile);
+                for(int v=b.z;v<lastZ;v+=size)for(int u=b.x;u<lastX;u+=size){
+                    int i=v*t.n+u,down=size*t.n;
+                    if(size==1||(u>b.x&&u+size<lastX&&v>b.z&&v+size<lastZ)){
+                        for(int k:{i,i+down,i+size,i+size,i+down,i+down+size})
+                            indices.push_back(k);
+                        continue;
+                    }
+                    int center=i+(down+size)/2;
+                    auto edge=[&](int first,int step,bool seam){
+                        for(int k=0;k<size;){
+                            indices.push_back(center);
+                            indices.push_back(first+k*step);
+                            k+=seam?1:size;
+                            indices.push_back(first+k*step);
+                        }
+                    };
+                    edge(i,t.n,u==b.x);
+                    edge(i+down,1,v+size==lastZ);
+                    edge(i+down+size,-t.n,u+size==lastX);
+                    edge(i+size,-1,v==b.z);
+                }
+                range.count=UINT(indices.size())-range.offset;
+            }
+            // Mesh water only where at least one corner is submerged.
+            // A second index range and a vertex projection avoid duplicating
+            // up to 393,216 packed vertices for a fully flooded height field.
+            if(lakeEnabled){
+                bool wet=false;
+                for(auto& b:blocks)if(b.bounds.lo.y<0){
+                    b.wet.offset=UINT(indices.size());
+                    int endX=std::min(t.n-1,b.x+tile),endZ=std::min(t.n-1,b.z+tile);
+                    for(int z=b.z;z<endZ;++z)for(int x=b.x;x<endX;++x){
+                        int i=z*t.n+x;
+                        if(std::min({t.heights[i],t.heights[i+1],t.heights[i+t.n],t.heights[i+t.n+1]})>=0)continue;
+                        for(int k:{i,i+t.n,i+1,i+1,i+t.n,i+t.n+1})indices.push_back(k);
+                    }
+                    b.wet.count=UINT(indices.size())-b.wet.offset;
+                    wet|=b.wet.count>0;
+                }
+                if(wet){
+                    lake.geometry=ground.geometry;
+                    lake.vertices=ground.vertices;
+                    lake.bounds=ground.bounds;
+                    lake.bounds.lo.y=lake.bounds.hi.y=0;
+                }
             }
             D3D11_BUFFER_DESC desc{};
             desc.BindFlags=D3D11_BIND_INDEX_BUFFER;
@@ -837,6 +938,7 @@ struct DrawList{
         material.bind(1,images.projectMap(project,t.rock,true));
         ground.sections={material};
         add(ground,XMMatrixIdentity(),0xffffff,18,0,.88f,0);
+        if(ocean&&lake.vertices)add(lake,XMMatrixIdentity(),0xffffff,21,0,.22f,0);
     }
     void add(Mesh& mesh,FXMMATRIX world,unsigned rgb,float kind,float glow,float rough,float sel,float seed=0,float metallic=0,float flash=0,bool authored=false){
         if(!mesh.vertices||instances>=49152)return;
@@ -846,7 +948,7 @@ struct DrawList{
         if(!mesh.skin){
             Bounds bounds=mesh.bounds.transformed(world);
             eye=eyeFrustum.sees(bounds);
-            light=&mesh!=&primitives[aura]&&lightFrustum.sees(bounds);
+            light=(&mesh!=&primitives[aura] && &mesh!=&lake && lightFrustum.sees(bounds));
             if(!eye&&!light)return;
         }
         if(mesh.empty())batches.push_back(&mesh);
@@ -991,6 +1093,38 @@ struct World {
         }
         auraAt({0,0,-.183f*s.z},{s.x*1.64f,s.y*1.64f,1},light,space.unlocked?.33f:.21f);
     }
+    void flock(){
+        // Independent world-space orbits. Groups fade in beyond the near
+        // canopy and bank during their glide, never tracking a camera turn.
+        selected=0;
+        auto eye=space.camera.target;
+        constexpr float extent=97;
+        int gx=int(std::floor(eye.x/extent)),gz=int(std::floor(eye.z/extent));
+        for(int j=gz-2;j<=gz+2;++j)for(int i=gx-2;i<=gx+2;++i){
+            unsigned seed=unsigned(i)*2654435761u^unsigned(j)*2246822519u^unsigned(space.frontier.seed)*47677u;
+            float phase=time*.16f+random(seed)*XM_2PI;
+            float s=std::sin(phase),c=std::cos(phase);
+            float x=(i+.39f+random(seed)*.19f)*extent+25*s;
+            float z=(j+.21f+random(seed)*.33f)*extent+25*c;
+            float distance=std::hypot(eye.x-x,eye.z-z);
+            if(distance<28||distance>141)continue;
+            if((x-eye.x)*data.forward.x+(z-eye.z)*data.forward.z < -26)continue;
+            float h=std::max(0.f,space.terrain.height(x,z))+11+random(seed)*5;
+            float k=std::min({1.f,(distance-28)*.06f,(141-distance)*.049f});
+            for(int b=0;b<5;++b){
+                float flight=phase+.62f*b;
+                float beat=.28f+.72f*std::max(0.f,std::sin(flight*2));
+                float spread=9+28*beat*std::sin(time*5.68f+2.267f*b);
+                float bank=12*std::sin(flight*.91f);
+                float side=((b&1)?1.f:-1.f)*b*1.33f;
+                V3 at{x+c*1.42f*b-s*side,h+1.22f*std::sin(flight*2),z-s*1.42f*b-c*side};
+                root=transform({k,k,k},{0,90+XMConvertToDegrees(phase),bank},at);
+                part(gem,{},{.156f,.125f,.56f},0x283551,0,.66f);
+                for(float flip:{1.f,-1.f})
+                    part(wing,{},{flip*.92f,.92f,.92f},0x233551,0,.74f,0,{0,0,flip*spread});
+            }
+        }
+    }
     void object(ID3D11Device* device,const studio::Project& project,const Object3D& o,int focused){
         if(!o.visible)return;
         selected=(focused>0&&o.id==focused)?1.f:0.f;
@@ -1011,6 +1145,38 @@ struct World {
                 };
                 if(outside(data.upRay)||outside(data.rightRay))return;
             }
+        }
+        if(space.frontier.enabled&&o.id<0&&o.role==Role3D::Decor&&!painted(o)){
+            // Negative IDs are procedural, authored objects retain their
+            // original transforms, materials and view distance.
+            auto p=o.pos;
+            auto delta=p-space.camera.target;
+            float radius=32.f*float(space.frontier.radius);
+            float distance=std::sqrt(delta.x*delta.x+delta.z*delta.z);
+            if(distance>=radius)return;
+            float fade=std::clamp((radius-distance)/std::min(16.f,radius*.36f),0.f,1.f);
+            fade=fade*fade*(3-2*fade);
+            if(fade<.005f)return;
+            auto scale=o.size;
+            if(fade<1){
+                auto ground=space.terrain.height(p.x,p.z);
+                p.y=ground+(p.y-ground)*fade;
+                scale.y*=fade;
+                scale.z*=.33f+.67f*fade;
+                scale.x*=.33f+.67f*fade;
+            }
+            auto turns=o.rotation;
+            bool crown=o.shape==Mesh3D::Model||o.shape==Mesh3D::Pyramid;
+            bool wood=o.shape==Mesh3D::Cylinder;
+            if(crown){
+                float sway=.813f*std::sin(.243f*p.x+.177f*p.z+time*1.41f);
+                turns.z+=sway;
+                turns.x+=.51f*sway;
+            }
+            auto& mesh=wood?list.primitives[trunk]:list.lookup(device,project,o,time);
+            list.add(mesh,transform(scale,turns,p),o.color,crown?19.f:wood?20.f:22.f,
+                     o.glow,o.roughness,0,1-fade,o.metallic);
+            return;
         }
         root=transform({1,1,1},o.rotation,o.pos);
         if(o.role==Role3D::Light){
@@ -1064,7 +1230,8 @@ struct World {
     void build(ID3D11Device* device,ID3D11DeviceContext* dc,const studio::Project& project,int focused){
         list.begin(device,dc,data);
         for(const auto& o:space.objects)object(device,project,o,focused);
-        list.terrain(device,project,space.terrain);
+        if(space.scenery)for(const auto& o:*space.scenery)object(device,project,o,focused);
+        list.terrain(device,project,space.terrain,space.frontier.enabled&&space.frontier.lake);
         selected=0;
         root=XMMatrixIdentity();
         for(const auto& s:space.sparks){
@@ -1072,7 +1239,10 @@ struct World {
             part(gem,s.pos,{r,r*1.51f,r},s.color,.74f,.35f,0,{time*75,time*55,time*129});
             auraAt(s.pos,{r*4,r*4,1},s.color,.45f);
         }
-        if(space.terrain.valid())valley();else if(space.adventure)citadels();else ruins();
+        if(space.terrain.valid()){
+            valley();
+            if(space.frontier.enabled)flock();
+        }else if(space.adventure)citadels();else ruins();
     }
 };
 
@@ -1113,8 +1283,8 @@ class Renderer {
     DrawList list_;
     std::array<Target,2> targets_{};
     ComPtr<ID3D11DeviceContext> deferred_;
-    ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_;
-    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_;
+    ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_,lakeVS_;
+    ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_,waterPS_;
     ComPtr<ID3D11ShaderResourceView> noiseField_;
     ComPtr<ID3D11InputLayout> layout_,skinLayout_;
     ComPtr<ID3D11Buffer> constants_,instances_,bones_,surface_;
@@ -1156,9 +1326,9 @@ class Renderer {
         auto skin=vs("worldVS",skinVS_,true);
         vs("shadowVS",skinDepthVS_,true);
         ps("cutoutPS",cutoutPS_);
-        vs("shadowVS",depthVS_);vs("skyVS",skyVS_);
+        vs("shadowVS",depthVS_);vs("skyVS",skyVS_);vs("lakeVS",lakeVS_);
         ps("worldPS",worldPS_);ps("skyPS",skyPS_);ps("auraPS",auraPS_);
-        ps("landscapePS",landscapePS_);ps("solidPS",solidPS_);
+        ps("landscapePS",landscapePS_);ps("solidPS",solidPS_);ps("shallows",waterPS_);
         static_assert(sizeof(studio::GltfSkinVertex)==80&&sizeof(studio::GltfBone)==128);
         static_assert(sizeof(Surface)==32);
         static_assert(sizeof(GltfVertex)==48&&offsetof(GltfVertex,color)==24&&offsetof(GltfVertex,metallic)==28);
@@ -1312,19 +1482,21 @@ class Renderer {
         float x0=origin(space.camera.target.x),z0=origin(space.camera.target.z);
         camera.contactOrigin={x0,z0,density/side,0};
         std::array<unsigned char,side*side> pixels{};
-        for(const auto& o:space.objects){
-            if(!o.visible)continue;
+        auto footprint=[&](const Object3D& o){
+            if(!o.visible)return;
             bool actor=o.role==Role3D::Player||o.role==Role3D::Enemy;
-            bool tree=o.role==Role3D::Wall&&o.shape==Mesh3D::Cylinder&&o.color==0x805136;
-            if(!actor&&o.role!=Role3D::Wall&&o.role!=Role3D::Crate&&o.role!=Role3D::Beacon)continue;
+            bool generated=space.frontier.enabled&&o.id<0&&o.role==Role3D::Decor;
+            bool tree=o.shape==Mesh3D::Cylinder&&(generated||(o.role==Role3D::Wall&&o.color==0x805136));
+            if(generated&&o.shape==Mesh3D::Model)return;
+            if(!actor&&!generated&&o.role!=Role3D::Wall&&o.role!=Role3D::Crate&&o.role!=Role3D::Beacon)return;
             float x=(o.pos.x-x0)*density,z=(o.pos.z-z0)*density;
             float rx=std::clamp(o.size.x*.583f+(tree?1.6f:.418f),.42f,4.4f)*density;
             float rz=std::clamp(o.size.z*.583f+(tree?1.6f:.418f),.42f,4.4f)*density;
             float bound=std::max(rx,rz);
-            if(x+bound<0||x-bound>side||z+bound<0||z-bound>side)continue;
+            if(x+bound<0||x-bound>side||z+bound<0||z-bound>side)return;
             float dy=o.pos.y-o.size.y*.5f-space.terrain.height(o.pos.x,o.pos.z);
             float weight=(actor?202.f:tree?125.f:164.f)*std::clamp(1.04f-dy*.77f,0.f,1.f);
-            if(weight<1)continue;
+            if(weight<1)return;
             float a=XMConvertToRadians(o.rotation.y),c=std::cos(a),s=std::sin(a);
             for(int j=std::max(0,int(z-bound));j<std::min(side,int(z+bound)+1);++j)
             for(int i=std::max(0,int(x-bound));i<std::min(side,int(x+bound)+1);++i){
@@ -1334,7 +1506,9 @@ class Renderer {
                 auto& sample=pixels[j*side+i];
                 sample=std::max(sample,static_cast<unsigned char>(weight*f*f));
             }
-        }
+        };
+        for(const auto& o:space.objects)footprint(o);
+        if(space.scenery)for(const auto& o:*space.scenery)footprint(o);
         deferred_->UpdateSubresource(contacts_.Get(),0,nullptr,pixels.data(),side,0);
         deferred_->PSSetShaderResources(7,1,contactView_.GetAddressOf());
     }
@@ -1428,6 +1602,7 @@ public:
             dc->IASetInputLayout(m->skin?skinLayout_.Get():layout_.Get());
             auto vs=m->skin?(depthPass?skinDepthVS_.Get():skinVS_.Get()):
                             (depthPass?depthVS_.Get():worldVS_.Get());
+            if(m==&list_.lake)vs=lakeVS_.Get();
             dc->VSSetShader(vs,nullptr,0);
             ID3D11Buffer* streams[]={m->geometry.Get(),instances_.Get()};
             const UINT stride[]={m->skin?UINT(sizeof(studio::GltfSkinVertex)):UINT(sizeof(GltfVertex)),sizeof(Instance)};
@@ -1436,14 +1611,15 @@ public:
             auto section=[&](const Section& s){
                 bool mask=(s.surface.flags&1)&&s.surface.alphaCutoff>0;
                 if(depthPass)dc->PSSetShader(mask?cutoutPS_.Get():nullptr,nullptr,0);
-                else dc->PSSetShader(m==&list_.ground?landscapePS_.Get():mask?worldPS_.Get():
+                else dc->PSSetShader(m==&list_.ground?landscapePS_.Get():m==&list_.lake?waterPS_.Get():
+                                    mask?worldPS_.Get():
                                     m==glow?auraPS_.Get():solidPS_.Get(),nullptr,0);
                 if(!depthPass||mask){
                     dc->UpdateSubresource(surface_.Get(),0,nullptr,&s.surface,0,0);
                     dc->PSSetShaderResources(1,UINT(s.maps.size()),s.maps.data());
                 }
                 if(!depthPass&&s.surface.flags)++textureCount;
-                if(m==&list_.ground){
+                if(m==&list_.ground||m==&list_.lake){
                     dc->IASetIndexBuffer(list_.fieldIndices.Get(),DXGI_FORMAT_R32_UINT,0);
                     auto& frustum=depthPass?list_.lightFrustum:list_.eyeFrustum;
                     UINT start=0,span=0;
@@ -1453,9 +1629,16 @@ public:
                         triangles+=span/3;++draws;span=0;
                     };
                     for(auto& b:list_.blocks){
-                        if(!frustum.sees(b.bounds)){emit();continue;}
-                        if(!span)start=b.offset;
-                        span+=b.count;
+                        auto bounds=b.bounds;
+                        auto range=b.wet;
+                        if(m==&list_.lake){
+                            if(!range.count)continue;
+                            bounds.lo.y=bounds.hi.y=0;
+                        }else range=b.choose(camera.eyeTime,space.frontier.enabled&&!depthPass);
+                        if(!frustum.sees(bounds)){emit();continue;}
+                        if(span&&start+span!=range.offset)emit();
+                        if(!span)start=range.offset;
+                        span+=range.count;
                     }
                     emit();
                     return;
