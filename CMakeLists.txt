@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FuyaEngine VERSION 1.5.0 LANGUAGES CXX)
+project(FuyaEngine VERSION 2.0.0 LANGUAGES CXX)
 include(CTest)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
@@ -43,7 +43,27 @@ target_include_directories(fuya_data SYSTEM PRIVATE "${FUYA_CGLTF}")
 target_compile_definitions(fuya_data PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 add_library(fuya_graphics STATIC src/canvas.cpp)
 target_compile_definitions(fuya_graphics PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(fuya_graphics PUBLIC fuya_data PRIVATE d3d11 d3dcompiler dxgi d2d1 dwrite windowscodecs ole32)
+target_link_libraries(fuya_graphics PUBLIC fuya_data PRIVATE d3d12 d3d11 d3dcompiler dxgi d2d1 dwrite windowscodecs ole32)
+# Compile both variants on the development PC. The exported EXE contains
+# DXIL bytecode, so no shader compiler DLLs need to ship with a game.
+get_filename_component(FUYA_KITS "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots;KitsRoot10]" ABSOLUTE)
+find_program(FUYA_DXC NAMES dxc.exe HINTS
+  "${FUYA_KITS}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
+  "$ENV{WindowsSdkDir}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
+  "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64")
+if(FUYA_DXC)
+  set(FUYA_PROBE "${CMAKE_CURRENT_SOURCE_DIR}/src/dx_probe.hlsl")
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dx_compute.h" "${CMAKE_CURRENT_BINARY_DIR}/dx_rays.h"
+    COMMAND "${FUYA_DXC}" -nologo -T cs_6_0 -E ComputeProbe -O3 -Fh dx_compute.h -Vn fuyaCompute "${FUYA_PROBE}"
+    COMMAND "${FUYA_DXC}" -nologo -T lib_6_3 -DHARDWARE=1 -O3 -Fh dx_rays.h -Vn fuyaRays "${FUYA_PROBE}"
+    DEPENDS "${FUYA_PROBE}" VERBATIM)
+  target_sources(fuya_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/dx_compute.h" "${CMAKE_CURRENT_BINARY_DIR}/dx_rays.h")
+  target_include_directories(fuya_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_definitions(fuya_graphics PRIVATE FUYA_RAY_SHADERS=1)
+else()
+  message(WARNING "DXC not found. D3D12 present enabled with legacy shader tracing. Install Windows SDK DXC or set FUYA_DXC to enable native D3D12 compute and DXR.")
+endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/src/bake_programs.cmake")
 add_library(fuya STATIC src/runtime.cpp src/effects.cpp src/curve.cpp)
 add_library(Fuya::Runtime ALIAS fuya)
 target_compile_definitions(fuya PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -124,6 +144,10 @@ add_library(FuyaSession STATIC studio/session.cpp studio/reactor.cpp studio/skyw
 target_include_directories(FuyaSession PUBLIC studio)
 target_link_libraries(FuyaSession PUBLIC Fuya::Project Fuya::Gameplay)
 fuya_win(FuyaSession)
+add_custom_command(TARGET FuyaSession POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/assets/scan" "$<TARGET_FILE_DIR:FuyaSession>/assets/scan" VERBATIM)
+install(DIRECTORY assets/scan DESTINATION assets FILES_MATCHING PATTERN "*.glb")
+
 add_library(FuyaTools STATIC studio/extensions.cpp studio/catalog.cpp)
 fuya_win(FuyaTools)
 target_link_libraries(FuyaTools PUBLIC FuyaSession PRIVATE fuya_lua winsqlite3 ole32)

@@ -320,6 +320,20 @@ void App::smokeHighlands(const fs::path& dir){
     go(Op::Stop);go(Op::Export);
     check(!s.exported.empty()&&fs::exists(s.exported),"export Frost");
     fs::copy_file(s.exported,dir/"Frost.exe",fs::copy_options::overwrite_existing);
+    auto summitPath=root/"Summit"/"Summit.fuya";
+    check(s.ruins(summitPath,false,true,false,false,false,false,false,false,true)&&s.open(summitPath),"create Summit");
+    defaults();setup=0;selectedLayout=0;messages.clear();select3D(0);resetOrbit();draw(4);
+    check(s.project.space.temporal&&s.project.space.virtualGeometry&&s.project.space.virtualTextures,"v14 fields");
+    revealPanel(Properties);check(recallView(0),"summit bookmark");draw(18);paint(dir/"world20.png");
+    check(recallView(1),"portrait");draw(14);paint(dir/"portrait20.png");
+    check(recallView(3),"granite");draw(22);paint(dir/"detail20.png");
+    recallView(0);go(Op::PlayHere);draw(6);pad={};pad.interact=true;tick();pad={};tick();
+    for(int i=0;i<160;++i){pad.up=true;pad.sprint=i>35;tick();if(i%15==0)draw(1);}
+    pad={};revealPanel(Monitor);draw(18);paint(dir/"profile20.png");
+    check(s.running&&s.game.world().journal.node==2&&s.game.world().space.shifts&&stage.streaming().terrainBytes,"Summit play");
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export Summit");
+    fs::copy_file(s.exported,dir/"Summit.exe",fs::copy_options::overwrite_existing);
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }

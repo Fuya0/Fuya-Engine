@@ -493,7 +493,14 @@ void parse(const cgltf_data& d,GltfModel& model){
             V3 base{1,1,1};
             GltfPart m;
             UV uv;
+            unsigned finish=0;
             if(auto* mat=mesh.material){
+                // Pack the optional finish in the unused high byte of RGB.
+                // Keep named glTF materials portable to other PBR viewers.
+                if(mat->name){
+                    constexpr std::string_view profiles[]{"Fuya.Skin","Fuya.Alloy","Fuya.Wool","Fuya.Iris","Fuya.Hair"};
+                    for(unsigned profile=0;profile<std::size(profiles);++profile)if(profiles[profile]==mat->name)finish=(profile+1)<<24;
+                }
                 uv=textureViews(d,*mat,m);
                 if(mat->has_pbr_metallic_roughness){
                     auto& p=mat->pbr_metallic_roughness;
@@ -517,7 +524,7 @@ void parse(const cgltf_data& d,GltfModel& model){
                 auto p=readVector(pos,j,3);
                 auto n=norm?readVector(norm,j,3):F4{};
                 auto c=color?readVector(color,j,color->type==cgltf_type_vec3?3:4):F4{1,1,1,1};
-                point.vertex={{p.x,p.y,p.z},{n.x,n.y,n.z},rgb(base,c),m.metallic,m.roughness,m.glow};
+                point.vertex={{p.x,p.y,p.z},{n.x,n.y,n.z},rgb(base,c)|finish,m.metallic,m.roughness,m.glow};
                 if(coords){
                     auto t=readVector(coords,j,2);
                     point.vertex.u=uv.x+uv.sx*t.x*c0-uv.sy*t.y*s0;

@@ -141,7 +141,7 @@ struct Object3D {
     PrefabLink prefab;
     MotionMatcher matching;
     DetailPolicy detail{};
-    bool lightMarker{true}; // The visible lamp is optional, independent of light emission.
+    bool lightMarker{true}; // Hide the visible lamp or wall proxy without disabling light / collision.
     unsigned liveSurface{};
     Motion3D lastMotion{Motion3D::Idle};
     // Transient pose of the two playing clips.
@@ -209,6 +209,7 @@ struct Space {
     Weather3D weather;
     Lighting3D lighting;
     Coordinates coordinates;
+    bool virtualGeometry{},virtualTextures{},temporal{},closeFocus{};
     unsigned shifts{};
     WorldPoint origin()const{
         auto a=coordinates.enabled?coordinates.anchor:WorldPoint{};

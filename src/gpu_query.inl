@@ -85,6 +85,10 @@ public:
         }
         current_.status=GpuStatus::Busy;
     }
+    void temporal(unsigned age){
+        current_.temporalViews++;
+        current_.historyFrames=std::max(current_.historyFrames,age);
+    }
     void geometry(unsigned instances,unsigned reused,unsigned bytes,unsigned postPasses){
         current_.instances+=instances;
         current_.cachedInstances+=reused;
@@ -94,6 +98,15 @@ public:
     void pathLighting(unsigned steps,unsigned rays,unsigned triangles,unsigned nodes){
         current_.giBounces=std::max(current_.giBounces,steps);
         current_.traceRays+=rays;current_.traceTriangles+=triangles;current_.traceNodes+=nodes;
+    }
+    void virtualStats(unsigned visible,unsigned culled,unsigned resident,unsigned transfers,unsigned fallbacks,
+                      unsigned geoBytes,unsigned pages,unsigned uploads,unsigned misses,unsigned pageBytes){
+        current_.clusterVisible+=visible;current_.clusterCulled+=culled;
+        current_.clusterResident=std::max(current_.clusterResident,resident);
+        current_.clusterUploads+=transfers;current_.clusterFallbacks+=fallbacks;current_.clusterBytes+=geoBytes;
+        current_.virtualPages=std::max(current_.virtualPages,pages);
+        current_.virtualUploads+=uploads;current_.virtualMisses+=misses;
+        current_.virtualBytes=std::max(current_.virtualBytes,pageBytes);
     }
     void illumination(unsigned cascades,unsigned draws,unsigned probes,unsigned fog){
         current_.shadowCascades+=cascades;current_.shadowDraws+=draws;

@@ -3,7 +3,7 @@
 // Per-corner UV and normal discontinuities stay separate at that position.
 DetailMesh makeDetailMesh(const std::vector<GltfVertex>& source,const std::vector<GltfPart>& parts,int level){
     DetailMesh out;
-    if((level!=1&&level!=2)||source.size()<3*600||source.size()%3||source.size()>1500000)return out;
+    if((level<1||level>3)||source.size()<3*600||source.size()%3||source.size()>1500000)return out;
     V3 lo=source.front().pos,hi=lo;
     for(auto& v:source){
         auto p=v.pos;
@@ -16,6 +16,7 @@ DetailMesh makeDetailMesh(const std::vector<GltfVertex>& source,const std::vecto
     if(!(width>1.e-8f)||!std::isfinite(width))return out;
     int resolution=std::clamp(int(std::sqrt(float(source.size())/3)*.22f),12,96);
     if(level==2)resolution/=2;
+    if(level==3)resolution=std::clamp(resolution/4,10,16); // static shadow / feedback proxy
     const int side=resolution+1;
     std::vector<int> indices(side*side*side,-1);
     struct Group {

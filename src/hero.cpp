@@ -1,6 +1,7 @@
 #include "fuya/gltf.hpp"
 #include <DirectXMath.h>
 #include <array>
+#include <bit>
 #include <format>
 #include <map>
 #include <numbers>
@@ -12,16 +13,17 @@ namespace {
 using namespace DirectX;
 constexpr float tau=2*std::numbers::pi_v<float>;
 enum Part { Hip,Body,Head,ArmR,HandR,ArmL,HandL,LegR,FootR,LegL,FootL,Cape,Hem,Blade,Crest,AnkleR,AnkleL,WristR,WristL,Total };
-enum Finish { Ink,Cloth,Steel,Gold,Ivory,Sash,Light,Shade,Flash };
+enum Finish { Ink,Cloth,Steel,Gold,Ivory,Sash,Light,Shade,Flash,
+    SkinTone,Lips,Sclera,Iris,Hair,Obsidian,Glint,Patina,Lining,FinishCount };
 struct Paint {unsigned color;float metal,rough,emission;};
 struct Slice {float y,rx,rz,dx{},dz{};};
 struct Bone {const char* name;int parent;V3 pivot;};
-struct MeshPoint {V3 p,n;unsigned char joint[4]{};float weight[4]{1,0,0,0};};
+struct MeshPoint {V3 p,n;unsigned char joint[4]{};float weight[4]{1,0,0,0};V3 shade{1,1,1};float u{},v{};};
 struct Actor {
-    bool guard{},mentor{};
+    bool guard{},mentor{},regalia{};
     std::array<Bone,Total> bones;
-    std::array<Paint,9> palette;
-    std::array<std::vector<MeshPoint>,9> faces;
+    std::array<Paint,FinishCount> palette;
+    std::array<std::vector<MeshPoint>,FinishCount> faces;
     explicit Actor(bool enemy):guard(enemy){
         palette={{
             {0x1b2039,.12f,.56f,0},{0x244e85,.18f,.6f,0},{0x7d98b7,.77f,.32f,0},
@@ -88,6 +90,7 @@ struct Actor {
         loft(j,m,p.x,p.z,5,{{p.y-r.y,0,0},{p.y,r.x,r.z},{p.y+r.y,0,0,lean,pitch}});
     }
 #include "sentinel.inl"
+#include "ranger.inl"
     void torso(){
         if(guard){
             loft(Hip,Cloth,0,0,7,{{.63f,.27f,.22f},{.82f,.39f,.31f},{1,.34f,.27f}});
@@ -329,6 +332,38 @@ struct Writer {
         }
         return format(R"(,"min":[{},{},{}],"max":[{},{},{}])",a.x,a.y,a.z,b.x,b.y,b.z);
     }
+    // Preserve colour seams, normal splits and weight transitions exactly.
+    // Colour and UV are standard glTF attributes; a viewer without Fuya's
+    // optional profiles can still display the original PBR artwork.
+    void detailedPrimitive(int material,const std::vector<MeshPoint>& faces){
+        constexpr const char* label[FinishCount]={"Fuya.Wool","Fuya.Wool","Fuya.Alloy","Fuya.Alloy","Fuya.Alloy",
+            "Fuya.Wool","Beryl","Leather","Fuya.Alloy","Fuya.Skin","Fuya.Skin","Fuya.Iris","Fuya.Iris","Fuya.Hair",
+            "Carbon","Wet","Fuya.Alloy","Fuya.Wool"};
+        auto& mat=materials.back();
+        mat.insert(1,format(R"("name":"{}",)",label[material]));
+        using Bits=std::array<std::uint32_t,sizeof(MeshPoint)/sizeof(std::uint32_t)>;
+        std::map<Bits,unsigned> unique;
+        std::vector<unsigned> index;
+        std::vector<V3> p,n,dye;
+        std::vector<std::array<unsigned char,4>> joints;
+        std::vector<XMFLOAT4> weights;
+        std::vector<XMFLOAT2> uv;
+        index.reserve(faces.size());
+        for(auto& v:faces){
+            auto [found,inserted]=unique.emplace(std::bit_cast<Bits>(v),unsigned(p.size()));
+            index.push_back(found->second);
+            if(!inserted)continue;
+            p.push_back(v.p);n.push_back(v.n);
+            dye.push_back({std::clamp(v.shade.x,0.f,1.f),std::clamp(v.shade.y,0.f,1.f),std::clamp(v.shade.z,0.f,1.f)});
+            joints.push_back({v.joint[0],v.joint[1],0,0});
+            weights.emplace_back(v.weight);uv.emplace_back(v.u,v.v);
+        }
+        auto xyz=attr(p,"VEC3",bounds(p)),normal=attr(n,"VEC3"),color=attr(dye,"VEC3");
+        auto bind=attr(joints,"VEC4","",5121),influence=attr(weights,"VEC4");
+        auto tex=attr(uv,"VEC2"),order=attr(index,"SCALAR","",5125);
+        meshes.push_back(format(R"({{"attributes":{{"POSITION":{},"NORMAL":{},"COLOR_0":{},"JOINTS_0":{},"WEIGHTS_0":{},"TEXCOORD_0":{}}},"indices":{},"material":{}}})",
+            xyz,normal,color,bind,influence,tex,order,materials.size()-1));
+    }
     void mesh(const Actor& actor){
         for(unsigned i=0;i<actor.faces.size();++i){
             auto& faces=actor.faces[i];
@@ -341,6 +376,7 @@ struct Writer {
             float e=material.emission;
             materials.push_back(format(R"({{"doubleSided":true,"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},1],"metallicFactor":{},"roughnessFactor":{}}},"emissiveFactor":[{},{},{}]}})",
                 c(16),c(8),c(0),material.metal,material.rough,c(16)*e,c(8)*e,c(0)*e));
+            if(actor.regalia){detailedPrimitive(int(i),faces);continue;}
             std::vector<V3> p,n;
             std::vector<std::array<unsigned char,4>> b;
             std::vector<XMFLOAT4> w;
@@ -553,6 +589,10 @@ struct Writer {
         return file;
     }
 };
+}
+std::string sentinelGlb20(){
+    Actor hiker(false);hiker.ranger();
+    return Writer{}.build(hiker,true);
 }
 std::string sentinelGlb(){
     Actor hiker(false);hiker.sentinel();

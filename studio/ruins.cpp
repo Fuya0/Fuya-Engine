@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include <cstring>
+#include <windows.h>
 #include <sstream>
 #include "surface_tiles.hpp"
 #include "fuya/gltf.hpp"
@@ -165,13 +166,15 @@ struct Valley {
 #include "wilds.inl"
 #include "frost_art.inl"
 #include "frontier.inl"
+#include "summit.inl"
 }
 
-bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn,bool frontier,bool horizon,bool tides,bool wilds,bool frost){
+bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn,bool frontier,bool horizon,bool tides,bool wilds,bool frost,bool summit){
+    frost=frost||summit;
     wilds=wilds||frost;
     if(fs::exists(path))return say(L"项目已存在，请选择其他名称",true);
     Project p;p.title=blank?utf8(path.stem().wstring()):"风塔遗迹";p.sceneName=blank?"冒险场景":"序章";
-    p.assets.push_back({"ranger.glb",Kind::Mesh,frost?sentinelGlb():wilds?travellerGlb():heroGlb(false)});
+    p.assets.push_back({"ranger.glb",Kind::Mesh,summit?sentinelGlb20():frost?sentinelGlb():wilds?travellerGlb():heroGlb(false)});
     p.assets.push_back({"guardian.glb",Kind::Mesh,heroGlb(true)});
     int index=0;
     for(auto* sound:{"slash.wav","impact.wav","hurt.wav","dash.wav","shatter.wav","crystal.wav","portal.wav","jump.wav"})
@@ -213,6 +216,7 @@ bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn,boo
         p.activate(2);
     }
     std::error_code ec;fs::create_directories(path.parent_path(),ec);std::string error;
+    if(summit&&!summitPass(p,error))return say(L"扫描资产导入失败  "+wide(error),true);
     if(ec||!saveProject(p,path,error))return say(L"冒险工程创建失败  "+wide(error),true);
     project=std::move(p);initDocument(path);selection=0;
     return say(L"F6 试玩本区    ·    右键转镜头    ·    J 挥剑    ·    K 闪避    ·    F 营火治疗");

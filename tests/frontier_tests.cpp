@@ -37,11 +37,11 @@ void verifyPages(const Space& live,const StreamProfile& stats){
     std::cout<<"land "<<triangles<<" triangles, "<<waves<<" water, LOD "<<stats.levels[0]<<"/"
              <<stats.levels[1]<<"/"<<stats.levels[2]<<", payload "<<stats.terrainBytes<<" bytes\n";
 }
-void run(bool horizon,bool tides=false,bool wilds=false,bool frost=false){
+void run(bool horizon,bool tides=false,bool wilds=false,bool frost=false,bool summit=false){
     auto dir=fs::current_path()/".codex"/"qa"/("open-"+std::to_string(GetTickCount64()));
     Session editor;
-    auto file=dir/(frost?"Frost.fuya":wilds?"Wilds.fuya":tides?"Tides.fuya":horizon?"Horizon.fuya":"Mist.fuya");
-    if(!editor.ruins(file,false,true,false,!horizon,horizon&&!tides,tides&&!wilds,wilds&&!frost,frost))throw std::runtime_error(utf8(editor.message));
+    auto file=dir/(summit?"Summit.fuya":frost?"Frost.fuya":wilds?"Wilds.fuya":tides?"Tides.fuya":horizon?"Horizon.fuya":"Mist.fuya");
+    if(!editor.ruins(file,false,true,false,!horizon,horizon&&!tides,tides&&!wilds,wilds&&!frost,frost&&!summit,summit))throw std::runtime_error(utf8(editor.message));
     std::string error;
     Project p;
     if(!loadProject(p,file,error))throw std::runtime_error(error);
@@ -88,7 +88,7 @@ void run(bool horizon,bool tides=false,bool wilds=false,bool frost=false){
         m.find(1)->matching.cadence=-1;check(!saveProject(p,file,error),"negative search rate");m.find(1)->matching.cadence=12;
         m.terrain.trailPins[0].y=900;check(!saveProject(p,file,error),"invalid grade");m.terrain.trailPins[0].y=22;
     }else if(tides){
-        check(m.marks.size()==6&&m.weather.enabled&&m.paging&&m.find(1)->body.source=="mentor.glb","coast settings");
+        check((summit?m.marks.size()>=6:m.marks.size()==6)&&m.weather.enabled&&m.paging&&m.find(1)->body.source=="mentor.glb","coast settings");
         Space edit;edit.terrain=m.terrain;edit.frontier=m.frontier;edit.paging=true;
         previewRegion(edit,{});auto snapshot=edit.pages;Terrain before=edit.terrain;
         edit.terrain.heights[32*257+32]+=1;
@@ -111,6 +111,7 @@ void run(bool horizon,bool tides=false,bool wilds=false,bool frost=false){
     Game g;g.saveFolder(dir/"saves");
     if(!g.start(p,error,true))throw std::runtime_error(error);
     auto& live=g.world().space;
+    if(summit)check(live.temporal&&live.virtualGeometry&&live.virtualTextures&&live.closeFocus&&m.marks.size()>=5,"summit rendering");
     if(frost){
         check(live.coordinates.enabled&&live.lighting.trace&&live.lighting.bounces>=2,"geodetic level");
         check(live.shifts==1&&live.terrain.offsetZ==-896&&std::abs(live.find(1)->pos.z)<1,"localised spawn");
@@ -278,6 +279,6 @@ void run(bool horizon,bool tides=false,bool wilds=false,bool frost=false){
 }
 int main(){
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    try{run(true,true,true,true);run(true,true,true);run(true,true);run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    try{run(true,true,true,true,true);run(true,true,true,true);run(true,true,true);run(true,true);run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     CoUninitialize();
 }

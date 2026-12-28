@@ -45,9 +45,12 @@ cbuffer Film : register(b0){
     float2 stepUV;
     float gain,contrast;
     float saturation,bloom,vignette,aa;
+    float focalPlane,aperture;
+    float2 reserved;
 };
 Texture2D frame : register(t0);
 Texture2D light : register(t1);
+Texture2D<float> linearZBuffer : register(t2);
 SamplerState linearEdge : register(s0);
 
 struct Screen {float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};
@@ -97,9 +100,33 @@ float3 antialias(float2 uv,float3 center){
     float l=lum(b);
     return lerp(center,(l<lo||l>hi)?a:b,aa);
 }
+// Single-focus disk gather. Compare signed circles of confusion so a
+// background sample cannot paint over silhouettes at the focal plane.
+float circle(float2 uv){
+    float z=linearZBuffer.Load(int3(saturate(uv)*(1./stepUV-1.),0));
+    return clamp(1.-focalPlane*max(0.,1.-z)/.075,-1.,1.);
+}
+float3 lens(float2 uv,float3 center){
+    float coc=circle(uv);
+    float radius=aperture*smoothstep(.14,.87,abs(coc));
+    [branch] if(radius<.55)return center;
+    float2 spin=float2(1,0);
+    float3 sum=center;
+    float weight=1.;
+    [unroll] for(int i=0;i<18;++i){
+        float2 q=uv+spin*(radius*sqrt((i+.5)/18.))*stepUV;
+        float z=circle(q);
+        float w=saturate(1.1-2.3*abs(z-coc));
+        sum+=at(q)*w;
+        weight+=w;
+        spin=mul(spin,float2x2(-.73737,.67549,-.67549,-.73737));
+    }
+    return sum/weight;
+}
 float4 grade(Screen p):SV_TARGET{
     float3 c=at(p.uv);
     [branch] if(aa>0)c=antialias(p.uv,c);
+    [branch] if(aperture>0)c=lens(p.uv,c);
     [branch] if(bloom>0){
         float3 glow=light.SampleLevel(linearEdge,p.uv,0).rgb;
         c+=glow*bloom*(1.-.86*c);
@@ -139,12 +166,13 @@ float4 grade(Screen p):SV_TARGET{
         edge.MaxLOD=D3D11_FLOAT32_MAX;
         check(d->CreateSamplerState(&edge,&sampler_),"Create film sampler");
         D3D11_BUFFER_DESC cb{};
-        cb.ByteWidth=32;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        cb.ByteWidth=48;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         check(d->CreateBuffer(&cb,nullptr,&params_),"Create film controls");
     }
 public:
     UINT apply(ID3D11Device* d,ID3D11DeviceContext* dc,ID2D1DeviceContext* painter,
-               ID3D11Texture2D* scene,FilmFrame& out,UINT w,UINT h,const studio::PostFX& fx){
+               ID3D11Texture2D* scene,FilmFrame& out,UINT w,UINT h,const studio::PostFX& fx,
+               ID3D11ShaderResourceView* depth,float focus){
         if(!params_)setup(d);
         bool glow=fx.bloom>0;
         out.ensure(d,painter,scene,w,h,glow);
@@ -153,7 +181,8 @@ public:
         dc->IASetInputLayout(nullptr);
         dc->VSSetShader(vertex_.Get(),nullptr,0);
         const float settings[]={1.f/w,1.f/h,std::exp2(.5f*fx.exposure),fx.contrast,
-                                fx.saturation,fx.bloom,fx.vignette,fx.antialias};
+                                fx.saturation,fx.bloom,fx.vignette,fx.antialias,
+                                focus,depth?(.0105f*h)*std::clamp((4-focus)*.5f,0.f,1.f):0.f,0,0};
         dc->UpdateSubresource(params_.Get(),0,nullptr,settings,0,0);
         dc->PSSetConstantBuffers(0,1,params_.GetAddressOf());
         dc->PSSetSamplers(0,1,sampler_.GetAddressOf());
@@ -175,7 +204,10 @@ public:
             pass(horizontal_.Get(),out.temp,out.bloom.view.Get(),w/4,h/4);
             pass(vertical_.Get(),out.bloom,out.temp.view.Get(),w/4,h/4);
         }
+        dc->PSSetShaderResources(2,1,&depth);
         pass(grade_.Get(),out.output,out.sourceView.Get(),w,h,glow?out.bloom.view.Get():nullptr);
+        depth=nullptr;
+        dc->PSSetShaderResources(2,1,&depth);
         return glow?4:1;
     }
 };

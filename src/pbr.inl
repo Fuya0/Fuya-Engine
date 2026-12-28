@@ -11,6 +11,7 @@ float3 toLinear(float3 s){
 }
 )sh"
 #include "live_material.inl"
+#include "complexion.inl"
 R"sh(
 float3 schlick(float3 f0,float cosine){
     float r=saturate(1-cosine);
@@ -199,7 +200,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         n=normalize(n-sign(det)*(ddx(bump)*d1+ddy(bump)*d2)/max(.00001,abs(det)));
     }else if(flags!=0){
         if(flags&1){
-            float4 texel=albedoTex.Sample(tile,uv);
+            float4 texel=modelBase(uv);
             if(alphaTest)clip(texel.a-alphaCutoff);
             albedo*=texel.rgb;
         }
@@ -211,6 +212,8 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         if(flags&8)ao*=lerp(1.,aoTex.Sample(tile,uv).r,occlusionStrength);
         if(flags&16)emissive=emissiveTex.Sample(tile,uv).rgb*max(0.,emission);
     }
+    int finish=mat==13&&!live?int(round(p.uvPaint.z)):0;
+    [branch] if(finish>0)surfaceDetail(finish,p.uvPaint.xy,pos,dist,n,albedo,rough,ao);
     rough=clamp(rough,.065,1.);
     float nl=saturate(dot(n,SUN)),nv=clamp(dot(n,v),.001,1.);
     float3 halfDir=SUN+v;
@@ -230,6 +233,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
     float3 spec=D*G*F/max(.00001,4*nl*nv);
     float3 diffuse=(1.-F)*(1.-metal)*albedo*.318309886;
     float3 direct=(diffuse+spec)*nl*shadow*sunColor*sunLight.w*2.44;
+    [branch] if(finish>0)direct+=fibreLight(finish,n,v,albedo,sunColor,sunLight.w,shadow,nl,nv);
     if(VALLEY){
         // The shadow of moving cloud banks is anchored to world coordinates,
         // with a cool lunar key for the final pass through the valley.
@@ -256,6 +260,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         // angles don't brighten the whole trail.
         rim*=mat==13?1.21:(mat==18?.02:.368);
     }
+    if(finish>0)rim*=.16;
     float3 color=film(direct*(1.-.72*contact)+indirect*(1.-contact)+.217*rim*accent+glow);
     color=lerp(color,float3(1,.89,.743),saturate(p.material.y)*.91);
     if(p.params.z>.5)color=lerp(color,float3(1,.719,.2),.207+rim*.79);

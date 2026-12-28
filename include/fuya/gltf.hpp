@@ -126,6 +126,7 @@ bool advanceMatching(Object3D&,MotionPlayback&,Motion3D requested,float dt,
                      float& fadeTime,float& previousRate,float& eventFrom,float& eventTo);
 std::string travellerGlb();
 std::string sentinelGlb();
+std::string sentinelGlb20();
 std::string heroGlb(bool enemy);
 std::string bossGlb();
 std::string mentorGlb();

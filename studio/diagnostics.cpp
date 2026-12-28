@@ -110,7 +110,7 @@ const char* gpuStatus(fuya::GpuStatus state) {
     using enum fuya::GpuStatus;
     switch(state) {
     case Pending:return "异步回读中";
-    case Valid:return "D3D11 硬件";
+    case Valid:return "GPU 硬件";
     case Disjoint:return "时钟无效";
     case Busy:return "查询环已满";
     case Software:return "WARP 软件渲染";
@@ -133,16 +133,19 @@ void saveHistory(App& app) {
         std::ofstream csv;
         csv.exceptions(std::ios::failbit|std::ios::badbit);
         csv.open(path,std::ios::binary);
-        csv<<"frame,interval_ms,logic_cpu_ms,views_cpu_ms,ui_cpu_ms,working_set_mib,steps,contacts,particles,ui_triangles,physics_cpu_ms,lua_cpu_ms,lua_calls,lua_instances,lua_heap_bytes,gpu_frame_id,gpu_status,frame_gpu_ms,viewport_gpu_ms,geometry_gpu_ms,ui_gpu_ms,spatial_draws,spatial_triangles,spatial_passes,instances,cached_instances,instance_bytes,post_passes,terrain_pages,page_uploads,page_releases,terrain_bytes,page_draws,shadow_cascades,shadow_draws,gi_probes,fog_steps,gi_bounces,probe_rays,ray_triangles,bvh_nodes\r\n";
+        csv<<"frame,interval_ms,logic_cpu_ms,views_cpu_ms,ui_cpu_ms,working_set_mib,steps,contacts,particles,ui_triangles,physics_cpu_ms,lua_cpu_ms,lua_calls,lua_instances,lua_heap_bytes,gpu_frame_id,gpu_status,frame_gpu_ms,viewport_gpu_ms,geometry_gpu_ms,ui_gpu_ms,spatial_draws,spatial_triangles,spatial_passes,instances,cached_instances,instance_bytes,post_passes,terrain_pages,page_uploads,page_releases,terrain_bytes,page_draws,shadow_cascades,shadow_draws,gi_probes,fog_steps,gi_bounces,probe_rays,ray_triangles,bvh_nodes,taa_views,taa_age,clusters_drawn,clusters_culled,cluster_pages,cluster_uploads,cluster_fallbacks,cluster_upload_bytes,color_pages,color_uploads,color_misses,color_bytes\r\n";
         int frame{};
-        for(const auto& v:app.samples)csv<<std::format("{},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{},{},{},{},{:.5f},{:.5f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+        for(const auto& v:app.samples)csv<<std::format("{},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{},{},{},{},{:.5f},{:.5f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
             ++frame,v.frame,v.logic,v.views,v.render,v.resident,v.steps,int(v.contacts),int(v.particles),v.triangles,
             v.physics,v.script,v.calls,v.scripts,v.luaBytes,v.gpu.frame,gpuStatus(v.gpu.status),
             gpuCell(v.gpu.totalMs),gpuCell(v.gpu.viewMs),gpuCell(v.gpu.spatialMs),gpuCell(v.gpu.uiMs),
             v.gpu.draws,v.gpu.triangles,v.gpu.passes,v.gpu.instances,v.gpu.cachedInstances,v.gpu.instanceBytes,v.gpu.postPasses,
             v.gpu.terrainPages,v.gpu.pageUploads,v.gpu.pageReleases,v.gpu.terrainBytes,v.gpu.pageDraws,
             v.gpu.shadowCascades,v.gpu.shadowDraws,v.gpu.probeCount,v.gpu.fogSteps,
-            v.gpu.giBounces,v.gpu.traceRays,v.gpu.traceTriangles,v.gpu.traceNodes);
+            v.gpu.giBounces,v.gpu.traceRays,v.gpu.traceTriangles,v.gpu.traceNodes,
+            v.gpu.temporalViews,v.gpu.historyFrames,v.gpu.clusterVisible,v.gpu.clusterCulled,v.gpu.clusterResident,
+            v.gpu.clusterUploads,v.gpu.clusterFallbacks,v.gpu.clusterBytes,v.gpu.virtualPages,
+            v.gpu.virtualUploads,v.gpu.virtualMisses,v.gpu.virtualBytes);
         csv.close();
         app.s.say(L"已导出帧采样  "+path.wstring());
     }catch(const std::exception&){
@@ -210,7 +213,8 @@ void metricRow(const Summary& stat,const Sample& v,Canvas& canvas,bool gpu) {
     }
     if(ui::IsItemHovered()&&gpu){
         if(ui::BeginTooltip()){
-            ui::TextUnformatted(adapterName(canvas).c_str());
+            ui::Text("%s    %s",canvas.d3d12()?"DX12":"DX11",adapterName(canvas).c_str());
+            ui::Text("光线求交   %s",!v.gpu.traceRays?"未启用":canvas.dxrActive()?"DXR":canvas.computeRays()?"DX12 Compute":"Shader BVH");
             ui::Text("GPU   %s    有效样本 %d",gpuStatus(v.gpu.status),stat.measured);
             if(stat.measured)ui::Text("平均 %.3f ms    P95 %.3f ms",stat.gpuAvg,stat.gpuP95);
             ui::TextDisabled("帧率按平均帧间距计算，GPU 为时间戳区间");
@@ -276,6 +280,11 @@ void frameTip(const Sample& v,int index) {
     if(v.gpu.shadowCascades||v.gpu.probeCount||v.gpu.fogSteps)
         ui::Text("阴影 %u 级   %u 次绘制    间接光 %u 探针    体积雾 %u 步",
                  v.gpu.shadowCascades,v.gpu.shadowDraws,v.gpu.probeCount,v.gpu.fogSteps);
+    if(v.gpu.temporalViews)ui::Text("TAA    %u 视图    历史 %u 帧",v.gpu.temporalViews,v.gpu.historyFrames);
+    if(v.gpu.clusterResident||v.gpu.clusterVisible)
+        ui::Text("簇  可见 %u  裁剪 %u  驻留 %u  降级 %u",v.gpu.clusterVisible,v.gpu.clusterCulled,v.gpu.clusterResident,v.gpu.clusterFallbacks);
+    if(v.gpu.virtualPages||v.gpu.virtualUploads)
+        ui::Text("色页    %u 驻留   %u 上传   %u 缺页   %.1f MiB",v.gpu.virtualPages,v.gpu.virtualUploads,v.gpu.virtualMisses,v.gpu.virtualBytes/1048576.);
     if(v.gpu.giBounces||v.gpu.traceNodes)ui::Text("反弹 %u 次   %u 条射线    BVH  %u 节点 / %u 面",
         v.gpu.giBounces,v.gpu.traceRays,v.gpu.traceNodes,v.gpu.traceTriangles);
     ui::TextDisabled("视口包含 3D，耗时为 GPU 时间戳区间，含队列空闲");

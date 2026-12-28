@@ -24,8 +24,12 @@ struct GpuTiming {
     // submitted to both sun and eye is counted only once per view.
     unsigned instances{},cachedInstances{},instanceBytes{},postPasses{};
     unsigned terrainPages{},pageUploads{},pageReleases{},terrainBytes{},pageDraws{};
+    unsigned temporalViews{},historyFrames{};
     unsigned giBounces{},traceRays{},traceTriangles{},traceNodes{};
     unsigned shadowCascades{},shadowDraws{},probeCount{},fogSteps{};
+    // Geometry transfer bytes this frame; texture payload bytes resident.
+    unsigned clusterVisible{},clusterCulled{},clusterResident{},clusterUploads{},clusterFallbacks{},clusterBytes{};
+    unsigned virtualPages{},virtualUploads{},virtualMisses{},virtualBytes{};
 };
 
 struct Color {
@@ -60,6 +64,11 @@ public:
     bool begin(Color clear);
     void end(bool vsync);
     bool software() const;
+    bool d3d12() const;
+    bool dxrSupported() const; // Advertised tier on the selected device.
+    bool dxrActive() const;    // DXR-generated probe hits used this frame.
+    bool computeRays() const;  // Hits from the D3D12 compute traversal.
+    bool rayReuse() const;     // At least one viewport reused all its hits.
     void profileGpu(bool enable);
     GpuTiming gpuTiming() const;
     std::span<const GpuTiming> resolvedTimings() const;

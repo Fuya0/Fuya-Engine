@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <d2d1_2.h>
 #include <d3d11.h>
+#include <d3d12.h>
+#include <d3d11on12.h>
 #include <d3dcompiler.h>
 #include <dwrite.h>
 #include <dxgi1_5.h>
@@ -337,6 +339,7 @@ public:
 
 #include "materials.inl"
 #include "gpu_query.inl"
+#include "dx_bridge.inl"
 #include "spatial.inl"
 
 struct Halo {
@@ -347,6 +350,7 @@ struct Halo {
 // All references to the swap chain and device-dependent art live together.
 // A lost device can be replaced without invalidating gameplay or text layouts.
 struct Surface {
+    std::unique_ptr<DxBridge> dx;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> immediate;
     ComPtr<IDXGISwapChain1> chain;
@@ -371,9 +375,12 @@ struct Surface {
     Textures textures;
     Paths paths;
 
-    Surface(HWND window, UINT w, UINT h, D3D_DRIVER_TYPE driver) {
+    Surface(HWND window, UINT w, UINT h, D3D_DRIVER_TYPE driver, bool modernBackend=false) {
         software = driver == D3D_DRIVER_TYPE_WARP;
-        check(D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        if(modernBackend){
+            dx=std::make_unique<DxBridge>();
+            dx->init(&device,&immediate);
+        }else check(D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                 nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &immediate),
               software ? "D3D11CreateDevice (WARP)" : "D3D11CreateDevice (GPU)");
 
@@ -381,7 +388,7 @@ struct Surface {
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> factory;
         check(device.As(&dxgi), "Query IDXGIDevice1");
-        check(dxgi->SetMaximumFrameLatency(1), "DXGI SetMaximumFrameLatency");
+        if(!dx)check(dxgi->SetMaximumFrameLatency(1), "DXGI SetMaximumFrameLatency");
         check(dxgi->GetAdapter(&adapter), "DXGI GetAdapter");
         check(adapter->GetParent(IID_PPV_ARGS(&factory)), "Query DXGI factory");
 
@@ -416,7 +423,9 @@ struct Surface {
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         desc.Flags = flags;
-        check(factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain),
+        IUnknown* producer=device.Get();
+        if(dx)producer=dx->queue.Get();
+        check(factory->CreateSwapChainForHwnd(producer, window, &desc, nullptr, nullptr, &chain),
               "DXGI CreateSwapChainForHwnd");
         check(factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "DXGI MakeWindowAssociation");
         bind(w, h);
@@ -425,13 +434,17 @@ struct Surface {
     void bind(UINT w, UINT h) {
         ComPtr<IDXGISurface> back;
         ComPtr<ID2D1Bitmap1> target;
-        check(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "DXGI GetBuffer");
+
         const auto props = D2D1::BitmapProperties1(
             D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f);
-        check(painter->CreateBitmapFromDxgiSurface(back.Get(), &props, &target),
-              "Direct2D CreateBitmapFromDxgiSurface");
-        painter->SetTarget(target.Get());
+        if(dx)dx->bind(chain.Get(),device.Get(),painter.Get(),props);
+        else{
+            check(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "DXGI GetBuffer");
+            check(painter->CreateBitmapFromDxgiSurface(back.Get(), &props, &target),
+                  "Direct2D CreateBitmapFromDxgiSurface");
+            painter->SetTarget(target.Get());
+        }
         width = w;
         height = h;
     }
@@ -443,12 +456,14 @@ struct Surface {
         screen.Reset();
         immediate->ClearState();
         immediate->Flush();
+        if(dx)dx->drain();
         check(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, flags), "DXGI ResizeBuffers");
         bind(w, h);
     }
 
     void present(bool vsync) {
         const UINT options = !vsync && flags ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        if(dx)dx->release();
         check(chain->Present(vsync ? 1 : 0, options), "DXGI Present");
     }
 
@@ -485,7 +500,8 @@ struct Surface {
 void Surface::capture(std::wstring_view path) {
     check(painter->Flush(), "Direct2D Flush for PNG capture");
     ComPtr<ID3D11Texture2D> source, staging;
-    check(chain->GetBuffer(0, IID_PPV_ARGS(&source)), "DXGI GetBuffer for PNG capture");
+    if(dx)source=dx->active->back;
+    else check(chain->GetBuffer(0, IID_PPV_ARGS(&source)), "DXGI GetBuffer for PNG capture");
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_STAGING;
@@ -535,7 +551,7 @@ void Surface::capture(std::wstring_view path) {
 struct Canvas::Impl {
     HWND window{};
     UINT width{}, height{};
-    bool drawing{}, profile{};
+    bool drawing{}, profile{}, legacy{};
     std::uint64_t serial{};
     unsigned clips{};
     std::vector<D2D1_MATRIX_3X2_F> transforms;
@@ -545,6 +561,14 @@ struct Canvas::Impl {
     void rebuild() {
         // Only one flip-model chain can be attached to this HWND at a time.
         surface.reset();
+        if(!legacy&&!DxBridge::setting(L"FUYA_BACKEND",L"11")){
+            try{
+                surface=std::make_unique<Surface>(window,width,height,D3D_DRIVER_TYPE_HARDWARE,true);
+                return;
+            }catch(const GraphicsError& e){
+                OutputDebugStringA(e.what());legacy=true;
+            }
+        }
         try {
             surface = std::make_unique<Surface>(window, width, height, D3D_DRIVER_TYPE_HARDWARE);
         } catch (const GraphicsError& gpu) {
@@ -584,6 +608,12 @@ unsigned Canvas::skinnedInstances() const {return impl_->surface?impl_->surface-
 unsigned Canvas::texturedDraws() const {return impl_->surface?impl_->surface->spatial.textureCount:0;}
 unsigned Canvas::activeLights() const {return impl_->surface?impl_->surface->spatial.lightCount:0;}
 
+bool Canvas::d3d12() const {return impl_->surface&&impl_->surface->dx;}
+bool Canvas::dxrSupported() const {return d3d12()&&impl_->surface->dx->supported;}
+bool Canvas::dxrActive() const {return d3d12()&&impl_->surface->dx->dxr;}
+bool Canvas::computeRays() const {return d3d12()&&impl_->surface->dx->compute;}
+bool Canvas::rayReuse() const {return d3d12()&&impl_->surface->dx->reuse;}
+
 bool Canvas::software() const {
     return impl_->surface && impl_->surface->software;
 }
@@ -595,8 +625,10 @@ bool Canvas::begin(Color clear) {
     if (!state.surface) state.rebuild();
     try {
         state.surface->resize(state.width, state.height);
+        if(state.surface->dx)state.surface->dx->begin(state.surface->painter.Get());
     } catch (const GraphicsError& error) {
         if (!deviceLost(error.code)) throw;
+        if(state.surface->dx)state.legacy=true;
         state.rebuild();
     }
     auto* dc = state.surface->painter.Get();
@@ -618,10 +650,14 @@ void Canvas::end(bool vsync) {
     try {
         check(frame.painter->EndDraw(), "Direct2D EndDraw");
         frame.counters.end(frame.immediate.Get());
-        if (frame.lost) impl_->surface.reset();
+        if (frame.lost) {
+            if(frame.dx)impl_->legacy=true;
+            impl_->surface.reset();
+        }
         else frame.present(vsync);
     } catch (const GraphicsError& error) {
         if (!deviceLost(error.code)) throw;
+        if(frame.dx)impl_->legacy=true;
         impl_->surface.reset(); // Recreate lazily on the next visible frame.
     }
 }
@@ -824,6 +860,7 @@ void Canvas::spatial(const studio::Project& project,const studio::Space& space,f
     auto& f=impl_->frame();
     if(f.lost||project.width<=0||project.height<=0)return;
     try {
+        RayScope scope(f.dx.get());
         auto* bitmap=f.spatial.render(f.device.Get(),f.immediate.Get(),f.painter.Get(),f.counters,
                                       project,space,time,selected,f.software);
         const auto box=D2D1::RectF(0,0,float(project.width),float(project.height));
@@ -879,7 +916,8 @@ void Canvas::overlay(const std::function<void()>& draw) {
     auto& f=impl_->frame();
     // Finish Direct2D work before sampling the previews on this same device.
     check(f.painter->EndDraw(),"Flush editor layers");
-    if(!f.screen){
+    if(f.dx)f.screen=f.dx->active->overlay;
+    else if(!f.screen){
         ComPtr<ID3D11Texture2D> back;
         check(f.chain->GetBuffer(0,IID_PPV_ARGS(&back)),"Get editor backbuffer");
         check(f.device->CreateRenderTargetView(back.Get(),nullptr,&f.screen),"Create editor RTV");

@@ -1,5 +1,6 @@
 // The pass records on a deferred context so it never depends on the current
 // Direct2D / ImGui pipeline. A resolved BGRA texture is its only public output.
+#ifndef FUYA_HLSL_ONLY
 namespace spatial {
 using namespace DirectX;
 using studio::Mesh3D;
@@ -8,6 +9,7 @@ using studio::Role3D;
 using studio::V3;
 using studio::Vertex3D;
 using studio::GltfVertex;
+#endif
 constexpr auto source=R"sh(
 struct PointLight {float4 centrePower,axisCone,rgbInvRange2;};
 cbuffer Camera : register(b0) {
@@ -29,7 +31,7 @@ cbuffer Surface : register(b1){
     uint flags;
     float normalScale,occlusionStrength,alphaCutoff;
     float repeatUV;
-    float3 reserve;
+    uint vtLevels,vtID,reserved;
 };
 Texture2D<float> occlusion : register(t0);
 Texture2D<float> contactAO : register(t7);
@@ -150,6 +152,7 @@ Pixel worldVS(Vertex v){
     p.local=v.p;
     uint tag=uint(round(v.base.w*255.));
     p.base=float4(v.base.bgr*v.tint.bgr,float(tag&63));
+    if((tag&63u)==13u)p.uvPaint.z=(tag&128u)?round(v.tint.a*255.):0.;
     p.params=v.params;
     p.material=v.surface.xy;
     if((tag&128)!=0){
@@ -162,6 +165,9 @@ Pixel worldVS(Vertex v){
     p.pos=mul(float4(p.world,1),viewProj);
     return p;
 }
+)sh"
+#include "virtual_color_shader.inl"
+R"sh(
 // The water and terrain passes address the very same immutable buffer.
 // Directional waves use deep-water dispersion (angular speed sqrt(g*k)).
 // The value and both partial derivatives share one phase calculation.
@@ -427,6 +433,10 @@ float4 auraPS(Pixel p):SV_TARGET{
     return float4(p.base.rgb*a,0);
 }
 )sh";
+#ifndef FUYA_HLSL_ONLY
+#ifdef FUYA_COMPILED_SCENE
+#include "fuya_scene_codes.inc"
+#endif
 
 using Triangles=std::vector<Vertex3D>;
 V3 normal(V3 v){
@@ -680,12 +690,15 @@ struct Instance {
 };
 // Linear and sRGB variants cannot share an SRV or a mip chain. Entries stay
 // alive for both editor views, with content comparison once per view.
+#include "virtual_color.inl"
 struct MapPool {
+    ColorCache colors;
     struct Texture {
         std::string bytes;
         ComPtr<ID3D11ShaderResourceView> view;
         unsigned seen{};
-        size_t bytesOnGpu{};
+        std::shared_ptr<ColorSource> virtualMap;
+        size_t accounted{};
     };
     std::map<std::string,Texture> textures;
     ComPtr<IWICImagingFactory> wic;
@@ -698,19 +711,20 @@ struct MapPool {
         std::erase_if(textures,[&](const auto& pair){
             auto& t=pair.second;
             if(serial-t.seen<=2)return false;
-            used-=t.bytesOnGpu;
+            used-=t.accounted;
             return true;
         });
     }
-    ID3D11ShaderResourceView* get(std::string key,const std::string& bytes,bool srgb,const studio::ImagePixels* prepared=nullptr){
+    ID3D11ShaderResourceView* get(std::string key,const std::string& bytes,bool srgb,const studio::ImagePixels* prepared=nullptr,bool baseColor=false){
         if(bytes.empty())return nullptr;
-        key.insert(key.begin(),srgb?'s':'l');
+        bool pageable=baseColor&&colors.enabled;
+        key.insert(key.begin(),pageable?'v':srgb?'s':'l');
         auto& t=textures[key];
         if(t.seen==serial)return t.view.Get();
         t.seen=serial;
         if(t.bytes==bytes)return t.view.Get();
-        used-=t.bytesOnGpu;
-        t.view.Reset();t.bytesOnGpu=0;t.bytes=bytes;
+        used-=t.accounted;
+        t.view.Reset();t.virtualMap.reset();t.accounted=0;t.bytes=bytes;
         UINT w=0,h=0;
         std::vector<BYTE> scratch;
         const BYTE* pixels=nullptr;
@@ -742,6 +756,13 @@ struct MapPool {
             // May be a transient overlap between two projects.
             t.bytes.clear();return nullptr;
         }
+        // Charge the whole decoded chain to the asset budget, even when
+        // virtualized. Only the tail and demanded tiles occupy GPU memory.
+        if(pageable&&w==h&&(w==1024||w==2048||w==4096)){
+            t.virtualMap=std::make_shared<ColorSource>();
+            t.virtualMap->create(device,colors.id(),pixels,w,scratch);
+            w=h=256;pixels=scratch.data();
+        }
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=w;desc.Height=h;desc.ArraySize=desc.SampleDesc.Count=1;
         desc.Format=srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -752,18 +773,20 @@ struct MapPool {
         check(device->CreateShaderResourceView(tex.Get(),nullptr,&t.view),"Create material view");
         commands->UpdateSubresource(tex.Get(),0,nullptr,pixels,w*4,0);
         commands->GenerateMips(t.view.Get());
-        used+=bytesNeeded;t.bytesOnGpu=bytesNeeded;
+        used+=bytesNeeded;t.accounted=bytesNeeded;
+        if(t.virtualMap)colors.add(t.view.Get(),t.virtualMap);
         return t.view.Get();
     }
-    ID3D11ShaderResourceView* projectMap(const studio::Project& p,const std::string& key,bool srgb){
+    ID3D11ShaderResourceView* projectMap(const studio::Project& p,const std::string& key,bool srgb,bool baseColor=false){
         auto* a=key.empty()?nullptr:p.asset(key);
-        return a&&a->kind==studio::Kind::Image?get(key,a->data,srgb,a->decoded.get()):nullptr;
+        return a&&a->kind==studio::Kind::Image?get(key,a->data,srgb,a->decoded.get(),baseColor):nullptr;
     }
 };
 struct Surface {
     UINT flags{};
     float normalScale{1},occlusion{1},alphaCutoff{};
-    float uvScale{1},pad[3]{};
+    float uvScale{1};
+    UINT vtLevels{},vtID{},reserved{};
     bool operator==(const Surface&) const=default;
 };
 struct Section {
@@ -776,7 +799,7 @@ struct Section {
     void overrides(MapPool& cache,const studio::Project& p,const Object3D& o){
         liveSurface=o.liveSurface;
         surface.uvScale=o.uvScale;
-        bind(0,cache.projectMap(p,o.albedoMap,true));
+        bind(0,cache.projectMap(p,o.albedoMap,true,true));
         bind(1,cache.projectMap(p,o.normalMap,false));
         bind(2,cache.projectMap(p,o.metalRoughMap,false));
         bind(3,cache.projectMap(p,o.aoMap,false));
@@ -826,8 +849,15 @@ struct Frustum {
         return true;
     }
 };
+#include "virtual_clusters.inl"
 struct RayVertex {V3 p;unsigned rgb;};
 struct Mesh {
+    // Stable subobjects of a map-owned Model. The proxy keeps the same
+    // material ranges, but reuses the original instance and cascade spans.
+    Mesh* coarse{};
+    std::vector<Bounds> influences;
+    std::shared_ptr<ClusterMesh> clusters;
+    std::vector<ClusterDraw> runs;
     std::shared_ptr<const std::vector<RayVertex>> traceVertices;
     ComPtr<ID3D11Buffer> geometry,indexBuffer;
     unsigned vertices{},start{},page{};
@@ -840,7 +870,7 @@ struct Mesh {
     UINT skip[3]{},casters[3]{};
     bool queued{};
     void clear(){
-        shadows.clear();batch.clear();colors.clear();queued=false;
+        shadows.clear();batch.clear();colors.clear();runs.clear();queued=false;
         for(auto& ring:outer){ring.shadows.clear();ring.batch.clear();}
     }
     bool empty() const{return !queued;}
@@ -907,6 +937,13 @@ struct Mesh {
                 traceVertices=std::move(rays);
             }
         }
+        if constexpr(std::is_same_v<Vertex,studio::GltfSkinVertex>){
+            for(auto& v:sourceData)for(int j=0;j<4;++j)if(v.weights[j]>0){
+                auto id=v.joints[j];
+                if(id>=influences.size())influences.resize(size_t(id)+1);
+                influences[id].include(v.vertex.pos);
+            }
+        }
         vertices=unsigned(sourceData.size());
         skin=sizeof(Vertex)==sizeof(studio::GltfSkinVertex);
     }
@@ -932,15 +969,27 @@ struct Model {
     }
     Mesh mesh;
     studio::GltfModel imported;
-    bool used{};
+    bool used{},paged{};
     struct Proxy {
         Mesh mesh;
         std::vector<std::pair<unsigned,unsigned>> sections;
     };
-    std::array<Proxy,2> levels;
+    std::array<Proxy,3> levels;
     void build(ID3D11Device* device,const std::vector<GltfVertex>& vertices){
-        mesh.upload(device,vertices);
-        for(int i=0;i<2;++i){
+        if(paged&&vertices.size()>=8192*3){
+            auto cluster=std::make_shared<ClusterMesh>();
+            std::vector<GltfVertex> low;
+            cluster->build(vertices,imported.parts,low);
+            if(low.size()<vertices.size()){
+                mesh.clusters=std::move(cluster);
+                mesh.upload(device,low,false);
+                for(auto& c:mesh.clusters->clusters){
+                    mesh.bounds.include(c.bounds.lo);mesh.bounds.include(c.bounds.hi);
+                }
+            }
+        }
+        if(!mesh.geometry)mesh.upload(device,vertices);
+        for(int i=0;i<((paged&&vertices.size()>=8192*3)?3:2);++i){
             auto reduced=studio::makeDetailMesh(vertices,imported.parts,i+1);
             if(reduced.vertices.empty())continue;
             auto& proxy=levels[i];
@@ -948,6 +997,12 @@ struct Model {
             if(proxy.mesh.traceVertices&&(!mesh.traceVertices||mesh.traceVertices->size()>1536))
                 mesh.traceVertices=proxy.mesh.traceVertices;
             proxy.sections=std::move(reduced.sections);
+        }
+        if(paged&&vertices.size()>=8192*3){
+            auto& low=levels[2].mesh.geometry?levels[2].mesh:levels[1].mesh.geometry?levels[1].mesh:levels[0].mesh;
+            if(low.geometry&&low.vertices<levels[1].mesh.vertices)levels[1].mesh.coarse=&low;
+            if(low.geometry&&low.vertices<mesh.vertices)mesh.coarse=&low;
+            if(low.geometry&&low.vertices<levels[0].mesh.vertices)levels[0].mesh.coarse=&low;
         }
     }
     Mesh& choose(const Object3D& o,const XMFLOAT4& eye){
@@ -967,12 +1022,16 @@ struct Model {
         for(auto& p:imported.parts){
             Section s;
             s.first=p.first;s.count=p.count;
+            if(mesh.clusters){
+                auto& span=mesh.clusters->ranges.at(sectionIndex);
+                s.first=span.first;s.count=span.second;
+            }
             s.surface.normalScale=p.normalScale;s.surface.occlusion=p.occlusion;
             s.surface.alphaCutoff=p.alphaCutoff;
             for(unsigned i=0;i<p.maps.size();++i){
                 auto id=p.maps[i];
                 if(id<0||id>=int(imported.images.size()))continue;
-                s.bind(i,cache.get(name+"/"+std::to_string(id),imported.images[id],i==0||i==4));
+                s.bind(i,cache.get(name+"/"+std::to_string(id),imported.images[id],i==0||i==4,nullptr,i==0));
             }
             for(auto& proxy:levels)if(sectionIndex<proxy.sections.size()){
                 auto [offset,count]=proxy.sections[sectionIndex];
@@ -998,6 +1057,7 @@ struct DrawList{
     std::map<std::string,Model> models;
     std::vector<Mesh*> batches;
     MapPool images;
+    bool virtualGeometry{};
     // Shared grid vertices, 16x16-cell blocks. Contiguous blocks are merged
     // into draw ranges separately for the sun and view, with no frame uploads.
     struct Range { unsigned offset{},count{}; };
@@ -1059,7 +1119,8 @@ struct DrawList{
         }
         if(auto* asset=project.asset(item.mesh)){
             auto& m=models[item.mesh];
-            if(!m.used&&m.refreshSource(*asset)){
+            if(!m.used&&(m.refreshSource(*asset)||m.paged!=virtualGeometry)){
+                m.paged=virtualGeometry;
                 m.mesh={};m.imported={};m.levels={};
                 std::string error;
                 if(studio::gltfName(item.mesh)){
@@ -1113,9 +1174,10 @@ struct DrawList{
         auto& result=it->second;
         if(!added)return result;
         result.geometry=sourceMesh.geometry;result.vertices=sourceMesh.vertices;
-        result.indexBuffer=sourceMesh.indexBuffer;
+        result.indexBuffer=sourceMesh.indexBuffer;result.clusters=sourceMesh.clusters;
         result.bounds=sourceMesh.bounds;result.traceVertices=sourceMesh.traceVertices;
         result.skin=sourceMesh.skin;result.sections=sourceMesh.sections;
+        result.influences=sourceMesh.influences;
         if(result.sections.empty())result.sections.emplace_back().count=result.vertices;
         for(auto& sec:result.sections)sec.overrides(images,p,item);
         return result;
@@ -1228,14 +1290,24 @@ struct DrawList{
     }
     void add(Mesh& mesh,FXMMATRIX world,unsigned rgb,float kind,float glow,float rough,float sel,float seed=0,float metallic=0,float flash=0,bool authored=false,bool canopy=false){
         if(!mesh.vertices||instances>=49152)return;
-        // Animated vertices may leave their bind-pose bounds. Never cull
-        // those on the CPU without a bound for the current pose.
+        // Linear blend skinning is a convex combination of joint positions.
+        // The union of the transformed influence boxes encloses every vertex.
+        Bounds posed;
+        if(mesh.skin&&mesh.influences.size()<=palette.size()){
+            for(size_t i=0;i<mesh.influences.size();++i){
+                const auto& box=mesh.influences[i];
+                if(box.lo.x>box.hi.x)continue;
+                XMFLOAT4X4 pose(palette[i].position);
+                auto joint=box.transformed(XMLoadFloat4x4(&pose));
+                posed.include(joint.lo);posed.include(joint.hi);
+            }
+        }
         bool eye=true,light=true;
         bool crown=kind==19||canopy;
         bool moving=(&mesh==&primitives[9]||crown);
         unsigned region=0;
-        if(!mesh.skin){
-            Bounds bounds=mesh.bounds.transformed(world);
+        if(!mesh.skin||posed.lo.x<=posed.hi.x){
+            Bounds bounds=(mesh.skin?posed:mesh.bounds).transformed(world);
             if(moving){
                 float wind=(wideWind?.48f:.18f)*(bounds.hi.y-bounds.lo.y);
                 if(crown)wind*=.15f;
@@ -1432,6 +1504,7 @@ struct World {
     void object(ID3D11Device* device,const studio::Project& project,const Object3D& o,int focused){
         if(!o.visible)return;
         selected=(focused>0&&o.id==focused)?1.f:0.f;
+        if(!selected&&o.role==Role3D::Wall&&!o.lightMarker)return;
         // Preserve off-screen casters in the local shadow volume. The asset
         // height alone is insufficient to bound arbitrary glTF, so do not
         // apply this coarse test to imported geometry.
@@ -1530,6 +1603,8 @@ struct World {
         }
     }
     void build(ID3D11Device* device,ID3D11DeviceContext* dc,const studio::Project& project,int focused){
+        list.virtualGeometry=space.virtualGeometry;
+        list.images.colors.begin(space.virtualTextures);
         list.begin(device,dc,data);
         for(const auto& o:space.objects)object(device,project,o,focused);
         if(space.scenery)for(const auto& o:*space.scenery)object(device,project,o,focused);
@@ -1554,13 +1629,16 @@ struct World {
 #include "lighting_gpu.inl"
 #include "ray_scene.inl"
 #include "instance_cache.inl"
+#include "virtual_geometry.inl"
 #include "postprocess.inl"
+#include "temporal.inl"
 struct Target {
     InstanceCache instances;
     SunAtlas sun;
     RayScene rays;
     LakeView water;
     FilmFrame film;
+    TemporalHistory history;
     unsigned width{},height{},sampleCount{};
     ComPtr<ID3D11Texture2D> color,resolved;
     ComPtr<ID3D11RenderTargetView> target;
@@ -1598,9 +1676,12 @@ struct Target {
 };
 class Renderer {
     DrawList list_;
+    ClusterCache clusters_;
+    ComPtr<ID3D11PixelShader> demandPS_;
     TerrainGPU terrain_;
     CloudField clouds_;
     FilmChain film_;
+    TemporalPass temporal_;
     std::array<Target,2> targets_{};
     ComPtr<ID3D11DeviceContext> deferred_;
     ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_,lakeVS_;
@@ -1620,6 +1701,9 @@ class Renderer {
     UINT samples_{1},boneCapacity_{};
     static ComPtr<ID3DBlob> compile(const char* entry,const char* profile,bool skin=false){
         ComPtr<ID3DBlob> blob,log;
+#ifdef FUYA_COMPILED_SCENE
+        if(bakedProgram(entry,profile,skin,blob))return blob;
+#endif
         D3D_SHADER_MACRO defs[]={{"SKIN","1"},{nullptr,nullptr}};
         auto hr=D3DCompile(source,std::strlen(source),"FuyaSpatial",skin?defs:nullptr,nullptr,entry,profile,
                            D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&log);
@@ -1655,7 +1739,7 @@ class Renderer {
         auto world=vs("worldVS",worldVS_);
         auto skin=vs("worldVS",skinVS_,true);
         vs("shadowVS",skinDepthVS_,true);
-        ps("cutoutPS",cutoutPS_);
+        ps("cutoutPS",cutoutPS_);ps("demandPS",demandPS_);
         ps("fluxPS",fluxPS_);ps("probePS",probePS_);ps("volumePS",volumePS_);
         ps("hitPS",hitPS_);ps("reboundPS",reboundPS_);
         vs("shadowVS",depthVS_);vs("skyVS",skyVS_);vs("lakeVS",lakeVS_);
@@ -1876,12 +1960,15 @@ public:
         D2D1::Matrix3x2F tr;
         painter->GetTransform(&tr);
         bool economy=space.lighting.enabled&&space.lighting.quality==0;
-        UINT samples=economy?1u:samples_;
+        bool useTaa=space.temporal&&!economy;
+        UINT samples=economy||useTaa?1u:samples_;
         float limit=(software?768.f:economy?864.f:space.adventure?1440.f:2048.f)/std::max(w,h);
         float scale=std::clamp(std::hypot(tr._11,tr._12)*(space.adventure?1.f:1.075f),.225f*limit,limit);
         auto roundUp=[](float x){return (UINT(x)+31u)&~31u;};
         image.create(device,painter,roundUp(w*scale),roundUp(h*scale),samples);
         auto camera=cameraFor(space,time,w/h);
+        if(useTaa)image.history.prepare(camera,space,w/h,image.width,image.height);
+        else image.history.age=0;
         World{list_,camera,space,time}.build(device,deferred_.Get(),project,selected);
         terrain_.sync(device,pass,timer.current().frame,space.pages);
         bool paged=space.pages&&!space.pages->empty();
@@ -1909,6 +1996,18 @@ public:
         image.rays.update(device,deferred_.Get(),camera,space,list_);
         upload(device,camera);
         image.instances.stage(device,list_.batches);
+        clusters_.stage(device,gpu,list_,camera,image.height,space.virtualGeometry);
+        auto& colors=list_.images.colors;
+        std::vector<Mesh*> feedback;
+        if(space.virtualTextures){
+            for(auto* mesh:list_.batches)if(!mesh->batch.empty()||!mesh->colors.empty()){
+                for(auto& s:mesh->sections)if(colors.find(s.maps[0])&&!s.liveSurface){
+                    feedback.push_back(mesh);break;
+                }
+            }
+            if(!feedback.empty())colors.prepare(device,image.width,image.height);
+            if(colors.atlas)colors.resolve(gpu);
+        }
         auto* dc=deferred_.Get();
         dc->RSSetState(state_.Get());
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1924,12 +2023,13 @@ public:
         auto* waterProgram=optics?livingWaterPS_.Get():waterPS_.Get();
         auto& sun=image.sun;
         sun.ensure(device,camera);
-        bool depthPass=true;
+        bool depthPass=true,demandPass=false;
         UINT ring=0;
         auto draw=[&](Mesh* m){
             UINT instances=depthPass?m->casters[ring]:UINT(m->batch.size()+m->colors.size());
             if(!instances)return;
             UINT first=m->start+(depthPass?m->skip[ring]:UINT(m->shadows.size()));
+            if(m->coarse&&(depthPass||demandPass))m=m->coarse;
             dc->IASetInputLayout(m->skin?skinLayout_.Get():layout_.Get());
             auto vs=m->skin?(depthPass?skinDepthVS_.Get():skinVS_.Get()):
                             (depthPass?depthVS_.Get():worldVS_.Get());
@@ -1940,6 +2040,8 @@ public:
             constexpr UINT offsets[]={0,0};
             dc->IASetVertexBuffers(0,2,streams,stride,offsets);
             auto section=[&](const Section& s){
+                auto* vt=depthPass||s.liveSurface?nullptr:colors.find(s.maps[0]);
+                if(!vt&&demandPass)return;
                 bool mask=(s.surface.flags&1)&&s.surface.alphaCutoff>0;
                 bool live=s.liveSurface&&s.liveSurface<=space.surfaces.size();
                 if(!depthPass&&live&&s.liveSurface!=activeGraph){
@@ -1948,14 +2050,27 @@ public:
                     activeGraph=s.liveSurface;
                 }
                 if(depthPass)dc->PSSetShader(sun.flux.view?fluxPS_.Get():mask?cutoutPS_.Get():nullptr,nullptr,0);
+                else if(demandPass)dc->PSSetShader(demandPS_.Get(),nullptr,0);
                 else dc->PSSetShader(live?graphPS_.Get():m==&list_.ground?landscapePS_.Get():m==&list_.lake?waterProgram:
                                     mask?worldPS_.Get():
                                     m==glow?auraPS_.Get():solidPS_.Get(),nullptr,0);
                 if(!depthPass||mask||sun.flux.view){
-                    dc->UpdateSubresource(surface_.Get(),0,nullptr,&s.surface,0,0);
+                    auto material=s.surface;
+                    if(vt){
+                        material.vtID=vt->id;material.vtLevels=vt->levels;
+                        if(!demandPass){
+                            ID3D11ShaderResourceView* pages[]{vt->view.Get(),colors.view.Get()};
+                            dc->PSSetShaderResources(24,2,pages);
+                        }
+                    }
+                    dc->UpdateSubresource(surface_.Get(),0,nullptr,&material,0,0);
                     dc->PSSetShaderResources(1,UINT(s.maps.size()),s.maps.data());
                 }
-                if(!depthPass&&s.surface.flags)++textureCount;
+                if(!depthPass&&!demandPass&&s.surface.flags)++textureCount;
+                if(m->clusters&&!depthPass&&!demandPass){
+                    clusters_.draw(dc,*m,s,draws,triangles);
+                    return;
+                }
                 if(m==&list_.ground||m==&list_.lake){
                     dc->IASetIndexBuffer(list_.fieldIndices.Get(),DXGI_FORMAT_R32_UINT,0);
                     auto& frustum=depthPass?list_.lightFrustum:list_.eyeFrustum;
@@ -2025,6 +2140,12 @@ public:
         timer.illumination(sun.count,draws,sun.probes.view?24*24*12:0,UINT(camera.fogGrid.z));
         depthPass=false;
         dc->OMSetRenderTargets(0,nullptr,nullptr);
+        if(!feedback.empty()&&colors.start(dc)){
+            demandPass=true;
+            for(auto* m:feedback)draw(m);
+            demandPass=false;
+            colors.finish(device,dc);
+        }
         dc->PSSetSamplers(0,1,sampler_.GetAddressOf());
         dc->PSSetSamplers(2,1,fieldSampler_.GetAddressOf());
         dc->PSSetShaderResources(0,1,sun.shadow.GetAddressOf());
@@ -2041,7 +2162,8 @@ public:
         };
         if(sun.flux.view){
             dc->PSSetShaderResources(14,1,sun.flux.view.GetAddressOf());
-            if(sun.taps)buildField(sun.hits,hitPS_.Get(),24.f*sun.taps,24*12,18);
+            if(sun.taps&&!bindDxrHits(device,dc,camera,image.rays))
+                buildField(sun.hits,hitPS_.Get(),24.f*sun.taps,24*12,18);
             buildField(sun.probes,probePS_.Get(),24,24*12,15);
             if(sun.multiple){
                 dc->PSSetShaderResources(19,1,sun.probes.view.GetAddressOf());
@@ -2080,15 +2202,25 @@ public:
         draw(glow);
         dc->OMSetRenderTargets(0,nullptr,nullptr);
         if(samples>1)dc->ResolveSubresource(image.resolved.Get(),0,image.color.Get(),0,DXGI_FORMAT_B8G8R8A8_UNORM);
+        if(useTaa){
+            temporal_.resolve(device,dc,image.history,image.resolved.Get(),image.depth.Get(),image.width,image.height);
+            ++draws;++triangles;timer.temporal(image.history.age);
+        }
         UINT postPasses=0;
         if(space.post.enabled){
-            postPasses=film_.apply(device,dc,painter,image.resolved.Get(),image.film,image.width,image.height,space.post);
+            auto grade=space.post;
+            if(useTaa)grade.antialias=0;
+            float focus=useTaa&&space.closeFocus?space.camera.distance:0;
+            postPasses=film_.apply(device,dc,painter,image.resolved.Get(),image.film,image.width,image.height,
+                                   grade,focus>0&&focus<4?image.history.depth.Get():nullptr,focus);
             triangles+=postPasses;draws+=postPasses;
         }
         ComPtr<ID3D11CommandList> commands;
         check(dc->FinishCommandList(FALSE,&commands),"Finish 3D pass");
         UINT updates=image.instances.updated;
-        timer.geometry(list_.instances,list_.instances-updates,updates*UINT(sizeof(Instance)),postPasses);
+        timer.geometry(list_.instances,list_.instances-updates,updates*UINT(sizeof(Instance)),postPasses+UINT(useTaa));
+        timer.virtualStats(clusters_.visible,clusters_.culled,clusters_.resident,clusters_.uploads,
+                           clusters_.fallbacks,clusters_.bytes,colors.resident,colors.uploads,colors.misses,colors.bytes);
         terrain_.report(timer);
         timer.beginSpatial(gpu,draws,triangles);
         image.instances.submit(gpu);
@@ -2099,3 +2231,4 @@ public:
 };
 } // namespace spatial
 using SpatialPass=spatial::Renderer;
+#endif

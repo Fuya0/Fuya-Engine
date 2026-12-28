@@ -470,6 +470,25 @@ void scanChannels(){
     BYTE pixel[4]{};WICRect at{37,22,1,1};
     check(SUCCEEDED(converter->CopyPixels(&at,4,4,pixel))&&pixel[0]>30&&pixel[0]<100&&pixel[0]+pixel[1]==255&&pixel[2]==128,"ORM packing");
 }
+void rangerMaterials(){
+    GltfModel model;
+    std::string why;
+    check(parseGltf(sentinelGlb20(),model,why),why);
+    check(model.joints==19&&model.clips.size()==11,"ranger rig and locomotion set");
+    std::vector<GltfSkinVertex> bind;
+    gltfSkin(model,bind);
+    std::array<unsigned,6> grouped{};
+    for(auto& v:bind){
+        auto tag=v.vertex.color>>24;
+        check(tag<grouped.size()&&std::isfinite(v.vertex.u)&&std::isfinite(v.vertex.v),"ranger surface attributes");
+        ++grouped[tag];
+    }
+    for(auto n:grouped)check(n>0,"missing glTF finish");
+    verifyPalette(model,{"attack",.24f,false,"run",.37f,true,.61f});
+    check(parseGltf(sentinelGlb(),model,why),why);
+    gltfSkin(model,bind);
+    for(auto& v:bind)check((v.vertex.color>>24)==0,"legacy model changed finish");
+}
 void basic(){
     check(gltfName("a.GLB")&&gltfName("a.gltf")&&!gltfName("asset.obj"),"file type");
     auto json=[](const std::string& uri){
@@ -487,6 +506,6 @@ void basic(){
 }
 }
 int main(){
-    try{detailGeometry();scanChannels();locomotion();basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
+    try{rangerMaterials();detailGeometry();scanChannels();locomotion();basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

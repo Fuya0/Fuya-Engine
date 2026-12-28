@@ -22,7 +22,7 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 512 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4 * 4096 + 16;
-constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 13;
+constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 14;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -658,6 +658,7 @@ void writeScene(Writer& out, const Scene& s) {
     }
     writeLighting(out,m.lighting);writeLighting15(out,m.lighting);
     writeCoordinates(out,m.coordinates);
+    out.word(m.virtualGeometry);out.word(m.virtualTextures);out.word(m.temporal);out.word(m.closeFocus);
     out.word(t.endless);out.word(t.wildSeed);out.word(t.rings);out.real(t.relief);
     out.real(t.trailWidth);out.word(unsigned(t.trailPins.size()));
     for(auto& pin:t.trailPins)vec(pin);
@@ -813,6 +814,9 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
     if(format>=12){
         readLighting(in,s.space.lighting);
         if(format>=13){readLighting15(in,s.space.lighting);readCoordinates(in,s.space.coordinates);}
+        if(format>=14){
+            s.space.virtualGeometry=in.flag();s.space.virtualTextures=in.flag();s.space.temporal=in.flag();s.space.closeFocus=in.flag();
+        }
         auto& t=s.space.terrain;
         t.endless=in.flag();t.wildSeed=in.integer();t.rings=in.integer();t.relief=in.real();
         t.trailWidth=in.real();t.trailPins.resize(in.count(64));

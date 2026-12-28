@@ -369,6 +369,7 @@ void App::spaceInspector(){
             if(ui::Button("编辑材质图")){revealPanel(Materials);library.expandSurface=true;}
             ui::SameLine();if(ui::Button("解绑")){s.mark();o->liveSurface=0;}
         }
+        if(o->role==R::Wall)toggle("显示墙体   /   关闭只参与碰撞",o->lightMarker);
         if(o->role==R::Light&&section("动态光源    Light")){
             ui::TextDisabled(o->cone>0?"聚光灯  /  旋转 X 俯仰，Y 偏航":"点光源  /  调大半角切换聚光灯");
             toggle("显示灯具模型",o->lightMarker);
@@ -469,6 +470,36 @@ void App::spaceInspector(){
         ui::TextColored({.41f,.75f,1,1},"3D    /    %zu 个对象",m.objects.size());
         name(p.sceneName);
         if(m.terrain.valid()&&ui::Button("场景制作   /   区域、路径与机位",{-1,0}))openSet=true;
+        if(m.adventure&&section("渲染管线    Rendering")){
+            ui::TextColored({.52f,.89f,.88f,1},"%s   /   %s",c.software()?"WARP":c.d3d12()?"D3D12":"D3D11",
+                c.dxrSupported()?"DXR 设备可用":"此设备无 DXR");
+            auto timing=c.gpuTiming();
+            if(m.lighting.trace&&m.lighting.bounce&&m.lighting.enabled)
+                ui::TextDisabled("探针求交    %s",c.dxrActive()?"DXR DispatchRays":c.computeRays()?"DX12 Compute":"Shader BVH");
+            toggle("时域抗锯齿     TAA",m.temporal);
+            ui::SetItemTooltip("抖动采样、深度重投影和历史裁剪。节能模式停用。");
+            toggle("近景景深        镜头目标对焦",m.closeFocus);
+            ui::SetItemTooltip("后处理与 TAA 开启时生效。聚焦镜头目标，4 米外淡出。");
+            toggle("虚拟几何体     分簇加载",m.virtualGeometry);
+            toggle("虚拟纹理        基色分页",m.virtualTextures);
+            if(timing.temporalViews)ui::TextDisabled("时间历史    %u 帧",timing.historyFrames);
+            if(timing.clusterResident||timing.virtualPages)
+                ui::TextDisabled("驻留    %u 簇    %u 纹理页",timing.clusterResident,timing.virtualPages);
+            if(m.marks.size()){
+                ui::SeparatorText("观察机位    F7");
+                for(size_t i=0;i<std::min<size_t>(6,m.marks.size());++i){
+                    if(i%2)ui::SameLine();
+                    ui::PushID(int(i));
+                    float half=(ui::GetContentRegionAvail().x-ui::GetStyle().ItemSpacing.x)*.5f;
+                    if(ui::Button(m.marks[i].name.c_str(),{i%2?-1.f:std::max(half,60.f),0}))
+                        recallView(int(i));
+                    if(ui::IsItemHovered())ui::SetTooltip("定位至 %s，滚轮调距离，右键拖动环绕",m.marks[i].name.c_str());
+                    ui::PopID();
+                }
+                ui::TextDisabled("导出后按 F7 进入机位观察");
+            }
+            if(p.asset("boulder_01.glb"))ui::TextDisabled("扫描资源    Poly Haven  /  CC0");
+        }
         if(m.terrain.endless&&section("大世界坐标    World Origin")){
             auto& coord=m.coordinates;
             toggle("双精度世界 / 浮动原点",coord.enabled);
