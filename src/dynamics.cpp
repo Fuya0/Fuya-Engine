@@ -426,7 +426,7 @@ bool Dynamics::build(const Space& m,std::string& error){
     scene->prepareTiles();
     for(auto& [id,b]:scene->bodies)if(actor(b.role))scene->settle(b);
     // Avoid a full navigation bake on the first frame an enemy wakes up.
-    if(m.frontier.enabled&&m.terrain.valid()){
+    if(m.frontier.enabled&&m.terrain.valid()&&!m.coordinates.enabled){
         std::vector<int> widths;
         for(auto& o:m.objects)if(o.visible&&o.role==Role::Enemy&&!o.brain.empty()){
             int key=int(std::ceil(std::clamp(o.size.x*.51f,.05f,5.f)*20));
@@ -438,6 +438,22 @@ bool Dynamics::build(const Space& m,std::string& error){
     }
     impl_=std::move(scene);
     return true;
+}
+void Dynamics::shiftOrigin(V3 delta){
+    if(!impl_||!impl_->terrain.endless||!finite(delta))return;
+    // Move existing RP3D handles together. Rebuilding the simulation here
+    // would lose velocity, moving platforms' phase and the contact state.
+    auto shift=[&](Body& body){
+        auto pose=body.rb->getTransform();
+        pose.setPosition(pose.getPosition()-vec(delta));
+        body.rb->setTransform(pose);
+        body.origin=body.origin-delta;
+    };
+    for(auto& [id,b]:impl_->bodies)shift(b);
+    for(auto& [key,tile]:impl_->tiles)shift(tile.body);
+    for(auto& box:impl_->boxes)box.c=box.c-delta;
+    impl_->terrain.offsetX+=delta.x;impl_->terrain.offsetZ+=delta.z;
+    impl_->localRoutes.clear();impl_->surfaces.clear();impl_->grids.clear();
 }
 void Dynamics::drive(int id,V3 desired,float jump){
     auto* b=impl_?impl_->find(id):nullptr;
@@ -519,7 +535,8 @@ std::vector<V3> Dynamics::path(V3 start,V3 goal,float radius)const{
     int key=int(std::ceil(std::clamp(radius,.05f,5.f)*20));
     if(impl_->terrain.endless){
         if(!finite(start)||!finite(goal))return {};
-        if(std::max({std::abs(start.x),std::abs(start.z),std::abs(goal.x),std::abs(goal.z)})>impl_->terrain.span*.5f-6)
+        if(impl_->terrain.offsetX||impl_->terrain.offsetZ||
+           std::max({std::abs(start.x),std::abs(start.z),std::abs(goal.x),std::abs(goal.z)})>impl_->terrain.span*.5f-6)
             return impl_->wildPath(start,goal,key);
     }
     if(impl_->terrain.valid())return impl_->surface(key).path(impl_->terrain,start,goal);
@@ -532,6 +549,14 @@ std::vector<V3> Dynamics::path(V3 start,V3 goal,float radius)const{
 std::vector<V3> Dynamics::navTriangles(float radius)const{
     if(!impl_||!impl_->terrain.valid()||!std::isfinite(radius))return {};
     int key=int(std::ceil(std::clamp(radius,.05f,5.f)*20));
+    if(impl_->terrain.offsetX||impl_->terrain.offsetZ){
+        std::vector<V3> points;
+        for(auto& patch:impl_->localRoutes)if(patch.width==key){
+            V3 centre{impl_->terrain.localX(patch.x),0,impl_->terrain.localZ(patch.z)};
+            for(auto p:patch.mesh.triangles())points.push_back(p+centre);
+        }
+        return points;
+    }
     return impl_->surface(key).triangles();
 }
 } // namespace fuya::studio

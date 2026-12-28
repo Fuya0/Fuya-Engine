@@ -353,9 +353,13 @@ class Script {
         const auto& w = ctx_.world;
         if (w.expedition.player) {
             if (auto* hero = w.space.find(w.expedition.player)) {
-                number(L_, "player_x", hero->pos.x);
+                auto& space=w.space;
+                auto world=space.absolute(hero->pos);
+                number(L_, "absolute_x",world.x);number(L_, "absolute_y",world.y);number(L_, "absolute_z",world.z);
+                number(L_, "origin_shifts",space.shifts);
+                number(L_, "player_x", space.terrain.offsetX+hero->pos.x);
                 number(L_, "player_y", hero->pos.y);
-                number(L_, "player_z", hero->pos.z);
+                number(L_, "player_z", space.terrain.offsetZ+hero->pos.z);
             }
             lua_pushinteger(L_, w.journal.node);
             lua_setfield(L_, -2, "quest_id");
@@ -637,10 +641,14 @@ struct Game::Impl {
         if(world.space.enabled&&old.space.enabled){
             world.ground=old.ground;world.gems=old.gems;world.velocity=old.velocity;world.coyote=old.coyote;
             world.finishClock=old.finishClock;world.success=old.success;world.lastGate=old.lastGate;
-            world.jumpQueue=old.jumpQueue;world.space.camera.target=old.space.camera.target;
+            // Expedition setup starts from authored coordinates and translates
+            // them once before restoring local actors. Never mix those frames.
+            world.jumpQueue=old.jumpQueue;
+            const bool rebase=world.space.adventure&&old.space.coordinates.enabled;
+            if(!rebase)world.space.camera.target=old.space.camera.target;
             world.space.sparks=old.space.sparks;world.space.unlocked=old.space.unlocked;
             for(auto& o:world.space.objects)if(auto* prev=old.space.find(o.id);prev&&o.role==prev->role){
-                if(o.role==Role3D::Player||o.role==Role3D::Mover)o.pos=prev->pos;
+                if(!rebase&&(o.role==Role3D::Player||o.role==Role3D::Mover))o.pos=prev->pos;
                 if(o.role==Role3D::Pickup)o.visible=prev->visible;
             }
         }
@@ -1158,6 +1166,11 @@ struct Game::Impl {
 Game::Game() : impl_(std::make_unique<Impl>()) {}
 Game::~Game() = default;
 const World& Game::world() const { return impl_->ctx.world; }
+bool Game::setLighting(const Lighting3D& lighting){
+    if(!impl_||!impl_->ctx.world.space.enabled||!validLighting(lighting))return false;
+    impl_->ctx.world.space.lighting=lighting;
+    return true;
+}
 RuntimeProfile Game::profile() const {
     auto result = impl_->tickCost;
     result.luaBytes = impl_->ctx.bytes;

@@ -52,9 +52,16 @@ struct LakeView {
     std::array<XMFLOAT4,10> wakes{};
     UINT head{};
     float previous{-1};
+    double originX{},originZ{};
     void update(const studio::Space& s,Camera& c,float t){
         if(t<previous||t-previous>1||!s.frontier.lake||!s.weather.enabled){
             tracks.clear();wakes={};head=0;
+        }
+        if(originX!=s.terrain.offsetX||originZ!=s.terrain.offsetZ){
+            V3 shift{float(originX-s.terrain.offsetX),0,float(originZ-s.terrain.offsetZ)};
+            for(auto& [id,track]:tracks)track.pos=track.pos+shift;
+            for(auto& wake:wakes)if(wake.w){wake.x+=shift.x;wake.y+=shift.z;}
+            originX=s.terrain.offsetX;originZ=s.terrain.offsetZ;
         }
         previous=t;
         if(!s.frontier.lake||!s.weather.enabled)return;

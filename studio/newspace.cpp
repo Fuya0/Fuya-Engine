@@ -217,6 +217,11 @@ void App::spaceInspector(){
         if(ui::Button("追踪逻辑图"))revealPanel(GraphView);
         for(auto& o:w.space.objects)if(o.role==R::Player){
             ui::SeparatorText("玩家控制器");
+            if(w.space.coordinates.enabled){
+                auto pos=w.space.absolute(o.pos);
+                ui::TextColored({.44f,.89f,.79f,1},"64 位世界   /   已重定位 %u 次",w.space.shifts);
+                ui::Text("X    %.6f m",pos.x);ui::Text("Y    %.6f m",pos.y);ui::Text("Z    %.6f m",pos.z);
+            }
             ui::Text("位置   %6.2f  %6.2f  %6.2f",o.pos.x,o.pos.y,o.pos.z);
             ui::Text("速度   %6.2f  %6.2f  %6.2f",w.velocity.x,w.velocity.y,w.velocity.z);
             if(w.space.adventure)ui::TextUnformatted(w.ground?"状态    接地":"状态    腾空");
@@ -259,6 +264,20 @@ void App::spaceInspector(){
         auto temp=ref;ui::SetNextItemWidth(-1);
         if(ui::InputText("##name",&temp)&&!temp.empty()){mark();ref=temp;}
     };
+    auto editPoint=[&](WorldPoint& wp){
+        const char* axes[]{"世界 X","世界 Y","世界 Z"};
+        double* values[]{&wp.x,&wp.y,&wp.z};bool changed=false;
+        for(int i=0;i<3;++i){
+            double n=*values[i];
+            ui::PushID(axes[i]);line(axes[i]);
+            if(ui::InputDouble("##absolute",&n,0,0,"%.6f",ImGuiInputTextFlags_EnterReturnsTrue)&&std::isfinite(n)){
+                *values[i]=n;changed=true;
+            }
+            ui::SetItemTooltip("双精度坐标，单位米。回车应用。");
+            ui::PopID();
+        }
+        return changed;
+    };
     auto section=[](const char* label){ui::Spacing();return ui::CollapsingHeader(label,ImGuiTreeNodeFlags_DefaultOpen);};
     auto texture=[&](const char* title,std::string& key){
         auto replaceMap=[&](){s.mark();if(auto* o=m.find(object3D))o->liveSurface=0;};
@@ -281,6 +300,16 @@ void App::spaceInspector(){
         }
         if(section("变换    Transform")){
             vec("位置",o->pos,.05f,-1000000.f,1000000.f);vec("旋转",o->rotation,1);vec("尺寸",o->size,.02f,.01f,1000);
+            if(m.coordinates.enabled&&ui::TreeNode("绝对坐标   /   64 bit")){
+                auto point=m.absolute(o->pos);
+                if(editPoint(point)){
+                    auto local=m.local(point);
+                    if(std::max({std::abs(local.x),std::abs(local.y),std::abs(local.z)})<=1000000.f){
+                        s.mark();o->pos=local;
+                    }else s.say(L"超出本区可编辑范围，请在环境中调整世界锚点",true);
+                }
+                ui::TreePop();
+            }
             if(ui::Button("聚焦    F"))spaceOp(Op::Center);
             if(m.terrain.valid()){
                 ui::SameLine();if(ui::Button("贴地")){s.mark();o->pos.y=m.terrain.height(o->pos.x,o->pos.z)+.5f*o->size.y+.01f;}
@@ -342,6 +371,7 @@ void App::spaceInspector(){
         }
         if(o->role==R::Light&&section("动态光源    Light")){
             ui::TextDisabled(o->cone>0?"聚光灯  /  旋转 X 俯仰，Y 偏航":"点光源  /  调大半角切换聚光灯");
+            toggle("显示灯具模型",o->lightMarker);
             number("强度",o->intensity,.1f,0,500);number("半径 m",o->radius,.1f,.1f,250);
             number("半角",o->cone,.2f,0,89);number("脉动 Hz",o->pulse,.05f,0,20);
         }
@@ -350,6 +380,7 @@ void App::spaceInspector(){
             texture("环境遮蔽",o->aoMap);texture("自发光",o->emissiveMap);number("平铺",o->uvScale,.05f,.01f,256);
             ui::TextDisabled("金属度用 B 通道，粗糙度用 G 通道");
         }
+#include "detail_panel.inl"
         if(gltfName(o->mesh)&&section("骨骼与动作    Animation")){
             static unsigned revision=~0u;static std::string loadedKey;
             static GltfModel model;static std::string error;
@@ -438,6 +469,28 @@ void App::spaceInspector(){
         ui::TextColored({.41f,.75f,1,1},"3D    /    %zu 个对象",m.objects.size());
         name(p.sceneName);
         if(m.terrain.valid()&&ui::Button("场景制作   /   区域、路径与机位",{-1,0}))openSet=true;
+        if(m.terrain.endless&&section("大世界坐标    World Origin")){
+            auto& coord=m.coordinates;
+            toggle("双精度世界 / 浮动原点",coord.enabled);
+            if(coord.enabled){
+                WorldPoint wp=coord.anchor;
+                if(editPoint(wp)){
+                    Coordinates next=coord;next.anchor=wp;
+                    if(next.valid()){s.mark();coord=next;}
+                    else s.say(L"锚点需在正负一千亿米以内",true);
+                }
+                ui::PushID("threshold");line("换点 m");int radius=coord.threshold;
+                if(ui::SliderInt("##radius",&radius,128,4096,"%d",ImGuiSliderFlags_AlwaysClamp)){
+                    mark();coord.threshold=std::clamp(((radius+64)/128)*128,128,4096);
+                }
+                ui::SetItemTooltip("沿 X、Z 自动重定位，位移按 128 m 对齐。");ui::PopID();
+                auto target=m.absolute(orbit.target);
+                ui::TextDisabled("视点 X  %.3f",target.x);ui::TextDisabled("视点 Z  %.3f",target.z);
+                if(ui::SmallButton("复制视点坐标"))ui::SetClipboardText(std::format("{:.6f}, {:.6f}, {:.6f}",target.x,target.y,target.z).c_str());
+                ui::SameLine();
+                if(ui::SmallButton("锚点归零")){s.mark();coord.anchor={};}
+            }
+        }
         if(m.frontier.enabled&&section("大气与水体    Environment")){
             auto& env=m.weather;
             toggle("实时散射",env.enabled);
@@ -464,14 +517,15 @@ void App::spaceInspector(){
         if(m.adventure&&m.terrain.valid()&&section("世界分区    World")){
             auto& cfg=m.frontier;auto& field=m.terrain;
             toggle("连续流送",cfg.enabled);
-            if(!cfg.enabled)field.endless=false;
+            if(!cfg.enabled){field.endless=false;m.coordinates.enabled=false;}
             if(!cfg.enabled&&m.theme==3)m.theme=0;
             if(cfg.enabled){
                 ui::SameLine();toggle("零米水面",cfg.lake);
                 toggle("多级地形分页",m.paging);
-                if(!m.paging)field.endless=false;
+                if(!m.paging){field.endless=false;m.coordinates.enabled=false;}
                 if(m.paging){
 #include "wild_panel.inl"
+                    if(!field.endless)m.coordinates.enabled=false;
                     integer("近景 m",m.pageRange,32,320);
                     if(editPages){
                         int levels[3]{};
@@ -605,7 +659,7 @@ void App::spaceInspector(){
                 ui::SameLine();if(ui::Button("出生点"))resetOrbit();
                 ui::TextDisabled("左键绘制    Shift 反向    Ctrl+Z 撤销");
                 texture("草地贴图",t.grass);texture("路面贴图",t.rock);
-                if(ui::Button("移除地形")){s.mark();m.frontier.enabled=false;if(m.theme==3)m.theme=0;t={};sculpt=sculptStroke=false;}
+                if(ui::Button("移除地形")){s.mark();m.coordinates.enabled=false;m.frontier.enabled=false;if(m.theme==3)m.theme=0;t={};sculpt=sculptStroke=false;}
             }
         }
         if(section("关卡流程    Scene")){

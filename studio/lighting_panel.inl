@@ -4,7 +4,7 @@
             for(int preset=0;preset<3;++preset){
                 if(preset)ui::SameLine();
                 if(ui::Button(preset==0?"节能":preset==1?"标准":"高画质")){
-                    s.mark();l=lightingPreset(preset);
+                    s.mark();l=lightingPreset15(preset);
                 }
             }
             if(l.enabled){
@@ -13,8 +13,17 @@
                 number("距离 m",l.reach,1,32,320);number("过渡",l.transition,.002f,.02f,.3f);
                 toggle("全局光照   /   漫反射探针",l.bounce);
                 if(l.bounce){
-                    number("反弹",l.indirect,.01f,0,3);number("天光遮蔽",l.occlusion,.01f,0,1);
-                    ui::TextDisabled("相机周围 24 × 12 × 24 个光照探针");
+                    integer("反弹次数",l.bounces,1,4);
+                    number("间接光",l.indirect,.01f,0,3);number("天光遮蔽",l.occlusion,.01f,0,1);
+                    ui::TextDisabled("24 × 12 × 24  探针   /   %d 次漫反射",l.bounces);
+                    toggle("实时光线追踪   /   BVH",l.trace);
+                    if(l.trace){
+                        integer("每探针",l.rays,1,12);
+                        number("射程 m",l.rayRange,.25f,3,48);
+                        number("镜面反射",l.reflection,.01f,0,1);
+                        ui::TextDisabled("每帧 %d 条探针射线   +   近景反射",24*12*24*l.rays);
+                        ui::SetItemTooltip("追踪近场三角形。降低每探针射线数或将镜面反射调为 0 可节省 GPU 时间。");
+                    }else if(l.bounces>1)ui::TextDisabled("从太阳可见表面采样二次传输");
                 }
                 toggle("体积雾   /   光束",l.shafts);
                 if(l.shafts){

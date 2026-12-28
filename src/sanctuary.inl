@@ -164,13 +164,16 @@
         V3 eye{data.eyeTime.x,data.eyeTime.y,data.eyeTime.z};
         float half=field.span*.5f;
         float tile=2.2f;
+        double offsetX=field.offsetX,offsetZ=field.offsetZ;
+        bool shifted=offsetX!=0||offsetZ!=0;
         // Far grass uses the same triangular ground as the character.
         // Reuse procedural samples across nearby blades within this frame.
         struct Corner {int x{},z{};float h{};bool valid{};};
         std::array<Corner,1024> corners{};
         auto outsideHeight=[&](float x,float z){
-            float sx=(x+half)/field.step(),sz=(z+half)/field.step();
-            int i=int(std::floor(sx)),j=int(std::floor(sz));sx-=i;sz-=j;
+            double gx=field.gridX(x),gz=field.gridZ(z);
+            int i=int(std::floor(gx)),j=int(std::floor(gz));
+            float sx=float(gx-i),sz=float(gz-j);
             auto sample=[&](int u,int v){
                 auto& entry=corners[(unsigned(v)&31)*32+(unsigned(u)&31)];
                 if(!entry.valid||entry.x!=u||entry.z!=v)entry={u,v,field.sample(u,v),true};
@@ -180,17 +183,21 @@
             return sx+sz<=1?sample(i,j)*(1-sx-sz)+b*sx+c*sz:
                 sample(i+1,j+1)*(sx+sz-1)+b*(1-sz)+c*(1-sx);
         };
-        int cx=int(std::floor(eye.x/tile)),cz=int(std::floor(eye.z/tile));
+        int cx=shifted?int(std::floor((eye.x+offsetX)/tile)):int(std::floor(eye.x/tile));
+        int cz=shifted?int(std::floor((eye.z+offsetZ)/tile)):int(std::floor(eye.z/tile));
         root=XMMatrixIdentity();
         selected=0;
         for(int v=cz-12;v<=cz+12;++v)for(int u=cx-12;u<=cx+12;++u){
-            float dx=(u+.5f)*tile-eye.x,dz=(v+.5f)*tile-eye.z;
+            auto wx=[&](float r){return shifted?float((double(u)+r)*tile-offsetX):(u+r)*tile;};
+            auto wz=[&](float r){return shifted?float((double(v)+r)*tile-offsetZ):(v+r)*tile;};
+            float dx=wx(.5f)-eye.x,dz=wz(.5f)-eye.z;
             float dist=std::sqrt(dx*dx+dz*dz);
             if(dist>25||dx*data.forward.x+dz*data.forward.z< -5)continue;
             unsigned seed=unsigned(u)*148775477u^unsigned(v)*473998393u^31491419u;
             random(seed);
             // Large areas should remain meadow, with richer ribbons of plants.
             float drift=.5f+.5f*std::sin(1.27f*u+.556f*v+1.35f*std::sin(v*.73f));
+            if(shifted)drift=float(.5+.5*std::sin(1.27*u+.556*v+1.35*std::sin(v*.73)));
             int count=4+int((7.f+10.f*drift)*random(seed));
             float trim=std::clamp((25-dist)*.21f,0.f,1.f);
             // A soft secondary band keeps close detail from popping at the LOD boundary.
@@ -198,10 +205,10 @@
             for(int i=0;i<count;++i){
                 bool extra=i>=(count+1)/2;
                 if(extra&&dense<=0)break;
-                float x=(u+random(seed))*tile,z=(v+random(seed))*tile;
-                bool beyond=std::max(std::abs(x),std::abs(z))>=half-.26f;
+                float x=wx(random(seed)),z=wz(random(seed));
+                bool beyond=std::max(std::abs(x+offsetX),std::abs(z+offsetZ))>=half-.26f;
                 if(beyond&&!field.endless)continue;
-                int ix=int(std::floor((x+half)/field.step()+.5f)),iz=int(std::floor((z+half)/field.step()+.5f));
+                int ix=int(std::floor(field.gridX(x)+.5)),iz=int(std::floor(field.gridZ(z)+.5));
                 float mask=field.trail(ix,iz)/255.f;
                 if(mask>.46f)continue;
                 auto ground=[&](float px,float pz){return beyond?outsideHeight(px,pz):field.height(px,pz);};
@@ -211,7 +218,7 @@
                 if(std::abs(side-height)+std::abs(farY-height)>.164f)continue;
                 V3 p{x,height-.025f,z};
                 float size=(.126f+.32f*random(seed))*trim*(extra?dense:1.f)*(1.f-mask*1.8f);
-                float phase=.73f*x+.414f*z;
+                float phase=.73f*x+.414f*z+data.windPhase.w;
                 float tilt=9*std::sin(phase+(space.lighting.enabled?0.f:time*2.257f));
                 float yaw=random(seed)*360;
                 float h=.5f+.29f*std::cos(phase)+.42f*(random(seed)-.5f);
@@ -236,8 +243,8 @@
         unsigned seed=741853;
         // Slow, sparse pollen, with a warmer colour against the evening sky.
         for(int i=0;i<130;++i){
-            float x=std::floor(eye.x*.04f)*25+random(seed)*67-19;
-            float z=std::floor(eye.z*.04f)*25+random(seed)*67-19;
+            float x=float(std::floor((eye.x+offsetX)/25.)*25-offsetX)+random(seed)*67-19;
+            float z=float(std::floor((eye.z+offsetZ)/25.)*25-offsetZ)+random(seed)*67-19;
             float h=field.height(x,z)+.83f+random(seed)*4.f;
             V3 at{x+.62f*std::sin(i+time*.74f),h+.317f*std::sin(i*3.71f+time),z};
             if(std::abs(x-eye.x)+std::abs(z-eye.z)<1.89f)continue;

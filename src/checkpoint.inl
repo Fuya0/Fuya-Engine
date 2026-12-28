@@ -11,6 +11,8 @@ unsigned levelStamp(const Project& p,const Scene& s){
     key<<p.title<<'/'<<s.sceneId<<'/'<<s.sceneName<<'/'<<s.goal<<'/'<<s.story.entry<<'/'<<s.story.boss;
     for(auto& q:s.story.nodes)key<<' '<<q.id<<' '<<int(q.trigger)<<' '<<q.count<<' '<<int(q.prize)<<' '<<q.next<<' '<<q.alt;
     for(auto& o:s.space.objects)key<<' '<<o.id<<' '<<int(o.role)<<' '<<o.health<<' '<<o.pos.x<<' '<<o.pos.y<<' '<<o.pos.z;
+    const auto& c=s.space.coordinates;
+    if(c.enabled)key<<" origin "<<std::setprecision(17)<<c.anchor.x<<' '<<c.anchor.y<<' '<<c.anchor.z<<std::setprecision(6);
     const auto& t=s.space.terrain;
     if(t.endless){
         if(t.patches.data)for(auto& [cell,v]:*t.patches.data)if(v.raised)
@@ -82,6 +84,8 @@ bool Game::saveSlot(const fs::path& file,std::string& error) const{
                <<' '<<j.choice<<' '<<j.casts<<' '<<j.completed<<' '<<j.storm<<' '<<j.ward
                <<' '<<j.initialGear<<' '<<j.initialEquipment<<' '<<j.initialChoice<<' '<<j.initialCount
                <<' '<<w.graph.counter<<' '<<w.gems<<' '<<f.shards<<'\n';
+            if(w.space.coordinates.enabled)
+                out<<std::setprecision(17)<<w.space.terrain.offsetX<<' '<<w.space.terrain.offsetZ<<' '<<w.space.shifts<<'\n'<<std::setprecision(9);
             for(auto& a:f.actors)out<<a.id<<' '<<a.hp<<' '<<a.yaw<<'\n';
             for(auto& o:w.space.objects)if(stored(o.role))
                 out<<o.id<<' '<<o.visible<<' '<<o.pos.x<<' '<<o.pos.y<<' '<<o.pos.z<<' '<<o.rotation.y<<'\n';
@@ -99,7 +103,7 @@ bool Game::saveSlot(const fs::path& file,std::string& error) const{
         if(!file.parent_path().empty())fs::create_directories(file.parent_path());
         fs::path pending=file;pending+=L".pending."+std::to_wstring(GetCurrentProcessId());
         std::ofstream stream(pending,std::ios::binary|std::ios::trunc);stream.imbue(std::locale::classic());
-        stream<<(scriptsOnly?"FUYA-LUA-1 ":"FUYA-SAVE-2 ")<<fingerprint(text)<<'\n'<<text;stream.close();
+        stream<<(scriptsOnly?"FUYA-LUA-1 ":w.space.coordinates.enabled?"FUYA-SAVE-3 ":"FUYA-SAVE-2 ")<<fingerprint(text)<<'\n'<<text;stream.close();
         if(!stream||!MoveFileExW(pending.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
             std::error_code ignored;
             fs::remove(pending,ignored);
@@ -123,7 +127,8 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
         auto checksum=std::to_string(fingerprint(body));
         bool legacy=data.substr(0,split)=="FUYA-SAVE-1 "+checksum;
         bool scriptsOnly=data.substr(0,split)=="FUYA-LUA-1 "+checksum;
-        if(!legacy&&!scriptsOnly&&data.substr(0,split)!="FUYA-SAVE-2 "+checksum)return false;
+        bool floating=data.substr(0,split)=="FUYA-SAVE-3 "+checksum;
+        if(!legacy&&!scriptsOnly&&!floating&&data.substr(0,split)!="FUYA-SAVE-2 "+checksum)return false;
         std::istringstream in(body);in.imbue(std::locale::classic());
         auto p=impl_->ctx.project;
         int scene{};unsigned stamp{};
@@ -141,7 +146,7 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
             notice.notice="脚本状态已恢复";notice.noticeTime=2;
             impl_=std::move(candidate);error.clear();return true;
         }
-        if(!s->space.adventure)return false;
+        if(!s->space.adventure||s->space.coordinates.enabled!=floating)return false;
         if(!candidate->prepare(p,*s,nullptr,nullptr,reason,nullptr,true))return false;
         auto& w=candidate->ctx.world;auto& j=w.journal;auto& f=w.expedition;
         if(!f.player||!(in>>w.score>>w.totalScore>>w.time>>w.totalTime>>f.heading>>f.pitch>>f.checkpoint
@@ -157,6 +162,17 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
            !(j.storm>=0&&j.storm<=5&&j.ward>=0&&j.ward<=11)||(j.node&&!s->story.find(j.node)))return false;
         if(f.checkpoint&&(!w.space.find(f.checkpoint)||w.space.find(f.checkpoint)->role!=Role3D::Beacon))return false;
         j.finished=!j.node;j.lastCamp=f.checkpoint;
+        if(floating){
+            auto& t=w.space.terrain;
+            double x{},z{};
+            auto valid=[](double v){return std::abs(v)<=1.e8&&std::fmod(v,128.)==0;};
+            long long shifts{};
+            if(!(in>>x>>z>>shifts)||!valid(x)||!valid(z)||shifts<0||shifts>=0xffffffffLL)return false;
+            w.space.shifts=static_cast<unsigned>(shifts);
+            V3 delta{float(x-t.offsetX),0,float(z-t.offsetZ)};
+            for(auto& a:f.actors)a.home=a.home-delta;
+            t.offsetX=x;t.offsetZ=z;
+        }
         for(auto& a:f.actors){
             int id{};
             if(!(in>>id>>a.hp>>a.yaw)||id!=a.id||a.hp<0||a.hp>a.maxHp||!(std::abs(a.yaw)<1e7f))return false;
@@ -168,7 +184,8 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
             int id{};
             if(!(in>>id>>o.visible>>o.pos.x>>o.pos.y>>o.pos.z>>o.rotation.y)||id!=o.id||
                 !(std::abs(o.pos.x)<(w.space.terrain.endless?1e8f:1e5f)&&std::abs(o.pos.y)<1e5f&&std::abs(o.pos.z)<(w.space.terrain.endless?1e8f:1e5f)&&std::abs(o.rotation.y)<1e7f))return false;
-            if(o.id==f.player&&(!o.visible||o.pos.y<=w.space.fall))return false;
+            if(o.id==f.player&&(!o.visible||o.pos.y<=w.space.fall||
+                (floating&&std::max(std::abs(o.pos.x),std::abs(o.pos.z))>4096)))return false;
         }
         // Snap defeated actors to the end of their death animation. Saves
         // can be triggered on the lethal hit, before the visual fade completes.

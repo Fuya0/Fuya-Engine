@@ -133,15 +133,16 @@ void saveHistory(App& app) {
         std::ofstream csv;
         csv.exceptions(std::ios::failbit|std::ios::badbit);
         csv.open(path,std::ios::binary);
-        csv<<"frame,interval_ms,logic_cpu_ms,views_cpu_ms,ui_cpu_ms,working_set_mib,steps,contacts,particles,ui_triangles,physics_cpu_ms,lua_cpu_ms,lua_calls,lua_instances,lua_heap_bytes,gpu_frame_id,gpu_status,frame_gpu_ms,viewport_gpu_ms,geometry_gpu_ms,ui_gpu_ms,spatial_draws,spatial_triangles,spatial_passes,instances,cached_instances,instance_bytes,post_passes,terrain_pages,page_uploads,page_releases,terrain_bytes,page_draws,shadow_cascades,shadow_draws,gi_probes,fog_steps\r\n";
+        csv<<"frame,interval_ms,logic_cpu_ms,views_cpu_ms,ui_cpu_ms,working_set_mib,steps,contacts,particles,ui_triangles,physics_cpu_ms,lua_cpu_ms,lua_calls,lua_instances,lua_heap_bytes,gpu_frame_id,gpu_status,frame_gpu_ms,viewport_gpu_ms,geometry_gpu_ms,ui_gpu_ms,spatial_draws,spatial_triangles,spatial_passes,instances,cached_instances,instance_bytes,post_passes,terrain_pages,page_uploads,page_releases,terrain_bytes,page_draws,shadow_cascades,shadow_draws,gi_probes,fog_steps,gi_bounces,probe_rays,ray_triangles,bvh_nodes\r\n";
         int frame{};
-        for(const auto& v:app.samples)csv<<std::format("{},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{},{},{},{},{:.5f},{:.5f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+        for(const auto& v:app.samples)csv<<std::format("{},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{},{},{},{},{:.5f},{:.5f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
             ++frame,v.frame,v.logic,v.views,v.render,v.resident,v.steps,int(v.contacts),int(v.particles),v.triangles,
             v.physics,v.script,v.calls,v.scripts,v.luaBytes,v.gpu.frame,gpuStatus(v.gpu.status),
             gpuCell(v.gpu.totalMs),gpuCell(v.gpu.viewMs),gpuCell(v.gpu.spatialMs),gpuCell(v.gpu.uiMs),
             v.gpu.draws,v.gpu.triangles,v.gpu.passes,v.gpu.instances,v.gpu.cachedInstances,v.gpu.instanceBytes,v.gpu.postPasses,
             v.gpu.terrainPages,v.gpu.pageUploads,v.gpu.pageReleases,v.gpu.terrainBytes,v.gpu.pageDraws,
-            v.gpu.shadowCascades,v.gpu.shadowDraws,v.gpu.probeCount,v.gpu.fogSteps);
+            v.gpu.shadowCascades,v.gpu.shadowDraws,v.gpu.probeCount,v.gpu.fogSteps,
+            v.gpu.giBounces,v.gpu.traceRays,v.gpu.traceTriangles,v.gpu.traceNodes);
         csv.close();
         app.s.say(L"已导出帧采样  "+path.wstring());
     }catch(const std::exception&){
@@ -275,6 +276,8 @@ void frameTip(const Sample& v,int index) {
     if(v.gpu.shadowCascades||v.gpu.probeCount||v.gpu.fogSteps)
         ui::Text("阴影 %u 级   %u 次绘制    间接光 %u 探针    体积雾 %u 步",
                  v.gpu.shadowCascades,v.gpu.shadowDraws,v.gpu.probeCount,v.gpu.fogSteps);
+    if(v.gpu.giBounces||v.gpu.traceNodes)ui::Text("反弹 %u 次   %u 条射线    BVH  %u 节点 / %u 面",
+        v.gpu.giBounces,v.gpu.traceRays,v.gpu.traceNodes,v.gpu.traceTriangles);
     ui::TextDisabled("视口包含 3D，耗时为 GPU 时间戳区间，含队列空闲");
     ui::TextDisabled("3D 空值表示未提交网格或采样不可用");
     ui::TextDisabled("单击冻结，拖动查看历史帧");
@@ -520,6 +523,16 @@ void App::profiler() {
     }
     if(s.running&&s.game.world().space.enabled){
         auto flow=stage.streaming();
+        auto& live=s.game.world().space;
+        if(live.coordinates.enabled){
+            auto centre=live.origin();
+            ui::TextColored({.52f,.85f,.98f,1},"原点  ×%u   X %.2f   Z %.2f",live.shifts,centre.x,centre.z);
+            if(auto* player=live.find(s.game.world().expedition.player)){
+                auto point=live.absolute(player->pos);
+                ui::SetItemTooltip("玩家世界坐标  %.6f  %.6f  %.6f\n物理局部  %.4f  %.4f  %.4f",
+                                   point.x,point.y,point.z,player->pos.x,player->pos.y,player->pos.z);
+            }
+        }
         if(flow.terrainBytes)ui::Text("LOD  近 %d  中 %d  远 %d    更新 %u   复用 %u    %.2f MiB",
             flow.levels[0],flow.levels[1],flow.levels[2],flow.terrainIn,flow.terrainReused,flow.terrainBytes/1048576.f);
         if(flow.cells){

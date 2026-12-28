@@ -22,6 +22,8 @@ cbuffer Camera : register(b0) {
     row_major float4x4 atlasVP[3],fromLight[3];
     float4 splits,texelSpan,invDepth; // split depths, world texel widths, reciprocal light depth
     float4 transport,gridOrigin,medium,fogGrid,windData;
+    float4 rayConfig,traceMode;
+    float4 windPhase,waterPhase,rippleUV,groundUV,detailUV,fieldUV,airUV,coarseUV;
 };
 cbuffer Surface : register(b1){
     uint flags;
@@ -103,7 +105,7 @@ float3 worldPos(Vertex v){
     if((FRONTIER||splits.w>.5)&&(leafTag&64u)!=0u){
         bool tree=(leafTag&63u)!=15u;
         float tip=max(0.,pos.y-v.y.w+(tree?.48*length(v.y.xyz):0.));
-        float gust=dot(float2(v.x.w,v.z.w),tree?float2(.243,.177):float2(.73,.414));
+        float gust=dot(float2(v.x.w,v.z.w),tree?float2(.243,.177):float2(.73,.414))+(tree?windPhase.z:windPhase.w);
         float bend=sin(gust+TIME*(ATMOSPHERE?weather.w:1.)*(tree?1.41:2.257))*tip*(tree?.0142:.146);
         [branch] if(windData.z>0){
             // A travelling gust front excites a faster, transverse flutter.
@@ -111,10 +113,10 @@ float3 worldPos(Vertex v){
             float2 forward=windData.xy,across=float2(-forward.y,forward.x);
             float2 world=float2(v.x.w,v.z.w);
             float t=TIME*transport.w;
-            float front=dot(world,forward)*windData.w-t*1.78;
-            float eddy=dot(world,across)*windData.w+t*.83;
+            float front=dot(world,forward)*windData.w+windPhase.x-t*1.78;
+            float eddy=dot(world,across)*windData.w+windPhase.y+t*.83;
             float gustStrength=.43+.57*smoothstep(-.77,.9,sin(front+.67*sin(eddy)));
-            float flutter=sin(2.36*front-.46*eddy)*sin(4.82*t+gust);
+            float flutter=sin(2.36*front-.46*eddy+traceMode.y)*sin(4.82*t+gust);
             float amount=min(1.7,windData.z*sqrt(transport.w))*gustStrength*tip;
             pos.xz+=amount*(tree?.033:.234)*(forward*(.81+.2*flutter)+across*.32*cos(eddy));
         }else if(splits.w<.5)pos.xz+=float2(bend,.51*bend);
@@ -165,6 +167,7 @@ Pixel worldVS(Vertex v){
 // The value and both partial derivatives share one phase calculation.
 float3 waveSurface(float2 p){
     float4 phase=p.x*float4(.527,-.938,.213,1.325)+p.y*float4(.374,.328,-1.266,-.891);
+    phase+=waterPhase;
     phase-=TIME*weather.w*float4(2.518,3.122,3.549,3.958);
     float4 weights=lake.x*float4(.51,.266,.137,.087);
     float4 slope=cos(phase)*weights;
@@ -521,6 +524,8 @@ struct Camera {
     std::array<XMFLOAT4X4,3> atlasVP{},fromLight{};
     XMFLOAT4 splits{},texelSpan{},invDepth{};
     XMFLOAT4 transport{},gridOrigin{},medium{},fogGrid{},windData{};
+    XMFLOAT4 rayConfig{},traceMode{};
+    XMFLOAT4 windPhase{},waterPhase{},rippleUV{},groundUV{},detailUV{},fieldUV{},airUV{},coarseUV{};
     XMMATRIX billboard{XMMatrixIdentity()};
 };
 constexpr unsigned cameraBytes=offsetof(Camera,billboard);
@@ -594,6 +599,21 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
     data.forward={d.x,d.y,d.z,theme};
     gatherLights(data,space,time);
     const auto& l=space.lighting;
+    double ox=space.terrain.offsetX,oz=space.terrain.offsetZ;
+    // Preserve texture and wave phases when the camera crosses a render
+    // origin. Reduce the offset in doubles *before* adding it to each shader.
+    auto phase=[&](double x,double z){return float(std::remainder(ox*x+oz*z,6.283185307179586));};
+    auto uv=[](double coordinate,double rate,double period=512.){return float(std::remainder(coordinate*rate,period));};
+    if(ox||oz){
+        data.waterPhase={phase(.527,.374),phase(-.938,.328),phase(.213,-1.266),phase(1.325,-.891)};
+        data.windPhase.z=phase(.243,.177);data.windPhase.w=phase(.73,.414);
+        data.rippleUV={uv(ox,.57),uv(oz,1.72),uv(ox,1.13),uv(oz,3.47)};
+        data.groundUV={uv(ox,.246,1),uv(oz,.246,1),uv(ox,.246*1.28,1),uv(oz,.246*1.28,1)};
+        data.detailUV={uv(ox,14.7),uv(oz,14.7),uv(ox,1.953),uv(oz,1.953)};
+        data.fieldUV={uv(ox,.061),uv(oz,.061),uv(ox,.047),uv(oz,.047)};
+        data.airUV={uv(ox,.042),uv(oz,.042),uv(ox,.00133,100),uv(oz,.00133,100)};
+        data.coarseUV={uv(ox,.317),uv(oz,.317),uv(ox,.0078,512),uv(oz,.0078,512)};
+    }
     if(l.enabled){
         float pixels=float(768+256*l.quality);
         data.scene.z=1.f/pixels;
@@ -611,6 +631,13 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
             auto basis=XMMatrixLookAtLH(point(centre+sun*(radius+144)),point(centre),dir(lightUp));
             auto clip=basis*XMMatrixOrthographicLH(radius*2,radius*2,.1f,depth);
             auto anchor=XMVectorScale(clip.r[3],pixels*.5f);
+            if(ox||oz){
+                XMFLOAT4X4 viewLight;
+                XMStoreFloat4x4(&viewLight,clip);
+                double u=(viewLight._11*ox+viewLight._31*oz)*pixels*.5;
+                double v=(viewLight._12*ox+viewLight._32*oz)*pixels*.5;
+                anchor=XMVectorSubtract(anchor,XMVectorSet(float(std::remainder(u,1.)),float(std::remainder(v,1.)),0,0));
+            }
             auto snap=XMVectorScale(XMVectorSubtract(XMVectorRound(anchor),anchor),2.f/pixels);
             clip.r[3]=XMVectorAdd(clip.r[3],XMVectorSet(XMVectorGetX(snap),XMVectorGetY(snap),0,0));
             XMStoreFloat4x4(&data.atlasVP[i],clip);
@@ -621,13 +648,26 @@ Camera cameraFor(const studio::Space& space,float time,float aspect){
         data.texelSpan={texel[0],texel[1],texel[2],l.transition};
         data.invDepth={inverse[0],inverse[1],inverse[2],0};
         data.transport={l.bounce?1.f:0.f,l.indirect,l.occlusion,space.weather.wind};
+        if(l.bounce){
+            data.rayConfig={0,l.trace?float(l.rays):l.bounces>1?8.f:0.f,l.rayRange,l.trace?l.reflection:0};
+            data.traceMode.x=float(l.bounces);
+        }
         auto originCell=[](float v,float r){return std::floor(v*.4f)*2.5f-r;};
         data.gridOrigin={originCell(cam.target.x,27.5f),originCell(cam.target.y,10.f),originCell(cam.target.z,27.5f),2.5f};
+        if(ox||oz){
+            data.gridOrigin.x=float(std::floor((ox+cam.target.x)/2.5)*2.5-27.5-ox);
+            data.gridOrigin.z=float(std::floor((oz+cam.target.z)/2.5)*2.5-27.5-oz);
+        }
         data.medium={l.extinction*.001f,l.baseHeight,1.f/l.falloff,l.scatter};
         float width=float(80+32*l.quality);
         data.fogGrid={width,width*.5625f,l.shafts&&l.extinction>0?float(l.samples):0.f,0};
         float radians=XMConvertToRadians(l.azimuth);
         data.windData={std::cos(radians),std::sin(radians),l.windField?l.gust:0.f,XM_2PI/l.wavelength};
+        if(ox||oz){
+            double a=double(data.windData.x)*data.windData.w,b=double(data.windData.y)*data.windData.w;
+            data.windPhase.x=phase(a,b);data.windPhase.y=phase(-b,a);
+            data.traceMode.y=phase(2.36*a+.46*b,2.36*b-.46*a)-2.36f*data.windPhase.x+.46f*data.windPhase.y;
+        }
     }
     data.billboard=XMMATRIX(dir(right),dir(up),dir(d),XMVectorSet(0,0,0,1));
     return data;
@@ -786,8 +826,10 @@ struct Frustum {
         return true;
     }
 };
+struct RayVertex {V3 p;unsigned rgb;};
 struct Mesh {
-    ComPtr<ID3D11Buffer> geometry;
+    std::shared_ptr<const std::vector<RayVertex>> traceVertices;
+    ComPtr<ID3D11Buffer> geometry,indexBuffer;
     unsigned vertices{},start{},page{};
     bool skin{};
     Bounds bounds;
@@ -817,30 +859,53 @@ struct Mesh {
     }
     std::vector<Section> sections;
     void upload(ID3D11Device* device,const Triangles& sourceData){
-        std::vector<GltfVertex> packed;
-        packed.reserve(sourceData.size());
-        for(auto& v:sourceData){
-            auto n=v.normal,p=v.pos;
-            // Primitive and OBJ meshes use a dominant-face projection.
-            float u=std::abs(n.x)>.707f?-p.z:p.x;
-            float w=std::abs(n.y)>.707f?p.z:-p.y;
-            GltfVertex vertex{p,n};vertex.u=u+.5f;vertex.v=w+.5f;
-            packed.push_back(vertex);
-        }
-        upload(device,packed);
+        upload(device,studio::detailVertices(sourceData));
     }
     template<typename Vertex>
-    void upload(ID3D11Device* device,const std::vector<Vertex>& sourceData){
+    void upload(ID3D11Device* device,const std::vector<Vertex>& sourceData,bool triangleList=true){
         if(sourceData.empty())return;
+        // A bounded direct-mapped cache recovers locality after glTF/OBJ
+        // expansion. Compare every attribute, including UV seams and skin
+        // weights. A hash collision is just a miss. Keep section offsets in
+        // original index units for the main pass and every shadow cascade.
+        const auto* data=&sourceData;
+        std::vector<Vertex> packed;
+        if(triangleList&&sourceData.size()>=72){
+            std::array<UINT,4096> recent{};
+            std::vector<UINT> indices;
+            indices.reserve(sourceData.size());packed.reserve(sourceData.size()/2);
+            for(auto& v:sourceData){
+                auto bytes=std::string_view(reinterpret_cast<const char*>(&v),sizeof(v));
+                auto& slot=recent[std::hash<std::string_view>{}(bytes)&(recent.size()-1)];
+                if(!slot||std::memcmp(&packed[slot-1],&v,sizeof(v))!=0){
+                    packed.push_back(v);slot=UINT(packed.size());
+                }
+                indices.push_back(slot-1);
+            }
+            if(packed.size()*10<sourceData.size()*9){
+                D3D11_BUFFER_DESC ib{};
+                ib.Usage=D3D11_USAGE_IMMUTABLE;ib.BindFlags=D3D11_BIND_INDEX_BUFFER;
+                ib.ByteWidth=UINT(indices.size()*sizeof(UINT));
+                D3D11_SUBRESOURCE_DATA initial{indices.data(),0,0};
+                check(device->CreateBuffer(&ib,&initial,&indexBuffer),"Upload triangle indices");
+                data=&packed;
+            }
+        }
         D3D11_BUFFER_DESC desc{};
         desc.Usage=D3D11_USAGE_IMMUTABLE;
-        desc.ByteWidth=UINT(sourceData.size()*sizeof(Vertex));
+        desc.ByteWidth=UINT(data->size()*sizeof(Vertex));
         desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
-        D3D11_SUBRESOURCE_DATA init{sourceData.data(),0,0};
+        D3D11_SUBRESOURCE_DATA init{data->data(),0,0};
         check(device->CreateBuffer(&desc,&init,&geometry),"Upload 3D mesh");
         if constexpr(std::is_same_v<Vertex,GltfVertex>){
             bounds={};
             for(auto& v:sourceData)bounds.include(v.pos);
+            if(sourceData.size()<=6144&&sourceData.size()%3==0){
+                auto rays=std::make_shared<std::vector<RayVertex>>();
+                rays->reserve(sourceData.size());
+                for(auto& v:sourceData)rays->push_back({v.pos,v.color});
+                traceVertices=std::move(rays);
+            }
         }
         vertices=unsigned(sourceData.size());
         skin=sizeof(Vertex)==sizeof(studio::GltfSkinVertex);
@@ -848,12 +913,57 @@ struct Mesh {
 };
 struct Model {
     std::string bytes;
+    std::weak_ptr<const void> prepared;
+    bool streamed{};
+    bool refreshSource(const studio::Asset& asset){
+        // Streamed geometry is immutable. A reload obtains a fresh shared
+        // object, even if its size and filename match the previous model.
+        if(asset.parsedGltf||asset.parsedObj){
+            std::shared_ptr<const void> handle=asset.parsedGltf;
+            if(!handle)handle=asset.parsedObj;
+            if(streamed&&prepared.lock()==handle)return false;
+            prepared=handle;streamed=true;
+            std::string{}.swap(bytes);
+            return true;
+        }
+        if(!streamed&&bytes==asset.data)return false;
+        prepared.reset();streamed=false;bytes=asset.data;
+        return true;
+    }
     Mesh mesh;
     studio::GltfModel imported;
     bool used{};
+    struct Proxy {
+        Mesh mesh;
+        std::vector<std::pair<unsigned,unsigned>> sections;
+    };
+    std::array<Proxy,2> levels;
+    void build(ID3D11Device* device,const std::vector<GltfVertex>& vertices){
+        mesh.upload(device,vertices);
+        for(int i=0;i<2;++i){
+            auto reduced=studio::makeDetailMesh(vertices,imported.parts,i+1);
+            if(reduced.vertices.empty())continue;
+            auto& proxy=levels[i];
+            proxy.mesh.upload(device,reduced.vertices);
+            if(proxy.mesh.traceVertices&&(!mesh.traceVertices||mesh.traceVertices->size()>1536))
+                mesh.traceVertices=proxy.mesh.traceVertices;
+            proxy.sections=std::move(reduced.sections);
+        }
+    }
+    Mesh& choose(const Object3D& o,const XMFLOAT4& eye){
+        if(!o.detail.enabled||mesh.skin||(!levels[0].mesh.geometry&&!levels[1].mesh.geometry))return mesh;
+        float extent=imported.pose?o.size.y*std::max({1.f,imported.extent.x,imported.extent.z}):
+            std::max({o.size.x,o.size.y,o.size.z});
+        V3 delta=o.pos-V3{eye.x,eye.y,eye.z};
+        auto level=studio::detailIndex(o.detail,delta.x*delta.x+delta.y*delta.y+delta.z*delta.z,extent);
+        for(int i=level-1;i>=0;--i)if(levels[i].mesh.geometry)return levels[i].mesh;
+        return mesh;
+    }
     void ranges(MapPool& cache,const std::string& name){
         mesh.sections.clear();
         if(imported.images.empty())return;
+        for(auto& proxy:levels)proxy.mesh.sections.clear();
+        unsigned sectionIndex=0;
         for(auto& p:imported.parts){
             Section s;
             s.first=p.first;s.count=p.count;
@@ -864,6 +974,14 @@ struct Model {
                 if(id<0||id>=int(imported.images.size()))continue;
                 s.bind(i,cache.get(name+"/"+std::to_string(id),imported.images[id],i==0||i==4));
             }
+            for(auto& proxy:levels)if(sectionIndex<proxy.sections.size()){
+                auto [offset,count]=proxy.sections[sectionIndex];
+                if(count){
+                    auto part=s;part.first=offset;part.count=count;
+                    proxy.mesh.sections.push_back(std::move(part));
+                }
+            }
+            ++sectionIndex;
             // Concatenate adjacent ranges that differ only in vertex factors.
             if(!mesh.sections.empty()){
                 auto& last=mesh.sections.back();
@@ -907,6 +1025,7 @@ struct DrawList{
     Frustum inner[2];
     unsigned nested{};
     bool wideWind{};
+    XMFLOAT4 detailEye{};
     studio::Terrain cached;
     std::vector<studio::GltfBone> stream,palette;
     // Repeated scenery with identical map bindings shares a single draw.
@@ -914,6 +1033,7 @@ struct DrawList{
     std::map<MaterialKey,Mesh> overrides;
     unsigned instances{},paletteBase{},skinned{};
     void begin(ID3D11Device* device,ID3D11DeviceContext* commands,const Camera& camera){
+        detailEye=camera.eyeTime;
         wideWind=camera.windData.z>0;
         eyeFrustum.set(camera.viewProj);
         lightFrustum.set(camera.shadowVP);
@@ -926,7 +1046,7 @@ struct DrawList{
             m.clear();
         }
         std::erase_if(models,[](const auto& pair){return !pair.second.used;});
-        for(auto& [_,m]:models){m.mesh.clear();m.used=false;}
+        for(auto& [_,m]:models){m.mesh.clear();for(auto& proxy:m.levels)proxy.mesh.clear();m.used=false;}
         batches.clear();stream.clear();overrides.clear();ground.clear();lake.clear();
         instances=skinned=paletteBase=0;
     }
@@ -939,9 +1059,8 @@ struct DrawList{
         }
         if(auto* asset=project.asset(item.mesh)){
             auto& m=models[item.mesh];
-            if(!m.used&&m.bytes!=asset->data){
-                m.mesh={};m.imported={};
-                m.bytes=asset->data;
+            if(!m.used&&m.refreshSource(*asset)){
+                m.mesh={};m.imported={};m.levels={};
                 std::string error;
                 if(studio::gltfName(item.mesh)){
                     if(asset->parsedGltf?(m.imported=*asset->parsedGltf,true):studio::parseGltf(m.bytes,m.imported,error)){
@@ -952,13 +1071,13 @@ struct DrawList{
                         }else{
                             std::vector<GltfVertex> vertices;
                             studio::sampleGltf(m.imported,{},0,vertices);
-                            m.mesh.upload(device,vertices);
+                            m.build(device,vertices);
                         }
                     }
                 }else{
                     Triangles vertices;
-                    if(asset->parsedObj)m.mesh.upload(device,*asset->parsedObj);
-                    else if(studio::parseObj(m.bytes,vertices,error))m.mesh.upload(device,vertices);
+                    if(asset->parsedObj)m.build(device,studio::detailVertices(*asset->parsedObj));
+                    else if(studio::parseObj(m.bytes,vertices,error))m.build(device,studio::detailVertices(vertices));
                 }
             }
             if(!m.used)m.ranges(images,item.mesh);
@@ -982,7 +1101,7 @@ struct DrawList{
                 paletteBase=UINT(stream.size());
                 stream.insert(stream.end(),palette.begin(),palette.end());
             }
-            if(m.mesh.geometry)return m.mesh;
+            if(m.mesh.geometry)return m.choose(item,detailEye);
         }
         return primitives[0];
     }
@@ -994,7 +1113,8 @@ struct DrawList{
         auto& result=it->second;
         if(!added)return result;
         result.geometry=sourceMesh.geometry;result.vertices=sourceMesh.vertices;
-        result.bounds=sourceMesh.bounds;
+        result.indexBuffer=sourceMesh.indexBuffer;
+        result.bounds=sourceMesh.bounds;result.traceVertices=sourceMesh.traceVertices;
         result.skin=sourceMesh.skin;result.sections=sourceMesh.sections;
         if(result.sections.empty())result.sections.emplace_back().count=result.vertices;
         for(auto& sec:result.sections)sec.overrides(images,p,item);
@@ -1013,7 +1133,7 @@ struct DrawList{
                 vert.pos=t.point(x,z);vert.normal=normal(cross(dz,dx));
                 vert.emission=t.paint[i]*(1.f/255); // custom terrain varying, never glow
             }
-            ground.upload(d,grid);
+            ground.upload(d,grid,false);
             blocks.clear();
             std::vector<unsigned> indices;
             indices.reserve(6*(t.n-1)*(t.n-1));
@@ -1282,13 +1402,14 @@ struct World {
         selected=0;
         auto eye=space.camera.target;
         constexpr float extent=97;
-        int gx=int(std::floor(eye.x/extent)),gz=int(std::floor(eye.z/extent));
+        double ax=space.terrain.offsetX,az=space.terrain.offsetZ;
+        int gx=int(std::floor((eye.x+ax)/extent)),gz=int(std::floor((eye.z+az)/extent));
         for(int j=gz-2;j<=gz+2;++j)for(int i=gx-2;i<=gx+2;++i){
             unsigned seed=unsigned(i)*2654435761u^unsigned(j)*2246822519u^unsigned(space.frontier.seed)*47677u;
             float phase=time*.16f+random(seed)*XM_2PI;
             float s=std::sin(phase),c=std::cos(phase);
-            float x=(i+.39f+random(seed)*.19f)*extent+25*s;
-            float z=(j+.21f+random(seed)*.33f)*extent+25*c;
+            float x=float(double(i)*extent-ax)+(.39f+random(seed)*.19f)*extent+25*s;
+            float z=float(double(j)*extent-az)+(.21f+random(seed)*.33f)*extent+25*c;
             float distance=std::hypot(eye.x-x,eye.z-z);
             if(distance<28||distance>141)continue;
             if((x-eye.x)*data.forward.x+(z-eye.z)*data.forward.z < -26)continue;
@@ -1358,6 +1479,7 @@ struct World {
         }
         root=transform({1,1,1},o.rotation,o.pos);
         if(o.role==Role3D::Light){
+            if(!o.lightMarker)return;
             float k=pulse(o,time)*std::clamp(o.intensity*.17f,0.f,2.f);
             part(gem,{},{.145f,.224f,.145f},o.color,k*2.14f,.12f,17);
             auraAt({},{1.66f,1.66f,1},o.color,.33f*k);
@@ -1430,20 +1552,22 @@ struct World {
 #include "terrain_gpu.inl"
 #include "weather_gpu.inl"
 #include "lighting_gpu.inl"
+#include "ray_scene.inl"
 #include "instance_cache.inl"
 #include "postprocess.inl"
 struct Target {
     InstanceCache instances;
     SunAtlas sun;
+    RayScene rays;
     LakeView water;
     FilmFrame film;
-    unsigned width{},height{};
+    unsigned width{},height{},sampleCount{};
     ComPtr<ID3D11Texture2D> color,resolved;
     ComPtr<ID3D11RenderTargetView> target;
     ComPtr<ID3D11DepthStencilView> depth;
     ComPtr<ID2D1Bitmap1> bitmap;
     void create(ID3D11Device* device,ID2D1DeviceContext* painter,UINT w,UINT h,UINT samples){
-        if(width==w&&height==h)return;
+        if(width==w&&height==h&&samples==sampleCount)return;
         *this={};
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=w;desc.Height=h;
@@ -1469,7 +1593,7 @@ struct Target {
         view.Format=DXGI_FORMAT_D32_FLOAT;
         view.ViewDimension=samples>1?D3D11_DSV_DIMENSION_TEXTURE2DMS:D3D11_DSV_DIMENSION_TEXTURE2D;
         check(device->CreateDepthStencilView(z.Get(),&view,&depth),"Create depth view");
-        width=w;height=h;
+        width=w;height=h;sampleCount=samples;
     }
 };
 class Renderer {
@@ -1488,7 +1612,7 @@ class Renderer {
     ComPtr<ID3D11ShaderResourceView> palette_;
     ComPtr<ID3D11SamplerState> tile_;
     ComPtr<ID3D11RasterizerState> state_;
-    ComPtr<ID3D11PixelShader> fluxPS_,probePS_,volumePS_;
+    ComPtr<ID3D11PixelShader> fluxPS_,probePS_,volumePS_,hitPS_,reboundPS_;
     ComPtr<ID3D11SamplerState> fieldSampler_;
     ComPtr<ID3D11SamplerState> sampler_;
     ComPtr<ID3D11BlendState> addLight_;
@@ -1533,6 +1657,7 @@ class Renderer {
         vs("shadowVS",skinDepthVS_,true);
         ps("cutoutPS",cutoutPS_);
         ps("fluxPS",fluxPS_);ps("probePS",probePS_);ps("volumePS",volumePS_);
+        ps("hitPS",hitPS_);ps("reboundPS",reboundPS_);
         vs("shadowVS",depthVS_);vs("skyVS",skyVS_);vs("lakeVS",lakeVS_);
         ps("worldPS",worldPS_);ps("skyPS",skyPS_);ps("auraPS",auraPS_);
         ps("landscapePS",landscapePS_);ps("solidPS",solidPS_);ps("shallows",waterPS_);
@@ -1750,10 +1875,12 @@ public:
         float w=float(project.width),h=float(project.height);
         D2D1::Matrix3x2F tr;
         painter->GetTransform(&tr);
-        float limit=(software?768.f:space.adventure?1440.f:2048.f)/std::max(w,h);
+        bool economy=space.lighting.enabled&&space.lighting.quality==0;
+        UINT samples=economy?1u:samples_;
+        float limit=(software?768.f:economy?864.f:space.adventure?1440.f:2048.f)/std::max(w,h);
         float scale=std::clamp(std::hypot(tr._11,tr._12)*(space.adventure?1.f:1.075f),.225f*limit,limit);
         auto roundUp=[](float x){return (UINT(x)+31u)&~31u;};
-        image.create(device,painter,roundUp(w*scale),roundUp(h*scale),samples_);
+        image.create(device,painter,roundUp(w*scale),roundUp(h*scale),samples);
         auto camera=cameraFor(space,time,w/h);
         World{list_,camera,space,time}.build(device,deferred_.Get(),project,selected);
         terrain_.sync(device,pass,timer.current().frame,space.pages);
@@ -1774,12 +1901,13 @@ public:
         if(atmosphere){
             camera.weather={weather.turbidity,weather.cloudCover,weather.mist,weather.wind};
             camera.lake={weather.waveHeight,weather.clarity,1.f/image.width,1.f/image.height};
-            camera.waterInfo.y=float(samples_);
+            camera.waterInfo.y=float(samples);
             clouds_.bind(device,deferred_.Get());
         }
         image.water.update(space,camera,time);
-        upload(device,camera);
         for(auto* mesh:list_.batches)mesh->pack(list_.nested);
+        image.rays.update(device,deferred_.Get(),camera,space,list_);
+        upload(device,camera);
         image.instances.stage(device,list_.batches);
         auto* dc=deferred_.Get();
         dc->RSSetState(state_.Get());
@@ -1853,7 +1981,10 @@ public:
                     return;
                 }
                 UINT count=s.count?s.count:m->vertices;
-                dc->DrawInstanced(count,instances,s.first,first);
+                if(m->indexBuffer){
+                    dc->IASetIndexBuffer(m->indexBuffer.Get(),DXGI_FORMAT_R32_UINT,0);
+                    dc->DrawIndexedInstanced(count,instances,s.first,0,first);
+                }else dc->DrawInstanced(count,instances,s.first,first);
                 triangles+=(count/3)*instances;
                 ++draws;
             };
@@ -1910,7 +2041,16 @@ public:
         };
         if(sun.flux.view){
             dc->PSSetShaderResources(14,1,sun.flux.view.GetAddressOf());
+            if(sun.taps)buildField(sun.hits,hitPS_.Get(),24.f*sun.taps,24*12,18);
             buildField(sun.probes,probePS_.Get(),24,24*12,15);
+            if(sun.multiple){
+                dc->PSSetShaderResources(19,1,sun.probes.view.GetAddressOf());
+                for(int i=1;i<int(camera.traceMode.x);++i)
+                    buildField(sun.secondary[i&1],reboundPS_.Get(),24,24*12,15);
+            }
+            bool tracing=camera.rayConfig.x>0;
+            timer.pathLighting(UINT(camera.traceMode.x),tracing?24*24*12*sun.taps:0,
+                               tracing?UINT(image.rays.last.size()):0,UINT(camera.rayConfig.x));
         }
         if(sun.volume.view)buildField(sun.volume,volumePS_.Get(),camera.fogGrid.x,camera.fogGrid.y*12,16);
         D3D11_VIEWPORT port{0,0,float(image.width),float(image.height),0,1};
@@ -1929,7 +2069,7 @@ public:
         dc->PSSetShader(skyPS_.Get(),nullptr,0);
         dc->Draw(3,0);++draws;++triangles;
         if(optics){
-            image.water.begin(device,dc,samples_,image.color.Get(),image.target.Get(),image.depth.Get());
+            image.water.begin(device,dc,samples,image.color.Get(),image.target.Get(),image.depth.Get());
             if(paged)land(true);
             else draw(&list_.lake);
             image.water.end(dc,image.target.Get(),image.depth.Get());
@@ -1939,7 +2079,7 @@ public:
         dc->OMSetBlendState(addLight_.Get(),nullptr,0xffffffffu);
         draw(glow);
         dc->OMSetRenderTargets(0,nullptr,nullptr);
-        if(samples_>1)dc->ResolveSubresource(image.resolved.Get(),0,image.color.Get(),0,DXGI_FORMAT_B8G8R8A8_UNORM);
+        if(samples>1)dc->ResolveSubresource(image.resolved.Get(),0,image.color.Get(),0,DXGI_FORMAT_B8G8R8A8_UNORM);
         UINT postPasses=0;
         if(space.post.enabled){
             postPasses=film_.apply(device,dc,painter,image.resolved.Get(),image.film,image.width,image.height,space.post);

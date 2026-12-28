@@ -42,7 +42,7 @@ inline int copyModel(Project& dest,const Project& source,const Space& origin,int
                 resolved.emplace(key,a.name);key=a.name;return true;
             }
         }
-        if(dest.assets.size()+assets.size()>=4096||bytes>128u*1024*1024||asset->data.size()>128u*1024*1024-bytes)return false;
+        if(dest.assets.size()+assets.size()>=4096||bytes>512u*1024*1024||asset->data.size()>512u*1024*1024-bytes)return false;
         bytes+=asset->data.size();
         std::string local=key;
         if(&source!=&dest&&!dest.assets.empty()){

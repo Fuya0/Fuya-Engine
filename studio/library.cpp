@@ -1,5 +1,8 @@
 #include "library.hpp"
 #include "surface_tiles.hpp"
+#include "detail_maps.hpp"
+#include <future>
+#include <chrono>
 #include "surface_preview.hpp"
 #include "editor.hpp"
 #include "fuya/gltf.hpp"
@@ -113,12 +116,14 @@ struct MeshPreview {
         std::string error;
         if(gltfName(file.name)){
             GltfModel model;
-            if(!parseGltf(file.data,model,error))return;
+            if(file.parsedGltf)model=*file.parsedGltf;
+            else if(!parseGltf(file.data,model,error))return;
             sampleGltf(model,"idle",.05f,vertices);
             const float extent=std::max({model.extent.x,model.extent.y,model.extent.z,.01f});
             float k=model.extent.y/extent;
             for(auto& v:vertices)v.pos=v.pos*k;
-        }else if(!parseObj(file.data,vertices,error))return;
+        }else if(file.parsedObj)vertices=*file.parsedObj;
+        else if(!parseObj(file.data,vertices,error))return;
         faces=int(vertices.size()/3);
         std::array<ImU32,side*side> colors{};
         std::array<float,side*side> depth;

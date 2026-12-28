@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <iostream>
+#include <fstream>
 #include <thread>
 
 namespace {
@@ -36,11 +37,11 @@ void verifyPages(const Space& live,const StreamProfile& stats){
     std::cout<<"land "<<triangles<<" triangles, "<<waves<<" water, LOD "<<stats.levels[0]<<"/"
              <<stats.levels[1]<<"/"<<stats.levels[2]<<", payload "<<stats.terrainBytes<<" bytes\n";
 }
-void run(bool horizon,bool tides=false,bool wilds=false){
+void run(bool horizon,bool tides=false,bool wilds=false,bool frost=false){
     auto dir=fs::current_path()/".codex"/"qa"/("open-"+std::to_string(GetTickCount64()));
     Session editor;
-    auto file=dir/(wilds?"Wilds.fuya":tides?"Tides.fuya":horizon?"Horizon.fuya":"Mist.fuya");
-    if(!editor.ruins(file,false,true,false,!horizon,horizon&&!tides,tides&&!wilds,wilds))throw std::runtime_error(utf8(editor.message));
+    auto file=dir/(frost?"Frost.fuya":wilds?"Wilds.fuya":tides?"Tides.fuya":horizon?"Horizon.fuya":"Mist.fuya");
+    if(!editor.ruins(file,false,true,false,!horizon,horizon&&!tides,tides&&!wilds,wilds&&!frost,frost))throw std::runtime_error(utf8(editor.message));
     std::string error;
     Project p;
     if(!loadProject(p,file,error))throw std::runtime_error(error);
@@ -110,11 +111,45 @@ void run(bool horizon,bool tides=false,bool wilds=false){
     Game g;g.saveFolder(dir/"saves");
     if(!g.start(p,error,true))throw std::runtime_error(error);
     auto& live=g.world().space;
+    if(frost){
+        check(live.coordinates.enabled&&live.lighting.trace&&live.lighting.bounces>=2,"geodetic level");
+        check(live.shifts==1&&live.terrain.offsetZ==-896&&std::abs(live.find(1)->pos.z)<1,"localised spawn");
+        auto pos=live.absolute(live.find(1)->pos);
+        check(pos.x==8712345678.125&&pos.z==-4532110772.875,"double anchor");
+        auto next=live.local({pos.x+.001,pos.y,pos.z+.001});
+        check(std::abs(next.x-.001)<2e-6&&std::abs(next.z-.001)<2e-6,"millimetre offset");
+        auto& co=m.coordinates;
+        co.threshold=65;check(!saveProject(p,file,error),"bad origin radius");co.threshold=256;
+        m.lighting.bounces=5;check(!saveProject(p,file,error),"too many bounces");m.lighting=editor.project.space.lighting;
+        {
+            auto edited=p;
+            auto& scene=edited.space;
+            scene.camera.follow=false;
+            scene.camera.target={0,3,-872};
+            Object3D platform;
+            platform.id=scene.nextId();platform.role=Role3D::Mover;
+            platform.name="Origin test";platform.pos={26,8,-866};
+            scene.objects.push_back(platform);
+            Game reloaded;
+            if(!reloaded.start(edited,error,true)||!reloaded.reload(edited,error))throw std::runtime_error(error);
+            auto& frame=reloaded.world().space;
+            check(frame.design(frame.camera.target)==scene.camera.target&&
+                  frame.find(platform.id)&&frame.design(frame.find(platform.id)->pos)==platform.pos,
+                  "hot reload translated fixed camera or platform twice");
+        }
+        auto outer=m.terrain;
+        outer.offsetX=80234560.;outer.offsetZ=-69123456.;
+        for(int i=-6;i<6;++i)for(int j=-6;j<6;++j){
+            auto v=outer.point(int(outer.gridX(0))+i,int(outer.gridZ(0))+j);
+            check(outer.height(v.x,v.z)==v.y&&std::abs(v.x)<30&&std::abs(v.z)<30,"far terrain");
+        }
+    }
     check(live.objects.size()<m.objects.size(),"defer region props");
     SceneStream pages;pages.reset(p);
     auto visit=[&](V3 pos){
+        auto local=pos-V3{float(live.terrain.offsetX),0,float(live.terrain.offsetZ)};
         for(int i=0;i<1200;++i){
-            auto& view=pages.view(p,p,live,pos);
+            auto& view=pages.view(p,p,live,local);
             if(wilds&&i==0){
                 auto page=[&](float v){return int(std::floor((v+m.terrain.span*.5f)/(32*m.terrain.step())));};
                 check(live.pages&&std::any_of(live.pages->begin(),live.pages->end(),[&](const auto& patch){
@@ -147,7 +182,7 @@ void run(bool horizon,bool tides=false,bool wilds=false){
             for(size_t vtx=0;vtx<a.vertices.size();++vtx){
                 auto& vertex=a.vertices[vtx];
                 check(vertex.pos==b.vertices[vtx].pos&&vertex.normal==b.vertices[vtx].normal&&
-                    vertex.pos.y==m.terrain.height(vertex.pos.x,vertex.pos.z),"heightfield agreement");
+                    vertex.pos.y==live.terrain.height(vertex.pos.x,vertex.pos.z),"heightfield agreement");
             }
         }
         std::cout<<"WILD distant "<<distantPages->size()<<" pages, "<<count<<" reused, "<<woods->size()<<" props\n";
@@ -166,36 +201,70 @@ void run(bool horizon,bool tides=false,bool wilds=false){
     check(g.world().journal.node==2,"opening");
     auto initial=g.world().entities.front().text;
     check(initial.find(wilds?"1 / 13":horizon?"1 / 11":"1 / 7")!=std::string::npos,"Lua logbook: "+initial);
+    auto strike=live.absolute(g.world().journal.target);
     bool sprint=false;
     for(int t=0;t<(wilds?2500:1600);++t){
         g.tick(1.f/120,{.left=!wilds,.up=wilds,.sprint=true});
         auto& o=*live.find(1);sprint|=o.motion==Motion3D::Sprint;
         if(t%15==0)pages.view(p,p,live,o.pos);
         check(g.world().sceneId==2&&o.pos.y>m.fall,"continuous physics");
-        if(wilds?o.pos.z> -660:o.pos.x< -119)break;
+        if(wilds?live.design(o.pos).z> (frost?-618:-660):o.pos.x< -119)break;
     }
-    auto here=live.find(1)->pos;
+    auto here=live.design(live.find(1)->pos);
+    if(frost){
+        check(live.shifts>=2&&std::abs(live.find(1)->pos.z)<48,"shift while running");
+        check(strike==live.absolute(g.world().journal.target),"boss strike moved at origin change");
+    }
     check((wilds?here.z> -664&&here.z< -512:here.x< -116)&&sprint,"crossed four cells in one scene");
     check(g.world().entities.front().text.find(wilds?"2 / 13":horizon?"2 / 11":"2 / 7")!=std::string::npos,"second landmark");
     if(!g.saveSlot(dir/"trip.sav",error))throw std::runtime_error(error);
     Game fresh;check(fresh.start(p,error),"restart");if(!fresh.loadSlot(dir/"trip.sav",error))throw std::runtime_error(error);
-    check(fresh.world().space.find(1)->pos==here,"restored hero position");
+    auto& restored=fresh.world().space;
+    check(restored.absolute(restored.find(1)->pos)==live.absolute(live.find(1)->pos)&&
+          restored.shifts==live.shifts,"restored global position and epoch");
+    if(frost){
+        std::ifstream input(dir/"trip.sav",std::ios::binary);
+        std::string header;
+        std::getline(input,header);
+        std::string body((std::istreambuf_iterator<char>(input)),{});
+        auto end=body.find('\n',body.find('\n')+1);
+        auto start=body.rfind(' ',end)+1;
+        body.replace(start,end-start,"-1");
+        unsigned checksum=2166136261u;
+        for(unsigned char ch:body)checksum=(checksum^ch)*16777619u;
+        std::ofstream(dir/"bad-origin.sav",std::ios::binary)<<"FUYA-SAVE-3 "<<checksum<<'\n'<<body;
+        check(!fresh.loadSlot(dir/"bad-origin.sav",error)&&fresh.world().space.shifts==live.shifts,
+              "negative origin serial accepted or running world changed");
+    }
     fresh.tick(.01f,{});
     check(fresh.world().entities.front().text.find(wilds?"2 / 13":horizon?"2 / 11":"2 / 7")!=std::string::npos,"persistent Lua exploration");
     survey_qa::Route trip;
     Game flight;if(!flight.start(p,error))throw std::runtime_error(error);
     flight.saveFolder(dir/"journey");
     int last=-1;
+    int shifts=0;
+    WorldPoint prior{};
     while(!trip.end){
         auto input=trip.next(flight.world());
         flight.tick(1/120.f,input);input.lookX=0;flight.tick(1/120.f,input);
         check(flight.error().empty(),flight.error());
         auto& frame=flight.world();
+        if(frost&&frame.sceneId==2){
+            auto hero=frame.space.find(1)->pos;
+            auto wp=frame.space.absolute(hero);
+            if(shifts)check(std::hypot(prior.x-wp.x,prior.z-wp.z)<1,"discontinuous world motion");
+            check(std::max(std::abs(hero.x),std::abs(hero.z))<256.f,"unbounded local coordinates");
+            prior=wp;shifts=int(frame.space.shifts);
+        }
         if(frame.sceneId==2&&(last!=trip.leg||trip.frame%600==0)){
-            last=trip.leg;auto pos=frame.space.find(1)->pos;
+            last=trip.leg;auto pos=frame.space.design(frame.space.find(1)->pos);
             std::cout<<"Leg "<<trip.leg<<" t="<<trip.frame<<" pos="<<pos.x<<","<<pos.z<<" stamps="<<frame.score
                      <<" hp="<<frame.lives<<" kills="<<frame.expedition.kills<<" "<<frame.entities.front().text<<std::endl;
         }
+    }
+    if(frost){
+        check(shifts>=8,"not enough origin shifts");
+        std::cout<<"FROST ORIGIN "<<shifts<<" shifts in one journey\n";
     }
     check(flight.world().sceneId==4&&flight.world().totalScore==3,"full survey ending");
     Game restart;check(restart.start(p,error),"restart after ending");
@@ -209,6 +278,6 @@ void run(bool horizon,bool tides=false,bool wilds=false){
 }
 int main(){
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    try{run(true,true,true);run(true,true);run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    try{run(true,true,true,true);run(true,true,true);run(true,true);run(true);run(false);}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     CoUninitialize();
 }

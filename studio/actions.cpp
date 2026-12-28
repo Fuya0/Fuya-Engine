@@ -201,9 +201,9 @@ void App::go(Op op,int n) {
         op==Op::Down||op==Op::Center||(op==Op::Edit&&n==Name))){spaceOp(op);return;}
     if(op==Op::Select||op==Op::Create||op==Op::PlacePrefab)object3D=0;
     switch(op) {
-    case Op::WildsGame:case Op::TidesGame:case Op::HorizonGame:case Op::FrontierGame:case Op::Dawn:case Op::Highlands:case Op::Ruins:case Op::EmptyQuest:case Op::NewSpace:case Op::Island:case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
+    case Op::FrostGame:case Op::WildsGame:case Op::TidesGame:case Op::HorizonGame:case Op::FrontierGame:case Op::Dawn:case Op::Highlands:case Op::Ruins:case Op::EmptyQuest:case Op::NewSpace:case Op::Island:case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
         if(!canLeave()) break;
-        const std::wstring prefix=op==Op::WildsGame?L"曙光边境":op==Op::TidesGame?L"潮汐之境":op==Op::HorizonGame?L"苍岚远境":op==Op::FrontierGame?L"雾海行纪":op==Op::Dawn?L"逐光之誓":op==Op::Highlands?L"长风谷":op==Op::Ruins?L"风塔遗迹":op==Op::EmptyQuest?L"我的冒险":op==Op::NewSpace?L"我的3D游戏":op==Op::Island?L"云端回路":op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":op==Op::Reactor?L"裂核行动":L"星潮信使";
+        const std::wstring prefix=op==Op::FrostGame?L"霜岭遗境":op==Op::WildsGame?L"曙光边境":op==Op::TidesGame?L"潮汐之境":op==Op::HorizonGame?L"苍岚远境":op==Op::FrontierGame?L"雾海行纪":op==Op::Dawn?L"逐光之誓":op==Op::Highlands?L"长风谷":op==Op::Ruins?L"风塔遗迹":op==Op::EmptyQuest?L"我的冒险":op==Op::NewSpace?L"我的3D游戏":op==Op::Island?L"云端回路":op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":op==Op::Reactor?L"裂核行动":L"星潮信使";
         int seq=1;
         while(fs::exists(projects/(prefix+std::to_wstring(seq)))) ++seq;
         auto name=automated ? std::optional<std::wstring>{L"拾星"} : prompt(window,L"新建项目  ·  游戏名称",prefix+std::to_wstring(seq));
@@ -211,7 +211,7 @@ void App::go(Op op,int n) {
         if(!validName(*name)) {s.say(L"请输入可用的 Windows 文件夹名，最多 60 个字符",true);break;}
         const auto dir=projects/ *name;
         auto file=dir/(*name+L".fuya");
-        if((op==Op::WildsGame||op==Op::TidesGame||op==Op::HorizonGame||op==Op::FrontierGame||op==Op::Dawn||op==Op::Highlands||op==Op::Ruins||op==Op::EmptyQuest)?s.ruins(file,op==Op::EmptyQuest,op==Op::Highlands,op==Op::Dawn,op==Op::FrontierGame,op==Op::HorizonGame,op==Op::TidesGame,op==Op::WildsGame):(op==Op::Island||op==Op::NewSpace)?s.skyway(file,op==Op::NewSpace):op==Op::Reactor?s.demolition(file):op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic)) {
+        if((op==Op::FrostGame||op==Op::WildsGame||op==Op::TidesGame||op==Op::HorizonGame||op==Op::FrontierGame||op==Op::Dawn||op==Op::Highlands||op==Op::Ruins||op==Op::EmptyQuest)?s.ruins(file,op==Op::EmptyQuest,op==Op::Highlands,op==Op::Dawn,op==Op::FrontierGame,op==Op::HorizonGame,op==Op::TidesGame,op==Op::WildsGame,op==Op::FrostGame):(op==Op::Island||op==Op::NewSpace)?s.skyway(file,op==Op::NewSpace):op==Op::Reactor?s.demolition(file):op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic)) {
             defaults();
         }
         break;

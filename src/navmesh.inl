@@ -6,9 +6,9 @@ V3 terrainNormal(V3 a,V3 b,V3 c){
     return normal*(1.f/length(normal));
 }
 V3 terrainNormal(const Terrain& t,V3 p){
-    float x=(p.x+t.span*.5f)/t.step(),z=(p.z+t.span*.5f)/t.step();
-    int i=std::clamp(int(x),0,t.n-2),j=std::clamp(int(z),0,t.n-2);
-    if(t.endless){i=int(std::floor(x));j=int(std::floor(z));}
+    double x=t.gridX(p.x),z=t.gridZ(p.z);
+    int i=int(std::floor(x)),j=int(std::floor(z));
+    if(!t.endless){i=std::clamp(i,0,t.n-2);j=std::clamp(j,0,t.n-2);}
     auto b=t.point(i,j+1),c=t.point(i+1,j);
     if(x-i+z-j<=1)return terrainNormal(t.point(i,j),b,c);
     return terrainNormal(c,b,t.point(i+1,j+1));
@@ -38,7 +38,7 @@ void terrainSegments(const Terrain& t,V3 a,V3 b,Visit visit){
             next=begin+(std::floor(p+v*begin)+1-(p+v*begin))*delta;
         }
     };
-    auto x=(a.x+half)/step,z=(a.z+half)/step;
+    auto x=float(std::fmod(t.gridX(a.x),2.)),z=float(std::fmod(t.gridZ(a.z),2.));
     Event events[]={{x,d.x/step,begin},{z,d.z/step,begin},{x+z,(d.x+d.z)/step,begin}};
     int eventsLimit=t.endless?int(std::min(65536.f,8+2*(std::abs(d.x)+std::abs(d.z))/step)):t.n*4+4;
     for(int i=0;i<eventsLimit;++i){

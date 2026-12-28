@@ -28,7 +28,7 @@ float3 frontierSky(float3 d,bool mirror) {
         sky=clearSky(d,light);
         sky=cloudBanks(sky,d,light,sun,body);
     }else{
-    float2 q=d.xz*(3.15/max(.112,d.y+.12))+EYE.xz*.0078;
+    float2 q=d.xz*(3.15/max(.112,d.y+.12))+EYE.xz*.0078+coarseUV.zw;
     float air=TIME*.011;
     float h=cloud(q*.725+float2(-air,air*.62));
     float wisps=noise(q*1.62+float2(-air*.59,.33)+h*.85);

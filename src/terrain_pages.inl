@@ -2,7 +2,7 @@
 // sampled on the original lattice even when the neighbouring page is coarser.
 constexpr int pageSide=32;
 using LandPtr=std::shared_ptr<const TerrainPage>;
-LandPtr triangulate(const Terrain& t,int x,int z,int level,bool lake){
+LandPtr triangulate(const Terrain& t,int x,int z,int level,bool lake,V3 offset){
     auto page=std::make_shared<TerrainPage>();
     page->x=x;page->z=z;page->level=level;
     // Local indices remain small and non-negative, including on the negative
@@ -28,7 +28,7 @@ LandPtr triangulate(const Terrain& t,int x,int z,int level,bool lake){
         float dz=(t.endless||(iz&&iz<t.n-1)?2:1)*t.step();
         V3 n{(H(u-1,v)-H(u+1,v))/dx,1,(H(u,v-1)-H(u,v+1))/dz};
         n=n*(1.f/std::sqrt(n.x*n.x+1+n.z*n.z));
-        V3 pos{ix*t.step()-t.span*.5f,H(u,v),iz*t.step()-t.span*.5f};
+        V3 pos{float(double(ix)*t.step()-t.span*.5-offset.x),H(u,v),float(double(iz)*t.step()-t.span*.5-offset.z)};
         page->vertices.push_back({pos,n,t.trail(ix,iz)/255.f});
         return unsigned(slot);
     };
@@ -57,13 +57,13 @@ LandPtr triangulate(const Terrain& t,int x,int z,int level,bool lake){
     }
     return page;
 }
-TerrainView makeLand(const Atlas& a,int cx,int cz,const TerrainView& old,bool landing=false){
+TerrainView makeLand(const Atlas& a,int cx,int cz,const TerrainView& old,bool landing=false,V3 offset={}){
     if(!a.paging)return {};
     const Terrain& t=a.ground;
     auto next=std::make_shared<std::vector<LandPtr>>();
     int width=(t.n-2)/pageSide+1;
     float side=pageSide*t.step();
-    auto centre=[&](int c){return int(std::floor(((c+.5f)*cellSize+t.span*.5f)/side));};
+    auto centre=[&](int c){return int(std::floor(((c+.5)*cellSize+t.span*.5)/side));};
     int startX=0,startZ=0;
     if(t.endless){
         int radius=landing?1:t.rings;
@@ -74,8 +74,9 @@ TerrainView makeLand(const Atlas& a,int cx,int cz,const TerrainView& old,bool la
     if(old)for(auto& p:*old)if(p)resident.emplace(std::pair{p->x,p->z},p);
     next->reserve(width*width);
     auto distance=[&](int cell,int page){
-        float position=(cell+.5f)*cellSize+t.span*.5f;
-        return position-std::clamp(position,page*side,(page+1)*side);
+        double position=(cell+.5)*cellSize+t.span*.5;
+        double start=double(page)*side;
+        return float(position-std::clamp(position,start,start+side));
     };
     for(int z=startZ;z<startZ+width;++z)for(int x=startX;x<startX+width;++x){
         float d=std::hypot(distance(cx,x),distance(cz,z));
@@ -84,7 +85,7 @@ TerrainView makeLand(const Atlas& a,int cx,int cz,const TerrainView& old,bool la
         if(!t.endless&&((x+1)*pageSide>=t.n||(z+1)*pageSide>=t.n))level=0;
         auto it=resident.find({x,z});
         if(it!=resident.end()&&it->second->level==level)next->push_back(it->second);
-        else next->push_back(triangulate(t,x,z,level,a.settings.lake));
+        else next->push_back(triangulate(t,x,z,level,a.settings.lake,offset));
     }
     return next;
 }

@@ -18,11 +18,11 @@ inline float road(const Terrain& field,float x,float z,float& grade){
     }
     return std::sqrt(best);
 }
-inline float noise(float x,float z,unsigned seed){
+inline float noise(double x,double z,unsigned seed){
     int u=int(std::floor(x)),v=int(std::floor(z));
-    x=blend(x-u);z=blend(z-v);
+    float fx=blend(float(x-u)),fz=blend(float(z-v));
     auto value=[&](int i,int j){return (mix(unsigned(i),unsigned(j),seed)>>8)*(2.f/16777215.f)-1;};
-    return std::lerp(std::lerp(value(u,v),value(u+1,v),x),std::lerp(value(u,v+1),value(u+1,v+1),x),z);
+    return std::lerp(std::lerp(value(u,v),value(u+1,v),fx),std::lerp(value(u,v+1),value(u+1,v+1),fx),fz);
 }
 }
 inline float Terrain::sample(int x,int z) const{
@@ -31,7 +31,11 @@ inline float Terrain::sample(int x,int z) const{
     if(!endless||(u==x&&v==z))return start;
     if(auto* patch=patches.find(x,z);patch&&patch->raised)return patch->height;
     float px=x*step()-span*.5f,pz=z*step()-span*.5f;
-    auto band=[&](float period,unsigned offset){return wild::noise(px/period,pz/period,wildSeed+offset);};
+    auto band=[&](float period,unsigned offset){
+        if(std::abs(x)>65536||std::abs(z)>65536)
+            return wild::noise((double(x)*step()-span*.5)/period,(double(z)*step()-span*.5)/period,wildSeed+offset);
+        return wild::noise(px/period,pz/period,wildSeed+offset);
+    };
     float shelf=band(310,1),crest=1-std::abs(band(135,2)),detail=band(51,3);
     float h=7+relief*(18*shelf+19*crest*crest+5*detail+1.35f*band(21,4));
     float dist=std::max(std::abs(x-u),std::abs(z-v))*step();

@@ -91,6 +91,10 @@ public:
         current_.instanceBytes+=bytes;
         current_.postPasses+=postPasses;
     }
+    void pathLighting(unsigned steps,unsigned rays,unsigned triangles,unsigned nodes){
+        current_.giBounces=std::max(current_.giBounces,steps);
+        current_.traceRays+=rays;current_.traceTriangles+=triangles;current_.traceNodes+=nodes;
+    }
     void illumination(unsigned cascades,unsigned draws,unsigned probes,unsigned fog){
         current_.shadowCascades+=cascades;current_.shadowDraws+=draws;
         current_.probeCount+=probes;current_.fogSteps+=fog;

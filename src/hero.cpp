@@ -87,6 +87,7 @@ struct Actor {
     void shard(int j,int m,V3 p,V3 r,float lean=0,float pitch=0){
         loft(j,m,p.x,p.z,5,{{p.y-r.y,0,0},{p.y,r.x,r.z},{p.y+r.y,0,0,lean,pitch}});
     }
+#include "sentinel.inl"
     void torso(){
         if(guard){
             loft(Hip,Cloth,0,0,7,{{.63f,.27f,.22f},{.82f,.39f,.31f},{1,.34f,.27f}});
@@ -552,6 +553,10 @@ struct Writer {
         return file;
     }
 };
+}
+std::string sentinelGlb(){
+    Actor hiker(false);hiker.sentinel();
+    return Writer{}.build(hiker,true);
 }
 std::string travellerGlb(){return Writer{}.build(Actor(false),true);}
 std::string heroGlb(bool enemy){return Writer{}.build(Actor(enemy));}

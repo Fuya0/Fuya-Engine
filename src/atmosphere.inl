@@ -55,7 +55,7 @@ float3 cloudBanks(float3 sky,float3 d,float3 key,float mu,out float alpha){
     float path=max(.098,d.y);
     float stepLength=height/(8.*path);
     float3 uvw=(EYE+d*((lower+height/16.)/path))*float3(.00133,.00215,.00133);
-    uvw.xz+=weather.w*TIME*float2(.00069,-.00047);
+    uvw.xz+=airUV.zw+weather.w*TIME*float2(.00069,-.00047);
     float3 stepUVW=d*stepLength*float3(.00133,.00215,.00133);
     float3 top=palette(float3(1,1,.982),float3(1,.763,.566),float3(.27,.417,.647));
     float3 base=palette(float3(.523,.689,.862),float3(.458,.259,.491),float3(.059,.113,.26));

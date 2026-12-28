@@ -18,11 +18,14 @@ struct Route {
         if(w.sceneId==4){end=true;return pad;}
         auto& f=w.expedition;
         if(w.sceneId!=2||!f.player)throw std::runtime_error("Lost the open-world route");
-        auto here=w.space.find(f.player)->pos;
+        auto here=w.space.design(w.space.find(f.player)->pos);
         if(frame>23500)throw std::runtime_error("Survey timed out at "+std::to_string(leg)+" x="+std::to_string(here.x)+" z="+std::to_string(here.z));
         if(!loaded){
             std::string error;
-            if(!map.build(w.space,error))throw std::runtime_error(error);
+            auto design=w.space;
+            for(auto& o:design.objects)o.pos=design.design(o.pos);
+            design.terrain.offsetX=design.terrain.offsetZ=0;
+            if(!map.build(design,error))throw std::runtime_error(error);
             loaded=true;
         }
         if(frame<42)return pad;
@@ -49,9 +52,10 @@ struct Route {
         int enemy=0;
         for(auto& a:f.actors)if(a.id!=f.player&&a.hp){
             auto& foe=*w.space.find(a.id);
-            if(distance(here,foe.pos)>8.f)continue;
+            auto centre=w.space.design(foe.pos);
+            if(distance(here,centre)>8.f)continue;
             pad.storm=frame%5==0;pad.ward=frame%7==0;
-            enemy=a.id;goal=foe.pos;
+            enemy=a.id;goal=centre;
             if(distance(here,goal)<2.6f&&map.clear(here,goal)){
                 pad.attack=true;return pad;
             }

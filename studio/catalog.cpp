@@ -365,7 +365,7 @@ bool reimportAsset(AssetCatalog& cat,Session& s,const CatalogEntry& entry,const 
         auto& old=s.project.assets[entry.index];
         auto total=candidate.data.size();
         for(auto& a:s.project.assets)if(&a!=&old)total+=a.data.size();
-        if(total>128*MiB)return s.say(L"资源总量超过 128 MiB",true);
+        if(total>512*MiB)return s.say(L"资源总量超过 512 MiB",true);
         if(!replacement.empty()){
             // Keep the original logical name and all references, without
             // overwriting an existing file or modifying the replacement.

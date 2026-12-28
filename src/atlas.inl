@@ -21,15 +21,15 @@ struct Survey {
             // Reuse lattice samples across neighbouring chart pixels. In the
             // default landscape this evaluates ~150k heights instead of 1.57M.
             const float step=t.step();
-            const int left=int(std::floor((cx-extent*.5f+t.span*.5f-2)/step))-1;
-            const int top=int(std::floor((cz-extent*.5f+t.span*.5f-2)/step))-1;
+            const int left=int(std::floor(t.gridX(cx-extent*.5f-2)))-1;
+            const int top=int(std::floor(t.gridZ(cz-extent*.5f-2)))-1;
             const int stride=t.endless&&step>=2.f?int(std::ceil((extent+4)/step))+5:0;
             std::vector<float> chart(stride*stride);
             for(int v=0;v<stride;++v)for(int u=0;u<stride;++u)
                 chart[v*stride+u]=t.sample(left+u,top+v);
             auto elevation=[&](float x,float z){
                 if(!stride)return t.height(x,z);
-                float u=(x+t.span*.5f)/step-left,v=(z+t.span*.5f)/step-top;
+                float u=float(t.gridX(x)-left),v=float(t.gridZ(z)-top);
                 int i=int(u),j=int(v);u-=i;v-=j;
                 if(i<0||i+1>=stride||j<0||j+1>=stride)return t.height(x,z);
                 const auto* a=chart.data()+j*stride+i;
@@ -43,8 +43,7 @@ struct Survey {
                 V3 base=V3{34,83,75}+V3{3.7f,2.1f,1.9f}*std::clamp(h,0.f,36.f);
                 base=base*(1-slope);
                 if(std::abs(h-std::round(h/3)*3)<.11f)base=base*1.23f;
-                auto index=[&](float v){return int(std::round((v+t.span*.5f)/t.step()));};
-                if(t.trail(index(x),index(z))>100)base={193,171,115};
+                if(t.trail(int(std::round(t.gridX(x))),int(std::round(t.gridZ(z))))>100)base={193,171,115};
                 if(lake&&h<.12f)base=h<0?V3{33,105,145}:V3{131,212,205};
                 int off=(row*size+col)*4;
                 auto byte=[](float value){return char(std::clamp(int(value),0,255));};
@@ -150,7 +149,11 @@ void atlasHud(Canvas& c,const Scene& scene,const World& world,const Object3D& he
     title(L"Q / E   切换导航点",rail,y+362,14,gold);
     if(destination)title(L"导航     "+wide(destination->name).substr(0,10),rail,y+390,14,jade);
     else title(std::to_wstring(int(m.terrain.span))+L" m     /     北向上",rail,y+390,13,mist);
-    if(m.terrain.endless&&side>480)
+    if(m.coordinates.enabled){
+        auto wp=m.absolute(hero.pos);
+        auto stamp=L"X "+std::to_wstring(std::llround(wp.x))+L"   Z "+std::to_wstring(std::llround(wp.z))+L"   /   原点 "+std::to_wstring(m.shifts);
+        c.rect(x+6,y+side-29,side-12,23,ink,4);c.text(stamp,x+8,y+side-29,side-16,23,12,cream,Align::Center,true);
+    }else if(m.terrain.endless&&side>480)
         title(L"X  "+std::to_wstring(int(hero.pos.x))+L"    Z  "+std::to_wstring(int(hero.pos.z))+L"     /    1.54 km",rail,y+422,14,mist);
     title(L"松开 M   返回原野",rail,y+side-29,14,jade);
 }

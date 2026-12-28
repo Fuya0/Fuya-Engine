@@ -350,6 +350,33 @@ void collect(World& w,const Scene& s,const Object3D& hero,const Pad& p){
 }
 }
 
+// Shift every spatial reference in one fixed update. Body transforms move
+// before the next collision query; directional and velocity vectors do not.
+static void recenter(World& w,Dynamics* dynamics,V3 shift){
+    if(!shift.x&&!shift.z)return;
+    auto& m=w.space;
+    m.terrain.offsetX+=shift.x;m.terrain.offsetZ+=shift.z;
+    if(m.shifts<0xfffffffeu)++m.shifts;
+    for(auto& o:m.objects)o.pos=o.pos-shift;
+    for(auto& s:m.sparks)s.pos=s.pos-shift;
+    for(auto& a:w.expedition.actors){
+        a.home=a.home-shift;a.evidence=a.evidence-shift;a.patrolGoal=a.patrolGoal-shift;
+        for(auto& p:a.route)p=p-shift;
+    }
+    m.camera.target=m.camera.target-shift;
+    for(auto& mark:m.marks)mark.camera.target=mark.camera.target-shift;
+    m.pages.reset();m.scenery.reset();
+    // A hot-reloaded journal already belongs to the saved origin. Only a
+    // live shift moves the pending strike and the physics scene together.
+    if(dynamics){
+        w.journal.target=w.journal.target-shift;
+        dynamics->shiftOrigin(shift);
+    }
+}
+static V3 originStep(const Space& m,V3 p){
+    return {float(m.coordinates.movement(p.x)),0,float(m.coordinates.movement(p.z))};
+}
+
 bool prepareExpedition(World& w,const Scene& scene,Dynamics& dyn,const World* previous,std::string& error){
     auto& m=w.space;auto& f=w.expedition;
     if(m.frontier.enabled)
@@ -372,6 +399,10 @@ bool prepareExpedition(World& w,const Scene& scene,Dynamics& dyn,const World* pr
     if(pilots>1||f.enemies>64){error="冒险场景至多 1 个玩家和 64 个敌人";return false;}
     if(!f.player)return dyn.build(m,error);
     if(previous&&previous->expedition.player==f.player){
+        auto& oldField=previous->space.terrain;
+        recenter(w,nullptr,{float(oldField.offsetX),0,float(oldField.offsetZ)});
+        m.shifts=previous->space.shifts;
+        m.sparks=previous->space.sparks;
         auto& old=previous->expedition;
         f.kills=old.kills;f.shards=old.shards;f.heading=old.heading;f.pitch=old.pitch;f.checkpoint=old.checkpoint;
         for(auto& actor:f.actors)for(auto& ref:old.actors)if(actor.id==ref.id){
@@ -379,6 +410,7 @@ bool prepareExpedition(World& w,const Scene& scene,Dynamics& dyn,const World* pr
         }
         for(auto& o:m.objects)if(o.role==R::Crate||o.role==R::Heal||o.role==R::Pickup)if(auto* live=previous->space.find(o.id))o=*live;
     }
+    if(m.coordinates.enabled)recenter(w,nullptr,originStep(m,m.find(f.player)->pos));
     if(!dyn.build(m,error))return false;
     for(auto& actor:f.actors)if(!actor.hp)dyn.enable(actor.id,false);
     m.unlocked=!w.journal.node&&w.score>=scene.goal&&(!m.clearEnemies||f.kills==f.enemies);
@@ -460,6 +492,7 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
         }else animate(w,o,a,Motion3D::Idle,dt);
     }
     dyn.step(m,dt);
+    if(m.coordinates.enabled)recenter(w,&dyn,originStep(m,hero.pos));
     for(auto& a:f.actors)if(a.hp>0){
         auto& o=*m.find(a.id);
         if(o.pos.y<m.fall)down(w,dyn,a,o);

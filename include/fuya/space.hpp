@@ -3,6 +3,8 @@
 #include "fuya/footing.hpp"
 #include "fuya/body_rig.hpp"
 #include "fuya/lighting.hpp"
+#include "fuya/coordinates.hpp"
+#include "fuya/detail.hpp"
 #include "fuya/motion_match.hpp"
 #include "fuya/prefab_link.hpp"
 #include "fuya/surface_graph.hpp"
@@ -59,18 +61,25 @@ struct Terrain {
     float relief{1},trailWidth{4};
     std::vector<V3> trailPins; // x/z and graded road elevation outside the authored core
     WildLayer patches;
+    // Runtime translation relative to the immutable design grid.
+    double offsetX{},offsetZ{};
+    double gridX(float x)const{return (offsetX+x+span*.5)/step();}
+    double gridZ(float z)const{return (offsetZ+z+span*.5)/step();}
+    float localX(int i)const{return float(double(i)*step()-span*.5-offsetX);}
+    float localZ(int i)const{return float(double(i)*step()-span*.5-offsetZ);}
     bool operator==(const Terrain&) const=default;
     bool valid() const{return n>=2&&n<=257&&span>=16&&span<=2048&&heights.size()==size_t(n*n)&&paint.size()==heights.size();}
     float step() const{return n>1?span/(n-1):0;}
     float sample(int x,int z) const;
     unsigned char trail(int x,int z) const;
-    V3 point(int x,int z) const{return {x*step()-span*.5f,sample(x,z),z*step()-span*.5f};}
-    float height(float x,float z) const{
-        if(!valid()||!std::isfinite(x)||!std::isfinite(z))return 0;
-        if(endless&&std::max(std::abs(x),std::abs(z))>span*.5f){
-            x=(std::clamp(x,-1.e8f,1.e8f)+span*.5f)/step();
-            z=(std::clamp(z,-1.e8f,1.e8f)+span*.5f)/step();
-            int u=int(std::floor(x)),v=int(std::floor(z));x-=u;z-=v;
+    V3 point(int x,int z) const{return {localX(x),sample(x,z),localZ(z)};}
+    float height(float x,float z) const{return elevation(offsetX+x,offsetZ+z);}
+    float elevation(double px,double pz)const{
+        if(!valid()||!std::isfinite(px)||!std::isfinite(pz))return 0;
+        float x=float(px),z=float(pz);
+        if(endless&&std::max(std::abs(px),std::abs(pz))>span*.5){
+            double gx=std::clamp((px+span*.5)/step(),-1.e9,1.e9),gz=std::clamp((pz+span*.5)/step(),-1.e9,1.e9);
+            int u=int(std::floor(gx)),v=int(std::floor(gz));x=float(gx-u);z=float(gz-v);
             float b=sample(u+1,v),c=sample(u,v+1);
             return x+z<=1?sample(u,v)*(1-x-z)+b*x+c*z:sample(u+1,v+1)*(x+z-1)+b*(1-z)+c*(1-x);
         }
@@ -131,6 +140,8 @@ struct Object3D {
     BodyRig body;
     PrefabLink prefab;
     MotionMatcher matching;
+    DetailPolicy detail{};
+    bool lightMarker{true}; // The visible lamp is optional, independent of light emission.
     unsigned liveSurface{};
     Motion3D lastMotion{Motion3D::Idle};
     // Transient pose of the two playing clips.
@@ -197,6 +208,21 @@ struct Space {
     PostFX post;
     Weather3D weather;
     Lighting3D lighting;
+    Coordinates coordinates;
+    unsigned shifts{};
+    WorldPoint origin()const{
+        auto a=coordinates.enabled?coordinates.anchor:WorldPoint{};
+        return {a.x+terrain.offsetX,a.y,a.z+terrain.offsetZ};
+    }
+    WorldPoint absolute(V3 p)const{
+        auto a=origin();
+        return {a.x+p.x,a.y+p.y,a.z+p.z};
+    }
+    V3 local(WorldPoint p)const{
+        auto a=origin();
+        return {float(p.x-a.x),float(p.y-a.y),float(p.z-a.z)};
+    }
+    V3 design(V3 p)const{return {float(p.x+terrain.offsetX),p.y,float(p.z+terrain.offsetZ)};}
     bool paging{};
     int pageRange{96};
     std::vector<ViewMark> marks;
@@ -211,7 +237,7 @@ struct Space {
     const Object3D* find(int id) const{for(auto& o:objects)if(o.id==id)return &o;return nullptr;}
     int nextId() const{int n=1;for(auto& o:objects)n=std::max(n,o.id+1);return n;}
 };
-struct Vertex3D {V3 pos,normal;};
+struct Vertex3D {V3 pos,normal;float u{},v{};bool authoredUV{};};
 bool parseObj(std::string_view data,std::vector<Vertex3D>& triangles,std::string& error);
 // Left handed, Y up, Z forwards. Yaw 0 looks along +Z, pitch looks down.
 inline V3 viewForward(const Camera3D& c){

@@ -101,6 +101,7 @@ inline void copyUnlocked(Object3D& target,const Object3D& from,unsigned locks){
     result.pos=pose.pos;result.size=pose.size;result.rotation=pose.rotation;
     auto& mat=locks&Material?target:from;
     result.color=mat.color;result.glow=mat.glow;result.roughness=mat.roughness;
+    result.detail=mat.detail;
     result.metallic=mat.metallic;result.authoredMaterial=mat.authoredMaterial;
     result.albedoMap=mat.albedoMap;result.normalMap=mat.normalMap;result.aoMap=mat.aoMap;
     result.metalRoughMap=mat.metalRoughMap;result.emissiveMap=mat.emissiveMap;

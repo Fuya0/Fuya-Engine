@@ -304,7 +304,7 @@ void loadChecked(cgltf_data& d,const cgltf_options& options){
     size_t sum=0;
     for(size_t i=0;i<d.buffers_count;++i){
         auto& b=d.buffers[i];
-        check(b.size&&b.size<=16*1024*1024-sum,"glTF 缓冲区过大");
+        check(b.size&&b.size<=32*1024*1024-sum,"glTF 缓冲区过大");
         sum+=b.size;
         if(b.uri){
             auto data=embedded(b.uri);
@@ -320,7 +320,12 @@ void loadChecked(cgltf_data& d,const cgltf_options& options){
     for(size_t i=0;i<d.accessors_count;++i){
         auto& a=d.accessors[i];
         auto size=cgltf_calc_size(a.type,a.component_type),align=cgltf_component_size(a.component_type);
-        check(size&&align&&a.buffer_view&&!a.is_sparse&&a.count&&a.count<=600000&&a.stride>=size&&a.stride<=252&&
+        // An indexed mesh has three scalar indices per triangle, separate
+        // from the limit on positions, UVs, bones and animation tracks.
+        const bool indexType=a.type==cgltf_type_scalar&&(a.component_type==cgltf_component_type_r_8u||
+            a.component_type==cgltf_component_type_r_16u||a.component_type==cgltf_component_type_r_32u);
+        check(size&&align&&a.buffer_view&&!a.is_sparse&&a.count&&a.count<=(indexType?1500000u:600000u)&&
+              a.stride>=size&&a.stride<=252&&
               a.offset<=a.buffer_view->size&&size+(a.count-1)*a.stride<=a.buffer_view->size-a.offset&&
               (a.buffer_view->offset+a.offset)%align==0&&a.stride%align==0,"glTF 属性越界或使用稀疏数据");
     }
@@ -331,7 +336,7 @@ void loadChecked(cgltf_data& d,const cgltf_options& options){
 // here: the viewer and exported game never resolve a filename from the model.
 void extractImages(const cgltf_data& d,const cgltf_options& options,GltfModel& model){
     check(d.images_count<=128,"glTF 图片过多");
-    size_t remaining=16*1024*1024;
+    size_t remaining=32*1024*1024;
     model.images.reserve(d.images_count);
     for(size_t i=0;i<d.images_count;++i){
         const auto& src=d.images[i];
@@ -348,7 +353,7 @@ void extractImages(const cgltf_data& d,const cgltf_options& options,GltfModel& m
             encoded.remove_prefix(encoded.find(',')+1);
             check(!encoded.empty()&&encoded.size()%4==0,"glTF 贴图编码长度无效");
             size_t n=(encoded.size()/4)*3-int(encoded.ends_with('='))-int(encoded.ends_with("=="));
-            check(n<=remaining,"glTF 贴图超过 16 MiB");
+            check(n<=remaining,"glTF 贴图超过 32 MiB");
             void* decoded=nullptr;
             check(cgltf_load_buffer_base64(&options,n,encoded.data(),&decoded)==cgltf_result_success,
                   "glTF 贴图编码无效");
@@ -484,7 +489,7 @@ void parse(const cgltf_data& d,GltfModel& model){
             auto pos=attr(cgltf_attribute_type_position),norm=attr(cgltf_attribute_type_normal);
             auto joints=attr(cgltf_attribute_type_joints),weights=attr(cgltf_attribute_type_weights);
             auto color=attr(cgltf_attribute_type_color);
-            check(pos&&pos->count+data.points.size()<=300000,"glTF 顶点不存在或超过 30 万个");
+            check(pos&&pos->count+data.points.size()<=600000,"glTF 顶点不存在或超过 60 万个");
             V3 base{1,1,1};
             GltfPart m;
             UV uv;
@@ -535,7 +540,7 @@ void parse(const cgltf_data& d,GltfModel& model){
                 data.points.push_back(point);
             }
             auto count=mesh.indices?mesh.indices->count:pos->count;
-            check(count%3==0&&data.indices.size()+count<=300000,"glTF 三角面不完整或超过 10 万个");
+            check(count%3==0&&data.indices.size()+count<=1500000,"glTF 三角面不完整或超过 50 万个");
             m.first=unsigned(data.indices.size());m.count=unsigned(count);
             model.parts.push_back(m);
             for(size_t j=0;j<count;++j){
@@ -639,8 +644,8 @@ bool gltfName(std::string_view file){
 bool parseGltf(std::string_view bytes,GltfModel& model,std::string& error){
     model={};error.clear();
     try{
-        check(!bytes.empty()&&bytes.size()<=16*1024*1024,"glTF 文件为空或超过 16 MiB");
-        std::size_t remaining=64*1024*1024;
+        check(!bytes.empty()&&bytes.size()<=32*1024*1024,"glTF 文件为空或超过 32 MiB");
+        std::size_t remaining=128*1024*1024;
         cgltf_options options{};
         options.memory.user_data=&remaining;
         options.memory.alloc_func=[](void* context,size_t n)->void*{

@@ -1,7 +1,7 @@
 // The expedition is an editable project. There are no world coordinates in
 // the player. Routes, the logbook, character tracks and camps serialize normally.
 #include "tide_coast.inl"
-void frontierGame(Project& p,bool horizon,bool tides,bool wilds){
+void frontierGame(Project& p,bool horizon,bool tides,bool wilds,bool frost){
     using T=Trigger;using P=Prize;
     p.title="雾海行纪";p.sceneName="序幕  /  风帆";p.onWin=2;
     p.assets.push_back({"eclipse.glb",Kind::Mesh,bossGlb()});
@@ -49,7 +49,7 @@ places[11]={352,300,"星坠谷"}
     if(tides){
         p.title="潮汐之境";p.sceneName="序幕  /  潮声";
         if(wilds){
-            p.title="曙光边境";p.sceneName="序幕  /  初光";
+            p.title=frost?"霜岭遗境":"曙光边境";p.sceneName=frost?"序幕  /  冰川来信":"序幕  /  初光";
             auto& script=p.assets.back().data;
             script.insert(script.find("function update"),R"lua(places[12]={0,-896,"日晷山道"}
 places[13]={0,-672,"松影哨所"}
@@ -89,6 +89,11 @@ places[13]={0,-672,"松影哨所"}
                 title(5,"V  步行    Shift  疾跑    M  地图    F  交谈");
                 m.theme=1;m.lighting=lightingPreset(1);m.sun={-.48f,.42f,-.64f};
                 m.post.bloom=.17f;m.post.exposure=-.16f;
+            }
+            if(frost){
+                title(1,"F R O S T    /    T H E    L A S T    P A S S");
+                title(2,"霜岭遗境");title(3,"沿古道穿过山口，找回三枚失落的风印。");
+                title(4,"进入霜岭   ·   空格");m.lighting=lightingPreset15(1);
             }
             for(auto& o:m.objects)if(o.mesh=="ranger.glb"){o.pos.x=.47f;o.rotation.y=210;}
             for(int i=0;i<2;++i){
@@ -354,5 +359,11 @@ places[13]={0,-672,"松影哨所"}
             if(o.name=="凌空栈道"||o.name=="鸣沙盘")seedSurface(p,o,2);
         }
         if(wilds)prefab3d::seedHarbour(world);
+        if(frost){
+            p.sceneName="霜岭  /  日晷古道";
+            world.coordinates={true,{8712345678.125,3650.25,-4532109876.875},256};
+            world.lighting=lightingPreset15(1);
+            frostArt(p);
+        }
     }
 }

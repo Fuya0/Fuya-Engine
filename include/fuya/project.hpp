@@ -383,6 +383,7 @@ public:
     bool saveSlot(const fs::path& file,std::string& error) const;
     bool loadSlot(const fs::path& file,std::string& error);
     const World& world() const;
+    bool setLighting(const Lighting3D& lighting);
     RuntimeProfile profile() const;
     std::string error() const;
 private:

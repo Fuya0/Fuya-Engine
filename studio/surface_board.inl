@@ -424,6 +424,7 @@ void materialStudio(App& app){
             ui::EndTabItem();
         }
         if(ui::BeginTabItem("贴图制作")){classicTiles(app);ui::EndTabItem();}
+        if(ui::BeginTabItem("扫描材质")){scanPanel(app);ui::EndTabItem();}
         if(ui::BeginTabItem("绑定通道")){assignMaps(app);ui::EndTabItem();}
         ui::EndTabBar();
     }

@@ -163,16 +163,16 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         // Fade sub-pixel gravel to the mean. Noise otherwise shimmers as
         // the camera follows the hero on a shallow slope.
         float fidelity=1.-smoothstep(.048,.21,max(fwidth(pos.x),fwidth(pos.z)));
-        float fine=lerp(.5,noise(pos.xz*14.7),fidelity);
-        float low=noise(pos.xz*.317);
-        float wash=noise(pos.xz*1.953);
+        float fine=lerp(.5,noise(pos.xz*14.7+detailUV.xy),fidelity);
+        float low=noise(pos.xz*.317+coarseUV.xy);
+        float wash=noise(pos.xz*1.953+detailUV.zw);
         float ramp=smoothstep(.62,.965,n.y);
         float mask=smoothstep(.12,.89,p.uvPaint.z+(wash-.5)*.32+(fine-.5)*.16);
         float rockWeight=1.-ramp*(1.-mask);
         float3 grass=lerp(float3(.071,.168,.046),float3(.285,.464,.088),wash*.34+low*.66);
         float3 rock=float3(.475,.336,.209);
-        if(flags&1)grass=albedoTex.Sample(tile,atlas).rgb;
-        if(flags&2)rock=normalTex.Sample(tile,atlas*1.28).rgb;
+        if(flags&1)grass=albedoTex.Sample(tile,atlas+groundUV.xy).rgb;
+        if(flags&2)rock=normalTex.Sample(tile,atlas*1.28+groundUV.zw).rgb;
         float meadow=smoothstep(.18,.794,.77*low+.23*wash);
         grass*=lerp(float3(.31,.617,.811),float3(1.39,1.053,.533),meadow);
         float detail=.789+.25*fine+.14*wash;
@@ -186,7 +186,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         if(FRONTIER){
             // Cohesive meadow patches across cell boundaries. Sparse sunlit
             // tips break up the transition from actual blades to the slope.
-            float field=noise(pos.xz*.061+float2(19,13));
+            float field=noise(pos.xz*.061+fieldUV.xy+float2(19,13));
             float fleck=smoothstep(.692,.854,fine)*meadow*fidelity;
             float3 grade=lerp(float3(.623,.93,1.238),float3(1.26,1.157,.777),field);
             albedo*=lerp(grade+fleck*float3(.64,.29,.076),1.,rockWeight);
@@ -233,7 +233,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
     if(VALLEY){
         // The shadow of moving cloud banks is anchored to world coordinates,
         // with a cool lunar key for the final pass through the valley.
-        float wave=noise((pos.xz-pos.y*SUN.xz)*.047+float2(.021,-.014)*TIME);
+        float wave=noise((pos.xz-pos.y*SUN.xz)*.047+fieldUV.zw+float2(.021,-.014)*TIME);
         direct*=lerp(.44,1.15,smoothstep(.19,.685,wave));
         direct*=palette(float3(1.08,1,.91),float3(1.09,.927,.768),float3(.15,.284,.635));
     }
@@ -244,7 +244,9 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
     [branch] if(transport.x>.5)ambient=probeLighting(pos,n,ambient);
     float3 R=reflect(-v,n);
     float3 envF=lerp(schlick(f0,nv),f0,rough*.79);
-    float3 indirect=((1.-envF)*(1.-metal)*albedo*ambient+specEnv(R,rough)*envF*(1.-.73*rough))*ao;
+    float3 env=specEnv(R,rough);
+    [branch] if(rayConfig.w>0)env=reflectedScene(pos,n,R,env,rough,metal,dist);
+    float3 indirect=((1.-envF)*(1.-metal)*albedo*ambient+env*envF*(1.-.73*rough))*ao;
     float rim=pow(1.-nv,3.);
     float3 glow=emissive+edgeLight;
     if(mat==12){glow*=.8;indirect*=.91;}

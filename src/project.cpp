@@ -20,9 +20,9 @@ using Microsoft::WRL::ComPtr;
 using View = std::string_view;
 
 constexpr std::size_t MiB = 1024U * 1024;
-constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 128 * MiB;
+constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 512 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4 * 4096 + 16;
-constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 12;
+constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 13;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -426,6 +426,8 @@ void validate(const Project& p) {
             require(checkText(mark.name,128)>0&&vectorOK(v.target)&&finiteValue(v.yaw)&&std::abs(v.pitch)<=89&&
                 v.distance>=.5f&&v.distance<=4096&&v.fov>=15&&v.fov<=110,"相机书签无效");
         }
+        require(m.coordinates.valid()&&(!m.coordinates.enabled||(m.adventure&&t.endless))&&
+                !t.offsetX&&!t.offsetZ,"大世界坐标需要连续外域，或原点参数超出范围");
         require(validLighting(m.lighting),"场景光照参数无效");
         require(t.wildSeed>=0&&t.wildSeed<=999999&&t.rings>=3&&t.rings<=7&&t.relief>=.2f&&t.relief<=1.6f,
                 "荒野分块参数越界");
@@ -456,6 +458,7 @@ void validate(const Project& p) {
           objectIds.clear();
           for(auto& o:*list){
             checkText(o.prefab.label,96);
+            require(validDetail(o.detail),"模型细节参数无效");
             require(validMatcher(o.matching),"运动匹配参数无效");
             require(validId(o.id)&&objectIds.insert(o.id).second&&checkText(o.name)>0,"3D 对象标识无效或重复");
             require(o.shape>=Mesh3D::Box&&o.shape<=Mesh3D::Pilot&&o.role>=Role3D::Decor&&o.role<=Role3D::Light&&
@@ -627,7 +630,7 @@ void writeScene(Writer& out, const Scene& s) {
         out.real(o.uvScale);out.real(o.intensity);out.real(o.radius);out.real(o.cone);out.real(o.pulse);
         for(auto& st:o.states){out.blob(st.name);out.real(st.fade);out.real(st.rate);}
         writeTracks(out,o.tracks);out.word(o.streamed);writeFootRig(out,o.footing);
-        writeBodyRig(out,o.body);out.word(o.liveSurface);writeMatcher(out,o.matching);
+        writeBodyRig(out,o.body);out.word(o.liveSurface);writeMatcher(out,o.matching);writeDetail(out,o.detail);out.word(o.lightMarker);
         out.real(o.patrol);out.real(o.memory);out.real(o.vision);
         out.word(unsigned(o.brain.size()));
         for(auto& b:o.brain){out.word(unsigned(b.when));out.word(unsigned(b.task));}
@@ -653,7 +656,8 @@ void writeScene(Writer& out, const Scene& s) {
         out.blob(mark.name);vec(v.target);out.real(v.yaw);out.real(v.pitch);
         out.real(v.distance);out.real(v.fov);out.word(v.follow);
     }
-    writeLighting(out,m.lighting);
+    writeLighting(out,m.lighting);writeLighting15(out,m.lighting);
+    writeCoordinates(out,m.coordinates);
     out.word(t.endless);out.word(t.wildSeed);out.word(t.rings);out.real(t.relief);
     out.real(t.trailWidth);out.word(unsigned(t.trailPins.size()));
     for(auto& pin:t.trailPins)vec(pin);
@@ -682,7 +686,7 @@ std::string encode(const Project& p) {
     std::size_t total = 0;
     for (auto& a : p.assets) {
         total += a.data.size();
-        require(total <= maxAssets, "资源总量超过 128 MiB");
+        require(total <= maxAssets, "资源总量超过 512 MiB");
         checkAsset(a);
         out.blob(a.name); out.word(static_cast<unsigned>(a.kind));
     }
@@ -764,6 +768,7 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
                 if(format>=10)readFootRig(in,o.footing);
                 if(format>=11){readBodyRig(in,o.body);o.liveSurface=in.count(surfaceLimit);}
                 if(format>=12)readMatcher(in,o.matching);
+                if(format>=13){readDetail(in,o.detail);o.lightMarker=in.flag();}else o.detail.enabled=false;
                 o.patrol=in.real();o.memory=in.real();o.vision=in.real();
                 o.brain.resize(in.count(16));
                 for(auto& b:o.brain){b.when=Condition3D(in.count(7));b.task=Task3D(in.count(7));}
@@ -807,6 +812,7 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
     }
     if(format>=12){
         readLighting(in,s.space.lighting);
+        if(format>=13){readLighting15(in,s.space.lighting);readCoordinates(in,s.space.coordinates);}
         auto& t=s.space.terrain;
         t.endless=in.flag();t.wildSeed=in.integer();t.rings=in.integer();t.relief=in.real();
         t.trailWidth=in.real();t.trailPins.resize(in.count(64));
@@ -959,7 +965,7 @@ bool importAsset(Project& p, const fs::path& source, std::string& error) {
             const auto old = leaf(a.name);
             require(CompareStringOrdinal(old.c_str(), -1, name.c_str(), -1, TRUE) != CSTR_EQUAL,
                     "同名资源已存在，请先重命名 " + asset.name);
-            require(a.data.size() <= left, "资源总量超过 128 MiB");
+            require(a.data.size() <= left, "资源总量超过 512 MiB");
             left -= a.data.size();
         }
         asset.data = readFile(source, std::min(left, limitFor(asset.kind)));

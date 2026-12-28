@@ -22,14 +22,15 @@ void prepareTiles(){
     if(!terrain.endless)return;
     constexpr int cells=32;
     float half=.5f*terrain.span,side=cells*terrain.step();
-    auto at=[&](float v){return int(std::floor((std::clamp(v,-1.e8f,1.e8f)+half)/side));};
+    auto at=[&](double v){return int(std::floor((std::clamp(v,-1.e8,1.e8)+half)/side));};
     ++stamp;
     for(auto& [id,b]:bodies)if(b.active&&(actor(b.role)||b.role==Role::Crate)){
         V3 p=position(b.rb->getTransform().getPosition());
         // A substep travels <=0.59 m under the character motor. Preload the
         // neighbouring contact surface well before a capsule straddles it.
         float r=std::min(.5f*side,5.f+(actor(b.role)?b.radius:length(boxes[b.obstacle].extent)));
-        int x0=at(p.x-r),x1=at(p.x+r),z0=at(p.z-r),z1=at(p.z+r);
+        double ax=terrain.offsetX+p.x,az=terrain.offsetZ+p.z;
+        int x0=at(ax-r),x1=at(ax+r),z0=at(az-r),z1=at(az+r);
         for(int z=z0;z<=z1;++z)for(int x=x0;x<=x1;++x){
             auto [it,fresh]=tiles.try_emplace(Patch{x,z});
             auto& tile=it->second;tile.touched=stamp;
@@ -42,7 +43,7 @@ void prepareTiles(){
             tile.shape=common.createHeightFieldShape(tile.field,{terrain.step(),1,terrain.step()});
             if(!tile.shape)throw std::runtime_error("Cannot allocate terrain collider");
             auto [lo,hi]=std::minmax_element(t.heights.begin(),t.heights.end());
-            auto pose=rp::Transform({(x+.5f)*side-half,(*lo+*hi)*.5f,(z+.5f)*side-half},rp::Quaternion::identity());
+            auto pose=rp::Transform({float((x+.5)*side-half-terrain.offsetX),(*lo+*hi)*.5f,float((z+.5)*side-half-terrain.offsetZ)},rp::Quaternion::identity());
             auto* rb=tile.body.rb=world->createRigidBody(pose);tile.body.role=Role::Platform;
             rb->setType(rp::BodyType::STATIC);rb->setUserData(&tile.body);
             auto& mat=rb->addCollider(tile.shape,rp::Transform::identity())->getMaterial();
@@ -68,10 +69,10 @@ struct LocalRoute {
 };
 std::vector<LocalRoute> localRoutes;
 std::vector<V3> wildPath(V3 start,V3 goal,int key){
-    float step=terrain.step(),half=terrain.span*.5f;
-    auto tile=[&](float x){return 16*int(std::round(((x+half)/step)/16.f));};
-    int u=tile(start.x),v=tile(start.z);
-    V3 origin{u*step-half,0,v*step-half};
+    float step=terrain.step();
+    auto tile=[](double index){return 16*int(std::round(index/16));};
+    int u=tile(terrain.gridX(start.x)),v=tile(terrain.gridZ(start.z));
+    V3 origin{terrain.localX(u),0,terrain.localZ(v)};
     auto it=std::find_if(localRoutes.begin(),localRoutes.end(),[&](auto& p){return p.x==u&&p.z==v&&p.width==key;});
     if(it==localRoutes.end()){
         if(localRoutes.size()>=4)localRoutes.erase(localRoutes.begin());

@@ -54,8 +54,8 @@ float4 livingWater(Pixel p):SV_TARGET{
     float amplitude=saturate(lake.x*7.);
     float phase=TIME*weather.w;
     float2 flow=phase*float2(.071,-.128);
-    float chop=noise(xz*float2(.57,1.72)+flow);
-    float ripples=noise(xz*float2(1.13,3.47)-1.317*flow+chop*.457);
+    float chop=noise(xz*float2(.57,1.72)+rippleUV.xy+flow);
+    float ripples=noise(xz*float2(1.13,3.47)+rippleUV.zw-1.317*flow+chop*.457);
     float3 wave=waveSurface(xz);
     float2 gradient=wave.yz*farFade;
     gradient+=float2((chop-.5)*.049,(ripples-.5)*.078)*farFade*amplitude;

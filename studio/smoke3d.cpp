@@ -300,7 +300,26 @@ void App::smokeHighlands(const fs::path& dir){
     go(Op::Stop);go(Op::Export);
     check(!s.exported.empty()&&fs::exists(s.exported),"export Wilds");
     fs::copy_file(s.exported,dir/"Wilds.exe",fs::copy_options::overwrite_existing);
-    select3D(guideId);revealPanel(Materials);draw(5);library.expandSurface=true;draw(9);paint(dir/"nodes14.png");
+    select3D(guideId);revealPanel(Materials);draw(5);paint(dir/"nodes14.png");
+    auto pass=root/"Frost"/"Frost.fuya";
+    check(s.ruins(pass,false,true,false,false,false,false,false,true)&&s.open(pass),"create Frost");
+    defaults();setup=0;selectedLayout=0;messages.clear();select3D(0);resetOrbit();draw(5);
+    auto& frost=s.project.space;
+    check(frost.coordinates.enabled&&frost.lighting.bounces>=2&&frost.lighting.trace,"Frost features");
+    check(recallView(0),"frozen pass");revealPanel(Properties);draw(18);paint(dir/"world15.png");
+    auto model=std::find_if(frost.objects.begin(),frost.objects.end(),[](auto& o){return o.mesh=="frost-sanctum.glb";});
+    check(model!=frost.objects.end(),"high detail model");
+    select3D(model->id);orbit.target=model->pos;orbit.yaw=14;orbit.pitch=7;
+    orbit.distance=std::clamp(std::max({model->size.x,model->size.y,model->size.z})*1.22f,7.f,32.f);
+    draw(10);paint(dir/"detail15.png");
+    select3D(0);recallView(0);revealPanel(GameView);draw(6);paint(dir/"preview15.png");
+    go(Op::PlayHere);draw(12);pad={};pad.interact=true;tick();pad={};tick();
+    for(int i=0;i<240;++i){pad.up=true;pad.sprint=i>=63;tick();if(i%15==0)draw(1);}
+    pad={};revealPanel(Monitor);draw(15);paint(dir/"profile15.png");
+    check(s.running&&s.game.world().journal.node==2&&s.game.world().space.shifts&&stage.streaming().terrainBytes,"Frost play");
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::exists(s.exported),"export Frost");
+    fs::copy_file(s.exported,dir/"Frost.exe",fs::copy_options::overwrite_existing);
     for(auto& v:samples)if(v.gpu.passes&&v.gpu.status==fuya::GpuStatus::Valid)
         logFile<<v.gpu.frame<<" "<<v.gpu.totalMs<<" "<<v.gpu.spatialMs<<" "<<v.gpu.draws<<" "<<v.gpu.triangles<<"\n";
 }

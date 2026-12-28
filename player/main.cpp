@@ -7,6 +7,8 @@
 #include <windowsx.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <d3d11.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -31,6 +33,7 @@ std::wstring wide(std::string_view source) {
 }
 
 struct Options {
+    bool benchmark{};
     bool smoke{},flow{},reactor{},sky{},blank3D{},ruins{},arena{},valley{},dawn{},resume{},mist{},mistLoad{};
     Options() {
         int count{};
@@ -38,6 +41,7 @@ struct Options {
         if (!args) return;
         for (int i=1;i<count;++i) {
             const std::wstring_view arg=args[i];
+            benchmark |= arg==L"--bench-frost";
             mist |= arg==L"--smoke-mist";
             mistLoad |= arg==L"--resume-mist";
             dawn |= arg==L"--smoke-dawn";
@@ -52,13 +56,14 @@ struct Options {
             smoke |= arg==L"--smoke";
         }
         LocalFree(args);
-        smoke |= mist||mistLoad||resume||ruins||arena||blank3D||sky||flow||reactor;
+        smoke |= benchmark||mist||mistLoad||resume||ruins||arena||blank3D||sky||flow||reactor;
     }
 };
 
 struct Window {
     HWND handle{};
     WINDOWPLACEMENT previous{sizeof(WINDOWPLACEMENT)};
+    bool qualityKey{};
     bool quit{}, paused{}, restart{}, fullscreen{}, minimized{};
     Viewport view;
     Vec2 mouse{-1,-1}, pressPoint{};
@@ -134,6 +139,7 @@ struct Window {
         case WM_KEYDOWN:
             if (data & (1LL << 30)) return 0;
             if (key == VK_ESCAPE) self.quit = true;
+            else if (key == VK_F4) self.qualityKey = true;
             else if (key == VK_F11) self.toggleFullscreen();
             else if (key == 'P') { self.paused = !self.paused; self.clearInput(); self.cancelDrag=true; }
             else if (key == 'R') self.restart = true;
@@ -320,13 +326,19 @@ int run(HINSTANCE instance, const Options& options) {
     std::vector<float> surveyGpu;
     unsigned shadowLevels{},shadowCalls{},giProbes{},fogSamples{},pageBudget{};
     bool watchtower{},boundary{};
+    unsigned originShifts{},maxBounces{},maxRays{},maxTriangles{},maxNodes{};
     unsigned changes=0,releases=0,quiet=0,payload=0;
     if(options.mist)canvas.profileGpu(true);
     Stage stage;
     stage.load(project);
     const float w = float(project.width), h = float(project.height);
     window.view = Viewport::fit(client.right, client.bottom, w, h);
+    if(options.benchmark){
+#include "quality_benchmark.inl"
+    }
     if (!smoke) ShowWindow(window.handle, SW_SHOWNORMAL);
+    int quality=-1,appliedScene=-1;
+    float qualityNotice=0;
 
     using Timer = std::chrono::steady_clock;
     auto last = Timer::now();
@@ -404,6 +416,20 @@ int run(HINSTANCE instance, const Options& options) {
                 if (!smoke) for (const auto& sound : game.world().sounds) stage.play(sound);
             });
         }
+        if(!smoke){
+            qualityNotice=std::max(0.f,qualityNotice-float(seconds));
+            auto& scene=game.world();
+            if(window.qualityKey&&scene.space.lighting.enabled){
+                quality=quality<0?0:(quality+1)%3;qualityNotice=2.5f;appliedScene=-1;
+            }
+            window.qualityKey=false;
+            if(quality>=0&&scene.space.lighting.enabled&&
+               (scene.sceneId!=appliedScene||scene.space.lighting.quality!=quality)){
+                auto setting=lightingPreset15(quality);
+                if(!quality){setting.trace=false;setting.bounces=1;}
+                game.setLighting(setting);appliedScene=scene.sceneId;
+            }
+        }
         // Keep input and fixed steps at full frequency in the unattended route.
         // Subsample rendering after the intro, retaining the full simulation.
         if(options.mist&&survey.frame>120&&!survey.end&&survey.frame%36!=0&&
@@ -418,6 +444,11 @@ int run(HINSTANCE instance, const Options& options) {
         canvas.transform(view.scale, view.dx, view.dy);
         canvas.clip(0, 0, w, h);
         stage.draw(canvas, project, &game.world(), game.world().time);
+        if(qualityNotice>0){
+            canvas.rect(w*.5f-131,h-46,262,32,{.04f,.08f,.12f,.91f},7);
+            canvas.text(quality==0?L"F4   /   流畅 · 关闭光追":quality==1?L"F4   /   标准 · 三次反弹":L"F4   /   精细 · 四次反弹",
+                        w*.5f-131,h-46,262,32,15,{1,.91f,.73f,1},Align::Center,true);
+        }
         if (window.paused && game.world().phase == Phase::Playing) pausedCard(canvas, w, h);
         canvas.unclip();
         bool complete=false;
@@ -431,18 +462,19 @@ int run(HINSTANCE instance, const Options& options) {
             }
         }else if(options.mist){
             auto& live=game.world();auto info=stage.streaming();
+            originShifts=std::max(originShifts,live.space.shifts);
             if(survey.frame==12)canvas.savePng(L".codex/qa/title11.png");
             if(survey.frame==39)canvas.savePng(L".codex/qa/intro11.png");
             if(survey.frame==79&&live.atlas&&live.expedition.destination){canvas.savePng(L".codex/qa/atlas11.png");survey.mapped=true;}
             if(survey.frame==113)canvas.savePng(L".codex/qa/meadow11.png");
             if(live.expedition.player&&!survey.lake){
-                auto pos=live.space.find(live.expedition.player)->pos;
+                auto pos=live.space.design(live.space.find(live.expedition.player)->pos);
                 if(live.space.terrain.endless){
                     if(!watchtower&&pos.z>=-706&&pos.z<-670){
-                        canvas.savePng(L".codex/qa/pass14.png");watchtower=true;
+                        canvas.savePng(originShifts?L".codex/qa/pass15.png":L".codex/qa/pass14.png");watchtower=true;
                     }
                     if(!boundary&&pos.z>=-512&&pos.z<-485){
-                        canvas.savePng(L".codex/qa/edge14.png");boundary=true;
+                        canvas.savePng(originShifts?L".codex/qa/edge15.png":L".codex/qa/edge14.png");boundary=true;
                     }
                 }
                 if(std::hypot(pos.x-115,pos.z+110)<35){
@@ -450,7 +482,7 @@ int run(HINSTANCE instance, const Options& options) {
                 }
             }
             if(live.expedition.player&&survey.detour==0&&live.space.terrain.span>900){
-                auto pos=live.space.find(live.expedition.player)->pos;
+                auto pos=live.space.design(live.space.find(live.expedition.player)->pos);
                 float d=std::hypot(pos.x+355,pos.z-300);
                 if(d>36&&d<50)canvas.savePng(L".codex/qa/cape12.png");
             }
@@ -534,6 +566,8 @@ int run(HINSTANCE instance, const Options& options) {
                 giProbes=std::max(giProbes,v.probeCount);
                 fogSamples=std::max(fogSamples,v.fogSteps);
                 pageBudget=std::max(pageBudget,v.terrainPages);
+                maxBounces=std::max(maxBounces,v.giBounces);maxRays=std::max(maxRays,v.traceRays);
+                maxTriangles=std::max(maxTriangles,v.traceTriangles);maxNodes=std::max(maxNodes,v.traceNodes);
             }
             if(complete&&!surveyGpu.empty()){
                 if(boundary){
@@ -541,6 +575,12 @@ int run(HINSTANCE instance, const Options& options) {
                                  shadowLevels,shadowCalls,giProbes,fogSamples,pageBudget);
                     if(shadowLevels!=3||!shadowCalls||!giProbes||!fogSamples||!watchtower||pageBudget!=81)
                         throw std::runtime_error("Missing live world or lighting pass");
+                }
+                if(originShifts){
+                    std::fprintf(stderr,"Frost: %u origin shifts, %u bounces, %u rays, %u triangles, %u BVH nodes.\n",
+                                 originShifts,maxBounces,maxRays,maxTriangles,maxNodes);
+                    if(originShifts<8||maxBounces<2||!maxRays||!maxTriangles||!maxNodes)
+                        throw std::runtime_error("Missing floating world or ray trace");
                 }
                 std::sort(surveyGpu.begin(),surveyGpu.end());
                 auto n=surveyGpu.size();

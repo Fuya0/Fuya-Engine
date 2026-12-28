@@ -74,6 +74,12 @@ struct GltfPart {
     std::array<int,5> maps{-1,-1,-1,-1,-1}; // base, normal, metallic-roughness, AO, emissive
     float normalScale{1},occlusion{1},alphaCutoff{};
 };
+struct DetailMesh {
+    std::vector<GltfVertex> vertices;
+    std::vector<std::pair<unsigned,unsigned>> sections;
+};
+std::vector<GltfVertex> detailVertices(const std::vector<Vertex3D>&);
+DetailMesh makeDetailMesh(const std::vector<GltfVertex>&,const std::vector<GltfPart>&,int level);
 struct GltfPoseData;
 struct GltfModel {
     unsigned triangles{},joints{},vertices{};
@@ -119,6 +125,7 @@ void prepareMotion(World&,const Project&);
 bool advanceMatching(Object3D&,MotionPlayback&,Motion3D requested,float dt,
                      float& fadeTime,float& previousRate,float& eventFrom,float& eventTo);
 std::string travellerGlb();
+std::string sentinelGlb();
 std::string heroGlb(bool enemy);
 std::string bossGlb();
 std::string mentorGlb();

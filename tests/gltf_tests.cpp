@@ -1,4 +1,5 @@
 #include "fuya/gltf.hpp"
+#include "../studio/detail_maps.hpp"
 #include "fuya/project.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -395,6 +396,80 @@ void locomotion(){
     std::cout<<"Motion bank "<<bank->frames<<" samples, "<<state.searches<<" queries, "
              <<state.switches<<" selections over 560 fixed ticks\n";
 }
+void detailGeometry(){
+    DetailPolicy settings;
+    check(validDetail(settings)&&detailIndex(settings,25,1)==0&&detailIndex(settings,160,1)==1&&
+          detailIndex(settings,625,1)==2,"model distance selection");
+    settings.preview=1;check(detailIndex(settings,0,4)==1,"fixed model override");
+    settings.farRatio=.5f;check(!validDetail(settings),"reversed model thresholds");
+    std::vector<Vertex3D> obj;
+    std::string error;
+    auto triangle="v 0 0 0\nv 2 0 0\nv 0 1 0\nvt .1 .2\nvt 1 .3\nvt 0 1\nvn 0 0 -1\nf -3/-3/-1 -2/-2/-1 -1/-1/-1";
+    check(parseObj(triangle,obj,error),error);
+    auto packed=detailVertices(obj);
+    check(packed.size()==3&&std::abs(packed[0].u-.1f)<1.e-6f&&std::abs(packed[0].v-.8f)<1.e-6f&&
+          packed[1].normal.z<-.99f,"OBJ independent UV and normals");
+    check(!parseObj(std::string(triangle)+"\nf 1/4 2/2 3/1",obj,error)&&obj.empty(),"missing OBJ UV");
+    constexpr unsigned n=324,pointCount=(n+1)*(n+1),indices=n*n*6;
+    constexpr unsigned offset=pointCount*12,size=offset+indices*4;
+    std::string json=R"({"asset":{"version":"2.0"},"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"byteLength":)"+std::to_string(size)+
+        R"(}],"bufferViews":[{"buffer":0,"byteLength":)"+std::to_string(offset)+
+        R"(},{"buffer":0,"byteOffset":)"+std::to_string(offset)+R"(,"byteLength":)"+std::to_string(indices*4)+
+        R"(}],"accessors":[{"bufferView":0,"componentType":5126,"count":)"+std::to_string(pointCount)+
+        R"(,"type":"VEC3","min":[0,0,0],"max":[324,324,0]},{"bufferView":1,"componentType":5125,"count":)"+std::to_string(indices)+R"(,"type":"SCALAR"}]})";
+    while(json.size()%4)json+=' ';
+    std::string glb="glTF";
+    auto word=[&](unsigned value){glb.append(reinterpret_cast<const char*>(&value),4);};
+    word(2);word(28+unsigned(json.size())+size);
+    word(unsigned(json.size()));glb+="JSON";glb+=json;word(size);glb.append("BIN\0",4);
+    for(unsigned y=0;y<=n;++y)for(unsigned x=0;x<=n;++x){
+        float xyz[]={float(x),float(y),0};
+        glb.append(reinterpret_cast<const char*>(xyz),sizeof(xyz));
+    }
+    for(unsigned y=0;y<n;++y)for(unsigned x=0;x<n;++x){
+        unsigned i=y*(n+1)+x;
+        word(i);word(i+1);word(i+n+1);word(i+n+1);word(i+1);word(i+n+2);
+    }
+    GltfModel model;
+    check(parseGltf(glb,model,error),error);
+    check(model.triangles==indices/3&&model.triangles>200000,"over 600k indices");
+    sampleGltf(model,{},0,packed);
+    GltfPart a,b;
+    a.count=b.count=b.first=unsigned(packed.size()/2);
+    auto mid=makeDetailMesh(packed,{a,b},1);
+    auto farMesh=makeDetailMesh(packed,{a,b},2);
+    check(!farMesh.vertices.empty()&&farMesh.vertices.size()<mid.vertices.size()&&mid.vertices.size()<packed.size(),"lod reduction");
+    for(auto* reduced:{&mid,&farMesh}){
+        auto& sections=reduced->sections;
+        check(sections.size()==2&&sections[0].first==0&&sections[1].first==sections[0].second&&
+              sections[1].first+sections[1].second==reduced->vertices.size(),"material boundaries");
+        for(auto& v:reduced->vertices)check(std::isfinite(v.pos.x)&&std::abs(v.normal.z)>.99f,"finite proxy");
+    }
+    std::cout<<"Static model triangles "<<model.triangles<<" / "<<mid.vertices.size()/3<<" / "<<farMesh.vertices.size()/3<<"\n";
+}
+void scanChannels(){
+    check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)),"WIC worker init");
+    struct ComScope {~ComScope(){CoUninitialize();}} scope;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    check(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))),"WIC available");
+    std::vector<BYTE> source(64*64*3);
+    for(unsigned i=0;i<4096;++i)source[3*i+2]=BYTE(4*(i%64));
+    ::studio::ScanMaps scan;
+    scan.edge=128;scan.layers[0]=::studio::pngTile(*factory.Get(),source,64);
+    scan.layers[1]=scan.layers[0];scan.layers[2]=scan.layers[0];scan.gloss=true;scan.metallic=.5f;
+    auto encoded=::studio::scan::bake(scan);
+    auto red=::studio::scan::decode(*factory.Get(),encoded[0],scan.edge);
+    check(red[64]<32768&&red[0]>32768,"normal slope and seamless wrap");
+    Microsoft::WRL::ComPtr<IWICStream> stream;
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    check(SUCCEEDED(factory->CreateStream(&stream))&&SUCCEEDED(stream->InitializeFromMemory((BYTE*)encoded[1].data(),DWORD(encoded[1].size())))&&
+          SUCCEEDED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnLoad,&decoder))&&SUCCEEDED(decoder->GetFrame(0,&frame))&&
+          SUCCEEDED(factory->CreateFormatConverter(&converter))&&SUCCEEDED(converter->Initialize(frame.Get(),GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom)),"decoded ORM");
+    BYTE pixel[4]{};WICRect at{37,22,1,1};
+    check(SUCCEEDED(converter->CopyPixels(&at,4,4,pixel))&&pixel[0]>30&&pixel[0]<100&&pixel[0]+pixel[1]==255&&pixel[2]==128,"ORM packing");
+}
 void basic(){
     check(gltfName("a.GLB")&&gltfName("a.gltf")&&!gltfName("asset.obj"),"file type");
     auto json=[](const std::string& uri){
@@ -412,6 +487,6 @@ void basic(){
 }
 }
 int main(){
-    try{locomotion();basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
+    try{detailGeometry();scanChannels();locomotion();basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

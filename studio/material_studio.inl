@@ -146,7 +146,7 @@ bool bakeTile(App& app,const auto& style,bool apply){
         size_t bytes{};
         for(auto& a:p.assets)bytes+=a.data.size();
         for(auto& a:maps)bytes+=a.data.size();
-        if(bytes>128u*1024*1024)return s.say(L"资源总量超过 128 MiB",true);
+        if(bytes>512u*1024*1024)return s.say(L"资源总量超过 512 MiB",true);
         p.assets.reserve(p.assets.size()+maps.size());
         if(apply){
             s.mark();
@@ -262,4 +262,5 @@ void classicTiles(App& app){
 }
 
 
+#include "scan_panel.inl"
 #include "surface_board.inl"

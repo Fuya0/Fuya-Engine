@@ -6,8 +6,8 @@ using Page=std::shared_ptr<const Props>;
 using Cell=std::pair<int,int>;
 using Cells=std::map<Cell,Page>;
 constexpr float cellSize=32.f;
-int cellAt(float coordinate){
-    return int(std::floor(std::clamp(coordinate,-1.e8f,1.e8f)/cellSize));
+int cellAt(double coordinate){
+    return int(std::floor(std::clamp(coordinate,-1.e8,1.e8)/cellSize));
 }
 unsigned cellKey(int x,int z){
     if(x>=-64&&x<64&&z>=-64&&z<64)return unsigned((z+64)*256+x+64);
@@ -20,10 +20,11 @@ struct Atlas {
     std::map<std::string,Asset> files;
     std::vector<V3> clearings;
     int edge{};
-    bool paging{};
+    bool paging{},relative{};
     float range{};
     explicit Atlas(const Space& s):ground(s.terrain),settings(s.frontier),edge(int(std::ceil(ground.span/(2*cellSize)))){
         if(ground.endless)edge=4000000;
+        relative=s.coordinates.enabled;
         paging=s.paging;range=float(s.pageRange);
         for(auto& o:s.objects){
             if(o.streamed&&o.role==Role3D::Decor&&o.visible)
@@ -32,7 +33,7 @@ struct Atlas {
                 clearings.push_back(o.pos);
         }
     }
-    int index(float x) const{return std::clamp(cellAt(x),-edge,edge-1);}
+    int index(double x) const{return std::clamp(cellAt(x),-edge,edge-1);}
     Props scatter(int cx,int cz) const{
         unsigned rng=unsigned(cellKey(cx,cz))*2654435761u+unsigned(settings.seed)*9973u;
         auto noise=[&](){rng=rng*1664525u+1013904223u;return float(rng>>8)/16777216.f;};
@@ -48,11 +49,13 @@ struct Atlas {
         for(int i=0;i<settings.density+((painted||extended)?48:0);++i){
             bool extra=i>=settings.density;
             if(extra)rng=detailSeed+unsigned(i-settings.density)*2246822519u;
-            float x=(cx+noise())*cellSize,z=(cz+noise())*cellSize;
+            float dx=noise(),dz=noise();
+            double x=relative?(double(cx)+dx)*cellSize:(cx+dx)*cellSize;
+            double z=relative?(double(cz)+dz)*cellSize:(cz+dz)*cellSize;
             bool outside=std::max(std::abs(x),std::abs(z))>=ground.span*.5f;
             if(outside&&!ground.endless)continue;
             if(extra&&!(outside?extended:painted))continue;
-            float y=ground.height(x,z);
+            float y=ground.elevation(x,z);
             if(settings.lake&&y<.17f)continue;
             int ix=int(std::round((x+ground.span*.5f)/ground.step()));
             int iz=int(std::round((z+ground.span*.5f)/ground.step()));
@@ -67,7 +70,7 @@ struct Atlas {
             if(extra)seed=mask>=64?1.f:0.f;
             auto prop=[&](Mesh3D shape,V3 size,float shift,unsigned color)->Object3D&{
                 auto& o=props.emplace_back();
-                o.id=-int(cellKey(cx,cz)&0x3fffffu)*512-int(props.size());o.shape=shape;o.pos={x,y+shift,z};
+                o.id=-int(cellKey(cx,cz)&0x3fffffu)*512-int(props.size());o.shape=shape;o.pos={relative?dx*cellSize:float(x),y+shift,relative?dz*cellSize:float(z)};
                 o.size=size;o.color=color;o.rotation.y=yaw;
                 return o;
             };
@@ -102,6 +105,7 @@ struct Atlas {
 };
 #include "terrain_pages.inl"
 struct Region {
+    V3 offset{};
     TerrainView pages;
     int x{},z{};
     Cells cells;
@@ -111,9 +115,9 @@ struct Region {
     unsigned added{},removed{};
 };
 using Sizes=std::map<std::string,std::size_t>;
-Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Sizes& have,const TerrainView& oldPages={}){
-    Region next;next.x=x;next.z=z;
-    next.pages=makeLand(atlas,x,z,oldPages);
+Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Sizes& have,const TerrainView& oldPages={},V3 offset={}){
+    Region next;next.x=x;next.z=z;next.offset=offset;
+    next.pages=makeLand(atlas,x,z,oldPages,false,offset);
     const int r=atlas.settings.radius;
     auto draw=std::make_shared<Props>();
     for(int j=std::max(-atlas.edge,z-r);j<=std::min(atlas.edge-1,z+r);++j)
@@ -130,7 +134,15 @@ Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Si
         for(const auto& o:*page)if(o.id>0)
             for(auto* name:{&o.mesh,&o.body.source,&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})
                 if(!name->empty()&&atlas.files.contains(*name))next.needed.insert(*name);
+        size_t begin=draw->size();
         draw->insert(draw->end(),page->begin(),page->end());
+        if(atlas.relative){
+            V3 base{float(double(i)*cellSize-offset.x),0,float(double(j)*cellSize-offset.z)};
+            for(size_t n=begin;n<draw->size();++n){
+                auto& o=(*draw)[n];
+                o.pos=o.id<0?o.pos+base:o.pos-offset;
+            }
+        }
     }
     next.removed=unsigned(previous.size())+next.added-unsigned(next.cells.size());
     next.flat=std::move(draw);
@@ -174,20 +186,45 @@ struct RegionStream {
         recordLand(stats,current.pages,result.pages);
         current=std::move(result);
     }
+    // Immutable pages can still be referenced by another rendering view or
+    // an outstanding job. Publish a translated snapshot exactly once per shift.
+    void relocate(Region& view,V3 offset){
+        if(view.offset==offset)return;
+        V3 delta=offset-view.offset;view.offset=offset;
+        if(view.flat){
+            auto moved=std::make_shared<Props>(*view.flat);
+            for(auto& o:*moved)o.pos=o.pos-delta;
+            view.flat=std::move(moved);
+        }
+        if(view.pages){
+            auto moved=std::make_shared<std::vector<LandPtr>>();
+            moved->reserve(view.pages->size());
+            for(auto& src:*view.pages){
+                auto page=std::make_shared<TerrainPage>(*src);
+                for(auto& v:page->vertices)v.pos=v.pos-delta;
+                moved->push_back(std::move(page));
+            }
+            view.pages=std::move(moved);
+        }
+    }
     void update(V3 focus,const Space& live,Batch& batch,StreamProfile& stats){
-        int x=atlas->index(focus.x),z=atlas->index(focus.z);
+        V3 offset{float(live.terrain.offsetX),0,float(live.terrain.offsetZ)};
+        int x=atlas->index(live.terrain.offsetX+focus.x),z=atlas->index(live.terrain.offsetZ+focus.z);
+        if(current.offset!=offset){landing.reset();relocate(current,offset);}
         if(task.valid()&&task.wait_for(std::chrono::seconds(0))==std::future_status::ready){
             auto result=task.get();
             // Teleports, restoring a save and rapid reversals may obsolete a job.
             bool local=atlas->ground.endless&&std::max(std::abs(result.x-x),std::abs(result.z-z))<=1;
-            if(local||(result.x==x&&result.z==z))publish(std::move(result),batch,stats);
+            if(local||(result.x==x&&result.z==z)){
+                relocate(result,offset);publish(std::move(result),batch,stats);
+            }
         }
         // Wait for the asynchronous decoration/texture batch on a small
         // resident patch, including the very first frame after a distant load.
         if(atlas->ground.endless&&atlas->paging){
             const auto& field=atlas->ground;
             auto index=[&](int cell){
-                return int(std::floor(((cell+.5f)*cellSize+field.span*.5f)/(pageSide*field.step())));
+                return int(std::floor(((cell+.5)*cellSize+field.span*.5)/(pageSide*field.step())));
             };
             int u=index(x),v=index(z);
             auto covers=[&](const TerrainView& view){
@@ -195,13 +232,13 @@ struct RegionStream {
                        u<=view->back()->x&&v<=view->back()->z;
             };
             if(covers(current.pages))landing.reset();
-            else if(!covers(landing))landing=makeLand(*atlas,x,z,{},true);
+            else if(!covers(landing))landing=makeLand(*atlas,x,z,{},true,offset);
         }
         if(!task.valid()&&(!current.flat||x!=current.x||z!=current.z)){
             Sizes have;
             for(auto& a:batch)have.emplace(a.name,a.decoded?a.decoded->rgba.size():0);
-            auto work=[data=atlas,x,z,old=current.cells,pages=landing?landing:current.pages,have=std::move(have)](){
-                return buildRegion(*data,x,z,old,have,pages);
+            auto work=[data=atlas,x,z,offset,old=current.cells,pages=landing?landing:current.pages,have=std::move(have)](){
+                return buildRegion(*data,x,z,old,have,pages,offset);
             };
             try{task=std::async(std::launch::async,work);}
             catch(const std::system_error&){publish(work(),batch,stats);}

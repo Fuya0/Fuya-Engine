@@ -19,6 +19,7 @@ public:
     void impulse(int id,V3 impulse);
     void enable(int id,bool enabled);
     void step(Space&,float dt);
+    void shiftOrigin(V3 delta);
     bool grounded(int id) const;
     V3 velocity(int id) const;
 

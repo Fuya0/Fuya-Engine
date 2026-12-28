@@ -63,6 +63,9 @@ float3 unpackFace(float value){
     n.xz-=lerp(-1.,1.,step(0.,v))*saturate(-n.y);
     return normalize(n);
 }
+)sh"
+#include "ray_transport.inl"
+R"sh(
 float4 fluxPS(Depth p):SV_TARGET {
     float3 base=p.diffuse;
     [branch] if(flags&1){
@@ -106,7 +109,9 @@ float4 probePS(SkyVertex v):SV_TARGET {
         blocked+=saturate(incidence.y*1.63+.18)*attenuation;
     }
     float3 energy=palette(float3(1,.85,.64),float3(1,.42,.19),float3(.092,.163,.39));
-    return float4(min(1.8,sum*(1.64/taps)*energy*sunLight.w),saturate(1.-blocked*(1.8/taps)));
+    float4 initial=float4(min(1.8,sum*(1.64/taps)*energy*sunLight.w),saturate(1.-blocked*(1.8/taps)));
+    [branch] if(rayConfig.x>0)initial=gatherHits(int2(cell),p,initial);
+    return initial;
 }
 float3 probeLighting(float3 p,float3 n,float3 ambient){
     float3 uv=(p+n*.78-gridOrigin.xyz)/gridOrigin.w;
@@ -147,7 +152,7 @@ float4 volumePS(SkyVertex v):SV_TARGET {
     [loop] for(int k=0;k<int(fogGrid.z);++k){
         float3 p=EYE+ray*((k+.5+jitter)*stepLength);
         float visibility=sceneShadow(p,0.,1.,false);
-        float drift=noise(p.xz*.042+p.y*.024-TIME*.054*windData.xy);
+        float drift=noise(p.xz*.042+airUV.xy+p.y*.024-TIME*.054*windData.xy);
         float density=medium.x*exp(-clamp((p.y-medium.y)*medium.z,-1.4,7.))*(.74+.52*drift);
         float after=trans*exp(-density*speed*stepLength);
         integral+=(trans-after)*(sky+sun*visibility);
