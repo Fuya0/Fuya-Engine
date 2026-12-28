@@ -5,6 +5,7 @@
 #include "../tests/frontier_route.hpp"
 
 #include <windows.h>
+#include <imm.h>
 #include <windowsx.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -216,6 +217,10 @@ struct Window {
                              width, height, nullptr, nullptr, instance, this)) {
             throw std::runtime_error("Cannot create game window");
         }
+        // The native player only consumes key bindings. A composing IME
+        // otherwise replaces gameplay keydown events with VK_PROCESSKEY.
+        // This is scoped to this HWND; the default thread IME is untouched.
+        ImmAssociateContext(handle,nullptr);
     }
 };
 

@@ -418,7 +418,7 @@ void App::workspaceUI(){
     ui::SetCursorPos({vp->Size.x-548*scale,4*scale});
     ui::TextColored(s.running?aqua:azure,"%s",s.running?s.paused?"暂停":"运行":"编辑");
     ui::SameLine(0,18*scale);
-    ui::TextDisabled("%s%s     %s     Win64      /      FUYA   2.0.0",fps?std::format("{} FPS     ",fps).c_str():"",
+    ui::TextDisabled("%s%s     %s     Win64      /      FUYA   2.0.1",fps?std::format("{} FPS     ",fps).c_str():"",
         s.running?"120 Hz":s.project.space.adventure?"3D RPG":s.project.space.enabled?"3D":"2D",c.software()?"WARP":c.d3d12()?"D3D12":"D3D11");
     if(!s.exported.empty()){
         ui::SameLine(0,15*scale);ui::TextColored(aqua,"打开产物");

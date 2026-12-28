@@ -39,7 +39,7 @@ struct Lookbook {
         auto pressed=[&](int key){return win.pressed.at(size_t(key));};
         if(pressed('Q')||pressed(VK_LEFT))show(index-1);
         if(pressed('E')||pressed(VK_RIGHT))show(index+1);
-        for(int i=0;i<9&&i<int(scene->space.marks.size());++i)if(pressed('1'+i))show(i);
+        for(int i=0;i<9&&i<int(scene->space.marks.size());++i)if(pressed('1'+i)||pressed(VK_NUMPAD1+i))show(i);
         if(pressed('H'))hidden=!hidden;
         if(pressed(VK_HOME))show(index);
         auto& lens=view.camera;

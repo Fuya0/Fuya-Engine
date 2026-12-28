@@ -4,6 +4,20 @@ Lookbook lens;
 if(!lens.pick(project,game.world().sceneId)||lens.scene->space.marks.size()<5||
    !lens.view.virtualGeometry||!lens.view.virtualTextures||!lens.view.temporal)
     throw std::runtime_error("Open an exported Summit project with five bookmarks");
+if(options.album){
+    auto key=[&](int vk,int expected){
+        SendMessageW(window.handle,WM_KEYDOWN,vk,0);
+        SendMessageW(window.handle,WM_KEYUP,vk,0);
+        lens.input(window);
+        if(lens.index!=expected)throw std::runtime_error("Gallery key not handled");
+    };
+    if(auto ime=ImmGetContext(window.handle)){
+        ImmReleaseContext(window.handle,ime);
+        throw std::runtime_error("Player IME still active");
+    }
+    key('2',1);key('E',2);key(VK_NUMPAD5,4);key(VK_LEFT,3);key('1',0);
+    std::fprintf(stderr,"Keyboard OK: direct, next, numeric pad, arrow, return; IME detached.\n");
+}
 lens.hidden=true;
 canvas.profileGpu(true);
 fs::create_directories(".codex/qa");

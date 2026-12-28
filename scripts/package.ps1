@@ -1,7 +1,7 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-$bin=Join-Path $root '.codex\bin-2.0'
-$out=Join-Path $root '.codex\artifacts\2.0.0'
+$bin=Join-Path $root '.codex\bin-2.0.1'
+$out=Join-Path $root '.codex\artifacts\2.0.1'
 [void][IO.Directory]::CreateDirectory($out)
 & (Join-Path $PSScriptRoot 'build.ps1')
 & (Join-Path $PSScriptRoot 'smoke.ps1')

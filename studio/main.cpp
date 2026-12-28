@@ -1,5 +1,6 @@
 #include "editor.hpp"
 #include <windowsx.h>
+#include <imm.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -175,7 +176,8 @@ bool launch(App& a,const fs::path& file) {
     ShowWindow(a.window,SW_SHOWMAXIMIZED);UpdateWindow(a.window);
     auto before=Clock::now();
     fuya::FixedClock clock;
-    bool lastRun=false;
+    bool lastRun=false,gameKeys=false;
+    HIMC editorIme=nullptr;
     while(!a.quit) {
         MSG msg{};
         while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
@@ -200,10 +202,19 @@ bool launch(App& a,const fs::path& file) {
         if(live)clock.advance(a.slow?elapsed*.25:elapsed,[&](float){a.tick();});
         if(a.frameTime>.5){a.fps=int(a.frames/a.frameTime+.5);a.frameTime=0;a.frames=0;}
         a.paint();
+        // Leave IME composition available in property and script fields,
+        // even during play. Restore precisely the original window context.
+        bool capture=a.s.running&&!a.s.paused&&!ImGui::GetIO().WantTextInput;
+        if(capture!=gameKeys){
+            if(capture)editorIme=ImmAssociateContext(a.window,nullptr);
+            else ImmAssociateContext(a.window,editorIme);
+            gameKeys=capture;
+        }
         // Bound the background redraw rate. Never throttle a running game.
         if(!live&&GetForegroundWindow()!=a.window&&!ImGui::IsMouseDown(0))
             MsgWaitForMultipleObjects(0,nullptr,FALSE,130,QS_ALLINPUT);
     }
+    if(gameKeys)ImmAssociateContext(a.window,editorIme);
     a.stage.stop();a.shutdownUI();DestroyWindow(a.window);return true;
 }
 } // namespace studio

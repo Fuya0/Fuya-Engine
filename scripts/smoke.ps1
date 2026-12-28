@@ -1,7 +1,7 @@
 param([string]$Executable,[string[]]$Scenes=@('studio','temple','editor','river','sun','demo','sweep'))
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
-if(-not $Executable){$Executable=Join-Path $root '.codex\bin-2.0\FuyaEngine.exe'}
+if(-not $Executable){$Executable=Join-Path $root '.codex\bin-2.0.1\FuyaEngine.exe'}
 $exe=(Resolve-Path -LiteralPath $Executable).Path
 $dir=Join-Path $root '.codex\qa'
 [void][IO.Directory]::CreateDirectory($dir)
