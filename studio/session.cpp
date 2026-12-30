@@ -1,7 +1,9 @@
 #include "session.hpp"
+#include "fuya/prefab3d.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <fstream>
 #include <numbers>
 #include <set>
@@ -71,36 +73,192 @@ std::string blip() {
 }
 }
 
+// Logging is an observer. Detach the sink during delivery so nested
+// notifications cannot recurse, and quarantine a sink that throws.
+void Session::notifyLog(const std::wstring& line,bool error) noexcept {
+    if(!logSink)return;
+    auto sink=std::move(logSink);
+    logSink=nullptr;
+    try{sink(line,error);}catch(...){return;}
+    if(!logSink)logSink=std::move(sink);
+}
+
 bool Session::say(std::wstring s,bool error) {
     message=std::move(s);
     failed=error;
-    if(logSink)logSink(message,failed);
+    notifyLog(message,failed);
     return !error;
 }
-Snapshot Session::snapshot() const {
-    const auto& p=project;
-    return {p.title,p,selection,p.entry,p.scenes,p.prefabs};
+namespace {
+// Estimate the retained geometry and document payload, including both sides
+// of the cursor. GPU caches and immutable transient terrain pages are omitted.
+std::size_t historyBytes(const Snapshot& change){
+    std::size_t total=sizeof(Snapshot)+change.title.size()+change.label.size();
+    if(change.detached)total+=change.detached->data.capacity();
+    auto components=[&](const std::vector<Component>& list){
+        total+=list.capacity()*sizeof(Component);
+        for(const auto& b:list){
+            total+=b.script.size()+b.channel.size()+b.functions.capacity()*sizeof(LogicFunction)+b.hull.capacity()*sizeof(HullPoint);
+            auto account=[&](const LogicGraph& graph){
+                total+=graph.nodes.capacity()*sizeof(LogicNode);
+                for(const auto& node:graph.nodes)total+=node.text.size()+node.input.size();
+            };
+            account(b.logic);
+            for(const auto& fn:b.functions){total+=fn.name.size();account(fn.graph);}
+            for(const auto& param:b.params)total+=sizeof(param)+param.first.size()+4*sizeof(void*);
+        }
+    };
+    auto entities=[&](const auto& list){
+        total+=list.capacity()*sizeof(Entity);
+        for(auto& e:list){
+            total+=e.keys.capacity()*sizeof(Keyframe)+e.name.size()+e.text.size()+
+                e.image.size()+e.script.size()+e.sound.size()+e.shader.size();
+            components(e.behaviors);
+        }
+    };
+    auto scene=[&](const Scene& sc){
+        entities(sc.entities);
+        for(auto& q:sc.story.nodes)total+=sizeof(q)+q.text.size()+q.speaker.size();
+        for(auto& n:sc.graph.nodes)total+=sizeof(n)+n.text.size();
+        const auto& m=sc.space;
+        const auto& t=m.terrain;
+        total+=t.heights.capacity()*sizeof(float)+t.paint.capacity()+t.foliage.capacity()+t.mud.capacity()+t.patches.size()*64;
+        for(auto* list:{&m.objects,&m.prototypes}){
+            total+=list->capacity()*sizeof(Object3D);
+            for(auto& o:*list){
+                total+=o.name.size()+o.mesh.size()+o.clip.size()+o.brain.capacity()*sizeof(Branch3D);
+                components(o.behaviors);
+                for(auto& track:o.tracks)total+=sizeof(track)+track.layer.size()+
+                    track.keys.capacity()*sizeof(BlendKey)+track.events.capacity()*sizeof(PoseEvent);
+            }
+        }
+    };
+    scene(change.active);entities(change.prefabs);
+    total+=change.scenes.capacity()*sizeof(Scene);
+    for(auto& sc:change.scenes)scene(sc);
+    return total;
 }
-void Session::mark() {
-    past_.push_back(snapshot());
-    if(past_.size()>64) past_.pop_front();
-    future_.clear();
-    dirty=true;
+}
+Snapshot Session::snapshot(std::string label) const {
+    const auto& p=project;
+    if(label.empty()){
+        auto e=std::find_if(p.entities.begin(),p.entities.end(),[&](const Entity& t){return t.id==selection;});
+        label=e!=p.entities.end()?"编辑 "+e->name:"编辑 "+p.sceneName;
+    }
+    Snapshot change;
+    change.title=p.title;change.active=p;change.selection=selection;change.entry=p.entry;
+    change.scenes=p.scenes;change.prefabs=p.prefabs;change.width=p.width;change.height=p.height;
+    change.state=state_;change.label=std::move(label);
+    auto releaseCaches=[](Scene& sc){sc.space.scenery.reset();sc.space.pages.reset();};
+    releaseCaches(change.active);
+    for(auto& sc:change.scenes)releaseCaches(sc);
+    return change;
 }
 
-void Session::undo(bool redo) {
-    if(running) return;
-    auto& from=redo?future_:past_;
-    if(from.empty()) return;
-    (redo?past_:future_).push_back(snapshot());
-    auto& state=from.back();
-    static_cast<Scene&>(project)=std::move(state.active);
-    project.title=std::move(state.title);project.entry=state.entry;
-    project.scenes=std::move(state.scenes);project.prefabs=std::move(state.prefabs);
-    selection=state.selection;
-    from.pop_back();
-    dirty=true;
-    say(redo?L"已重做":L"已撤销");
+void Session::trimHistory(){
+    constexpr std::size_t budget=128u*1024u*1024u;
+    std::size_t retained=0;
+    for(auto* stack:{&past_,&future_})for(auto& change:*stack)retained+=change.bytes;
+    // Drop remote entries only. Keep one step even for an unusually large edit.
+    while(past_.size()+future_.size()>64||(retained>budget&&past_.size()+future_.size()>1)){
+        auto& stack=past_.size()>future_.size()?past_:future_;
+        retained-=stack.front().bytes;stack.pop_front();
+    }
+}
+
+void Session::trackAssetChanges(){
+    // Some tools deliberately keep generated files on undo. Their independent
+    // resource changes invalidate the old save point, even after a scene undo.
+    if(trackedAssets_!=assetRevision){
+        savedState_=~std::uint64_t{0};
+        trackedAssets_=assetRevision;
+    }
+}
+void Session::record(Snapshot change){
+    trackAssetChanges();
+    change.bytes=historyBytes(change);
+    past_.push_back(std::move(change));future_.clear();trimHistory();
+    state_=++revision_;dirty=true;
+}
+void Session::mark(std::string label){
+    if(!running)record(snapshot(std::move(label)));
+}
+std::string Session::undoLabel(std::size_t offset) const {
+    return offset<past_.size()?past_[past_.size()-1-offset].label:std::string{};
+}
+std::string Session::redoLabel(std::size_t offset) const {
+    return offset<future_.size()?future_[future_.size()-1-offset].label:std::string{};
+}
+void Session::undo(bool redo){jumpHistory(redo?1:-1);}
+
+bool Session::jumpHistory(int steps){
+    if(running||steps< -int(past_.size())||steps>int(future_.size()))return false;
+    if(!steps)return true;
+    auto& from=steps>0?future_:past_;
+    auto& to=steps>0?past_:future_;
+    const int count=std::abs(steps);
+    auto& assets=project.assets;
+    bool changedAssets=false;
+    // Preflight the whole jump so a later conflicting import cannot leave
+    // half of a requested undo sequence applied.
+    for(int i=0;i<count;++i)changedAssets|=!from[from.size()-1-i].assetName.empty();
+    if(changedAssets){
+        std::map<std::string,std::size_t> sizes;
+        std::size_t bytes=0;
+        for(auto& a:assets){sizes[a.name]=a.data.size();bytes+=a.data.size();}
+        for(int i=0;i<count;++i){
+            const auto& change=from[from.size()-1-i];
+            if(change.assetName.empty())continue;
+            auto it=sizes.find(change.assetName);
+            if(change.detached){
+                if(it!=sizes.end())return say(L"存在同名资源，无法恢复 "+wide(change.assetName),true);
+                sizes[change.assetName]=change.detached->data.size();bytes+=change.detached->data.size();
+                if(sizes.size()>4096||bytes>512u*1024u*1024u)return say(L"恢复后将超出资源上限",true);
+            }else{
+                if(it==sizes.end())return say(L"资源已更改，无法还原 "+wide(change.assetName),true);
+                bytes-=it->second;sizes.erase(it);
+            }
+        }
+    }
+    trackAssetChanges();
+    for(int n=0;n<count;++n){
+        auto& change=from.back();
+        if(change.detached){
+            auto index=std::min(change.assetIndex,assets.size());
+            assets.insert(assets.begin()+index,std::move(*change.detached));
+            change.detached.reset();
+        }else if(!change.assetName.empty()){
+            auto it=std::find_if(assets.begin(),assets.end(),[&](const Asset& a){return a.name==change.assetName;});
+            change.assetIndex=std::size_t(it-assets.begin());
+            change.detached.emplace(std::move(*it));assets.erase(it);
+        }
+        std::swap(static_cast<Scene&>(project),change.active);
+        std::swap(project.entry,change.entry);std::swap(project.title,change.title);
+        std::swap(project.width,change.width);std::swap(project.height,change.height);
+        std::swap(project.scenes,change.scenes);std::swap(project.prefabs,change.prefabs);
+        std::swap(selection,change.selection);std::swap(state_,change.state);
+        change.active.space.pages.reset();change.active.space.scenery.reset();
+        for(auto& sc:change.scenes){sc.space.pages.reset();sc.space.scenery.reset();}
+        change.bytes=historyBytes(change);
+        to.push_back(std::move(change));from.pop_back();
+    }
+    if(changedAssets){
+        trackedAssets_=++assetRevision;
+        // Script files remain independent of the scene history. Existing
+        // watches keep their stamps, restored scripts get checked on next poll.
+        for(auto& a:assets)if(a.kind==Kind::Lua)stamps_.try_emplace(a.name);
+    }
+    ++revision_;dirty=state_!=savedState_;
+    std::wstring result=steps>0?L"已重做  ":L"已撤销  ";
+    result+=count==1?wide(to.back().label):std::to_wstring(count)+L" 步";
+    trimHistory();
+    return say(std::move(result));
+}
+
+void Session::markRecovered(){
+    past_.clear();future_.clear();
+    state_=++revision_;dirty=true;trackedAssets_=++assetRevision;
+    exported.clear();readStamps();
 }
 namespace {
 std::set<int> subtree(const std::vector<Entity>& nodes,int root) {
@@ -135,7 +293,7 @@ bool Session::reparent(int child,int parent) {
         return say(L"世界对象和屏幕 UI 不能互为父子",true);
     const auto family=subtree(project.entities,child);
     if(family.empty()||family.contains(parent))return say(L"不能将对象挂到自身或其后代",true);
-    mark();
+    mark(parent?"设置父对象":"移至根层级");
     current->parent=parent;
     return say(wide(current->name)+(owner?L"  →  "+wide(owner->name):L" 已移至场景根节点"));
 }
@@ -168,7 +326,7 @@ void Session::transform(int id,float x,float y,float w,float h,float angle) {
 }
 void Session::create(Shape shape) {
     if(running) return;
-    mark();
+    mark("添加"+utf8(kindName(shape)));
     Entity e;
     e.shape=shape;e.id=nextId();e.name=utf8(kindName(shape)+L" "+std::to_wstring(e.id));
     e.x=project.width*.5f;e.y=project.height*.5f;
@@ -181,7 +339,7 @@ void Session::create(Shape shape) {
     if(shape==Shape::Button){e.ui=true;e.text="开始游戏";e.color=0x78f3db;e.w=206;e.h=56;}
     selection=e.id;
     project.entities.push_back(std::move(e));
-    say(L"已添加"+kindName(shape)+L"  ·  可在检查器中修改变换与组件");
+    say(L"已添加"+kindName(shape));
 }
 void Session::duplicate() {
     const auto* source=selected();
@@ -209,17 +367,21 @@ void Session::duplicate() {
     }
     const auto dx=std::clamp(source->x+24,0.f,float(project.width))-source->x;
     const auto dy=std::clamp(source->y+24,0.f,float(project.height))-source->y;
-    mark();
-    const auto count=list.size();
-    list.reserve(count+family.size());
-    for(std::size_t i=0;i<count;++i)if(family.contains(list[i].id)){
-        Entity copy=list[i];
+    std::vector<Entity> staged;
+    staged.reserve(family.size());
+    for(auto& item:list)if(family.contains(item.id)){
+        auto& copy=staged.emplace_back(item);
         copy.id=copies.at(copy.id);
         if(family.contains(copy.parent))copy.parent=copies.at(copy.parent);
+        prefab3d::remapTargets(copy,copies,true);
         copy.name+=" "+std::to_string(copy.id);
-        copy.x+=dx;copy.y+=dy;
-        list.push_back(std::move(copy));
+        if(!prefab3d::rebaseEntity(copy,copy.x+dx,copy.y+dy,copy.angle)){
+            say(L"复制后关节锚点超出范围",true);return;
+        }
     }
+    mark("复制 "+source->name);
+    list.reserve(list.size()+staged.size());
+    for(auto& copy:staged)list.push_back(std::move(copy));
     selection=copies.at(selection);
     say(L"已复制 "+std::to_wstring(family.size())+L" 个对象");
 }
@@ -232,15 +394,18 @@ void Session::order(int d) {
     auto& list=project.entities;
     if(running||!selected()) return;
     int i=int(selected()-list.data());
-    if(i+d>=0&&i+d<int(list.size())) {mark();std::swap(list[i],list[i+d]);}
+    if(i+d>=0&&i+d<int(list.size())) {mark(d<0?"上移对象":"下移对象");std::swap(list[i],list[i+d]);}
 }
 void Session::remove() {
     if(running||!selected())return;
     const auto parent=selected()->parent;
     const auto family=subtree(project.entities,selection);
     if(family.empty()){say(L"层级关系无效",true);return;}
-    mark();
+    mark("删除 "+selected()->name);
     std::erase_if(project.entities,[&](auto& e){return family.contains(e.id);});
+    std::map<int,int> removed;
+    for(int id:family)removed.emplace(id,INT_MAX);
+    for(auto& object:project.entities)prefab3d::remapTargets(object,removed,true);
     selection=parent?parent:project.entities.empty()?0:project.entities.back().id;
     say(L"已移除 "+std::to_wstring(family.size())+L" 个对象，可按 Ctrl+Z 撤销");
 }
@@ -249,10 +414,11 @@ void Session::bind(std::string_view name) {
     const auto a=project.asset(name);
     if(!a) return;
     if(a->kind==Kind::Mesh){say(L"在 3D 场景中添加或拖入模型",true);return;}
-    if(!selected()&&a->kind==Kind::Image) create(Shape::Sprite);
+    const bool created=!selected()&&a->kind==Kind::Image;
+    if(created)create(Shape::Sprite);
     auto e=selected();
     if(!e){say(L"先选择一个场景对象，再绑定资源",true);return;}
-    mark();
+    if(!created)mark("绑定资源 "+a->name);
     if(a->kind==Kind::Image){e->ui=screenSpace(*e);e->image=a->name;e->shape=Shape::Sprite;e->color=0xffffff;}
     if(a->kind==Kind::Audio) e->sound=a->name;
     if(a->kind==Kind::Lua) e->script=a->name;
@@ -262,10 +428,12 @@ bool Session::removeResource(std::size_t i) {
     if(running || i>=project.assets.size()) return false;
     const auto name=project.assets[i].name;
     auto uses=[&](const auto& list){return std::any_of(list.begin(),list.end(),[&](const Entity& e){
-        return e.script==name||e.image==name||e.sound==name;});};
+        return e.script==name||e.image==name||e.sound==name||usesComponentAsset(e.behaviors,name);});};
     auto linked=[&](const Scene& scene){
         const auto& terrain=scene.space.terrain;
         if(terrain.grass==name||terrain.rock==name||scene.space.frontier.canopy==name)return true;
+        for(auto* list:{&scene.space.objects,&scene.space.prototypes})for(auto& o:*list)
+            if(usesComponentAsset(o.behaviors,name))return true;
         for(auto* list:{&scene.space.objects,&scene.space.prototypes})for(auto& o:*list)for(auto& track:o.tracks)for(auto& event:track.events)
             if(event.sound==name)return true;
         for(auto* list:{&scene.space.objects,&scene.space.prototypes})for(auto& o:*list)
@@ -277,24 +445,30 @@ bool Session::removeResource(std::size_t i) {
     if(linked(project)||uses(project.prefabs)||std::any_of(project.scenes.begin(),project.scenes.end(),
        linked))
         return say(L"此资源在场景或预制体中仍有引用，请先解除绑定",true);
+    auto change=snapshot("移除资源 "+name);
+    change.assetName=name;change.assetIndex=i;
+    change.detached.emplace(std::move(project.assets[i]));
     project.assets.erase(project.assets.begin()+i);
-    // Restoring old objects must never resurrect a dangling asset reference.
-    past_.clear();future_.clear();++assetRevision;dirty=true;
-    readStamps();
+    record(std::move(change));
+    trackedAssets_=++assetRevision;
     return say(L"已从项目移除，磁盘文件保留");
 }
 bool Session::addResource(const fs::path& src) {
     if(running) return say(L"停止试玩后再导入资源",true);
     std::string err;
     if(!importAsset(project,src,err)) return say(wide(err),true);
-    dirty=true; ++assetRevision;
-    return say(L"已导入 "+src.filename().wstring()+L"，在资源浏览器中点击右键可绑定资源");
+    auto change=snapshot("导入资源 "+project.assets.back().name);
+    change.assetName=project.assets.back().name;change.assetIndex=project.assets.size()-1;
+    record(std::move(change));
+    trackedAssets_=++assetRevision;
+    return say(L"已导入 "+src.filename().wstring());
 }
 void Session::initDocument(const fs::path& file) {
     document=file;past_.clear();future_.clear();
     dirty=running=paused=false;
     selection=project.entities.empty()?0:project.entities[0].id;
-    reloads=0; exported.clear();++assetRevision;
+    reloads=0; exported.clear();trackedAssets_=++assetRevision;
+    savedState_=state_=++revision_;
     readStamps();
 }
 void Session::readStamps() {
@@ -306,7 +480,8 @@ bool Session::save() {
     std::string err;
     if(!saveProject(project,document,err)) return say(L"保存失败  "+wide(err),true);
     readStamps();
-    dirty=false;return say(L"已保存  "+document.wstring());
+    trackedAssets_=assetRevision;savedState_=state_;
+    dirty=false;return say(L"已保存  "+document.filename().wstring());
 }
 bool Session::open(const fs::path& file) {
     std::string err;Project p;
@@ -326,7 +501,53 @@ bool Session::fresh(const fs::path& file,bool makeSample) {
     if(!saveProject(fresh.project,file,err)) return say(wide(err),true);
     project=std::move(fresh.project);
     initDocument(file);
-    return say(makeSample?L"按 F5 试玩，用方向键收集星核，避开红色刺球":L"从场景树添加第一个对象开始创作");
+    return say(L"已创建项目  "+file.stem().wstring());
+}
+
+bool Session::attachBehavior(int objectId,const std::string& script){
+    auto& m=project.space;
+    auto* target=m.find(objectId);
+    auto* asset=project.asset(script);
+    if(running||!m.enabled||m.adventure||!target||!asset||asset->kind!=Kind::Lua)
+        return say(L"请选择普通 3D 场景中的对象和 Lua 脚本",true);
+    if(target->behaviors.size()>=16)return say(L"每个对象最多挂载 16 个脚本组件",true);
+    mark("添加脚本组件 "+script);
+    m.scripted=true;
+    target->behaviors.push_back({script,true,{}});
+    return say(L"已挂载 "+wide(script)+L"  ·  自由脚本模式");
+}
+
+bool Session::newBehavior(int objectId){
+    auto& m=project.space;
+    auto* target=m.find(objectId);
+    if(running||!m.enabled||m.adventure||!target)return say(L"请先选择普通 3D 场景中的对象",true);
+    if(target->behaviors.size()>=16)return say(L"每个对象最多挂载 16 个脚本组件",true);
+    std::string key="rotate.lua";
+    for(int i=2;project.asset(key)||fs::exists(document.parent_path()/"assets"/key);++i)
+        key="rotate"+std::to_string(i)+".lua";
+    constexpr auto source=R"lua(-- 在检查器中为每个实例单独设置 speed，单位为度 / 秒。
+function update(self, dt)
+    local obj = get3d(self.id)
+    if not obj then return end
+    local angle = (obj.ry + param("speed", 50) * dt) % 360
+    set3d(self.id, { ry = angle })
+end
+)lua";
+    auto change=snapshot("新建脚本组件 "+key);
+    change.assetName=key;change.assetIndex=project.assets.size();
+    const bool previous=m.scripted;
+    m.scripted=true;
+    target->behaviors.push_back({key,true,{{"speed",50.0}}});
+    project.assets.push_back({key,Kind::Lua,source});
+    std::string error;
+    if(!saveProject(project,document,error)){
+        project.assets.pop_back();target->behaviors.pop_back();m.scripted=previous;
+        return say(L"保存失败  "+wide(error),true);
+    }
+    record(std::move(change));
+    trackedAssets_=++assetRevision;readStamps();
+    savedState_=state_;dirty=false;
+    return say(L"已创建并挂载 "+wide(key)+L"  ·  自由脚本模式");
 }
 
 bool Session::newScript() {
@@ -353,13 +574,20 @@ function update(self, dt)
     self.text = "已探索 " .. data.visits .. " 个分区"
 end
 )lua";
+    auto change=snapshot("新建脚本 "+key);
+    change.assetName=key;change.assetIndex=project.assets.size();
     project.assets.push_back({key,Kind::Lua,project.space.adventure?diary:rotation});
     auto previous=selected()->script;
     selected()->script=key;
-    if(!save()){
-        selected()->script=previous;project.assets.pop_back();return false;
+    std::string error;
+    if(!saveProject(project,document,error)){
+        selected()->script=previous;project.assets.pop_back();
+        return say(L"保存失败  "+wide(error),true);
     }
-    ++assetRevision;return true;
+    record(std::move(change));
+    trackedAssets_=++assetRevision;readStamps();
+    savedState_=state_;dirty=false;
+    return say(L"已创建并绑定脚本  "+wide(key));
 }
 
 bool Session::editScript(std::string name,std::string code,bool external) {
@@ -384,7 +612,7 @@ bool Session::editScript(std::string name,std::string code,bool external) {
         return say(L"写入失败，已恢复上一版",true);
     }
     stamps_[name]=stamp(path);
-    ++reloads;
+    ++reloads;++revision_;
     if(running)relayConsole();
     return say((running?L"已热更新  ":L"已保存  ")+wide(name)+L"  ·  "+std::to_wstring(reloads));
 }
@@ -420,21 +648,26 @@ bool Session::play(bool fromCurrent) {
     std::string error;
     if(!game.start(project,error,fromCurrent)) return say(wide(error),true);
     game.saveFolder(document.empty()?fs::path{}:document.parent_path()/".codex"/"saves"/document.stem());
+    game.debugLogic();
+    driveEdit={};comparison.reset();
     running=true;paused=false;
     consoleTicks_=consoleLines_=0;
     relayConsole();
-    return say(L"试玩中  ·  回车确认    方向键 / WASD 移动    R 重来    Esc 停止    Lua 热更新");
+    const auto* start=project.scene(game.world().sceneId);
+    return say(L"开始运行  "+wide(start?start->sceneName:project.sceneName));
 }
 void Session::stop() {
+    game.stop();
+    driveEdit={};comparison.reset();
     running=paused=false;
-    say(L"已停止试玩，回到编辑状态");
+    say(L"已停止运行");
 }
 void Session::relayConsole() {
     if(!logSink)return;
     for(const auto& event:game.world().console){
         if(consoleLines_>=64){
             if(consoleLines_==64){
-                logSink(L"[警告] 运行输出过于频繁，已暂时省略后续消息",false);
+                notifyLog(L"[警告] 运行输出过于频繁，已暂时省略后续消息",false);
                 ++consoleLines_;
             }
             break;
@@ -442,13 +675,111 @@ void Session::relayConsole() {
         ++consoleLines_;
         auto line=wide(event.text);
         if(line.empty())line=L"无法显示非 UTF-8 消息";
-        if(line.starts_with(L"[Graph] "))logSink(line,false);
-        else logSink((event.warning?L"[警告] [Lua] ":L"[Lua] ")+line,false);
+        if(line.starts_with(L"[Graph] "))notifyLog(line,false);
+        else notifyLog((event.warning?L"[警告] [Lua] ":L"[Lua] ")+line,false);
     }
 }
+namespace {
+template<class Object>
+auto* poweredVehicle(Object& car){
+    using Ptr=decltype(&car.behaviors.front());
+    for(auto& component:car.behaviors)
+        if(component.kind==ComponentKind::Vehicle&&component.enabled&&component.value("drivetrain"))return &component;
+    return Ptr{};
+}
+bool copyTuning(Object3D& target,const Object3D& source){
+    auto* dst=poweredVehicle(target);
+    const auto* src=poweredVehicle(source);
+    if(!dst||!src)return false;
+    for(auto key:driveParameters)dst->params[key.key]=src->value(key.key,key.fallback);
+    return true;
+}
+}
+
+bool Session::commitDrive(int id){
+    const auto& world=game.world();
+    if(!running||driveEdit.owner||world.sceneId!=project.sceneId||game.history().pending>=0)return false;
+    auto* dst=project.space.find(id);
+    const auto* src=world.space.find(id);
+    if(!dst||!src)return false;
+    Object3D tuned=*dst;
+    if(!copyTuning(tuned,*src))return false;
+    if(tuned.behaviors==dst->behaviors)return say(L"参数与工程一致");
+    record(snapshot("保留试驾调校"));
+    dst->behaviors=std::move(tuned.behaviors);
+    return say(L"已写回车辆参数，停止后可撤销");
+}
+
+bool Session::compareDrive(int id){
+    if(!running||driveEdit.owner||game.world().sceneId!=project.sceneId)return false;
+    auto run=std::make_unique<DriveComparison>();
+    run->controls=game.driveInputs();
+    if(run->controls.empty())return say(L"请从场景起点重新试驾，使用完整的无脚本记录",true);
+    run->owner=id;run->scene=project.sceneId;
+    // Compare the current tuning on identical initial terrain and driver inputs.
+    // Neither trial owns a save folder or advances the editor world.
+    auto setup=project;
+    auto* dst=setup.space.find(id);
+    const auto* src=game.world().space.find(id);
+    if(!src||!dst||!copyTuning(*dst,*src))return false;
+    auto* vehicle=poweredVehicle(*dst);
+    for(int lane=0;lane<2;++lane){
+        vehicle->params["diffLock"]=lane;
+        auto& trial=run->trials[lane];
+        trial=std::make_unique<Game>();
+        std::string error;
+        if(!trial->start(setup,error,true))return say(wide(error),true);
+        run->values[lane].origin=run->values[lane].last=dst->pos;
+    }
+    comparison=std::move(run);
+    return true;
+}
+
+void Session::advanceComparison(){
+    if(!comparison||!comparison->trials[0])return;
+    auto& run=*comparison;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(4);
+    do{
+        Pad sample=run.controls[run.frame];
+        sample.toggleLock=false;
+        if(sample.adjustment.owner==run.owner&&(sample.adjustment.field>=0||sample.adjustment.value<=1))
+            sample.adjustment={};
+        for(int lane=0;lane<2;++lane){
+            auto& trial=*run.trials[lane];
+            trial.tick(1.f/120,sample);
+            const auto& world=trial.world();
+            auto* car=world.space.find(run.owner);
+            if(!trial.error().empty()||world.sceneId!=run.scene||world.phase!=Phase::Playing||
+               !car||!car->visible||!car->drive.initialized||car->drive.locked!=bool(lane)){
+                comparison.reset();
+                say(L"场景结束、车辆丢失或逻辑修改了差速锁，已取消对照",true);
+                return;
+            }
+            auto& m=run.values[lane];
+            auto range=[&](V3 p){return std::hypot(p.x-car->pos.x,p.z-car->pos.z);};
+            m.distance+=range(m.last);m.displacement=range(m.origin);m.last=car->pos;
+            for(auto& wheel:car->wheels)if(wheel.support){
+                m.slip+=std::abs(wheel.longitudinalSlip);++m.contacts;
+            }
+            m.damage=std::max({car->drive.engine,car->drive.suspension,car->drive.steering});
+            if(run.frame+1==run.controls.size()){
+                for(float rut:world.space.terrain.rut)m.rut=std::max(m.rut,rut);
+                m.slip/=float(std::max(1,m.contacts));
+            }
+        }
+        if(++run.frame==run.controls.size()){
+            for(auto& trial:run.trials)trial.reset();
+            return;
+        }
+    }while(std::chrono::steady_clock::now()<deadline);
+}
+
 bool Session::step(const Pad& input) {
     if(!running || paused) return false;
-    game.tick(1.f/120,input);
+    Pad sample=input;
+    if(driveEdit.owner){sample.adjustment=driveEdit;driveEdit={};}
+    game.tick(1.f/120,sample);
+    if(game.logicPaused())paused=true;
     relayConsole();
     if(++consoleTicks_==120)consoleTicks_=consoleLines_=0;
     if(!game.error().empty()&&!failed) say(wide(game.error()),true);
@@ -493,7 +824,7 @@ std::vector<const Scene*> Session::orderedScenes() const {
 bool Session::selectScene(int id) {
     if(running||!project.activate(id)) return false;
     selection=0;
-    return say(L"正在编辑  "+wide(project.sceneName)+L"    F6 从当前场景试玩    F5 从入口开始");
+    return say(L"正在编辑  "+wide(project.sceneName));
 }
 
 bool Session::addScene(std::string name,bool copy) {
@@ -504,9 +835,13 @@ bool Session::addScene(std::string name,bool copy) {
         if(scene->sceneId>=id && scene->sceneId<2147483646) id=scene->sceneId+1;
     }
     if(project.scene(id)) {id=1;while(project.scene(id))++id;}
-    mark();
+    mark((copy?"复制场景 ":"新建场景 ")+name);
     Scene fresh;
     fresh.space.enabled=project.space.enabled;
+    if(project.space.scripted){
+        fresh.space.scripted=true;fresh.hud=false;fresh.goal=0;
+        fresh.space.camera={{0,.5f,0},-25,22,6.4f,48,false};
+    }
     if(project.space.adventure){
         fresh.space.adventure=true;fresh.space.camera={{0,.52f,0},0,15,5.15f,56,true};
         fresh.space.speed=5.5f;fresh.space.jump=8.25f;fresh.hud=true;
@@ -520,13 +855,30 @@ bool Session::addScene(std::string name,bool copy) {
 bool Session::removeScene() {
     if(running||project.scenes.empty()) return say(L"至少保留一个场景",true);
     const int id=project.sceneId;
-    const auto refers=[&](const auto& list){return std::any_of(list.begin(),list.end(),[&](auto& e){return e.target==id;});};
+    auto jumps=[&](const LogicGraph& graph){
+        return std::any_of(graph.nodes.begin(),graph.nodes.end(),[&](const auto& node){
+            return node.op==LogicOp::SwitchScene&&double(node.value)==id;
+        });
+    };
+    auto buttonTargets=[&](const std::vector<Entity>& list){
+        return std::any_of(list.begin(),list.end(),[&](const Entity& e){return e.target==id;});
+    };
+    auto refers=[&](const auto& list){
+        for(const auto& item:list){
+            for(const auto& component:item.behaviors){
+                if(jumps(component.logic))return true;
+                for(const auto& fn:component.functions)if(jumps(fn.graph))return true;
+            }
+        }
+        return false;
+    };
     if(project.entry==id) return say(L"请先将其他场景设为入口",true);
-    if(refers(project.prefabs))return say(L"预制体还引用了此场景，请先修改跳转",true);
+    if(buttonTargets(project.prefabs)||refers(project.prefabs))return say(L"预制体还引用了此场景，请先修改跳转",true);
     for(auto& scene:project.scenes)
-        if(scene.onWin==id||scene.onLose==id||refers(scene.entities))
+        if(scene.onWin==id||scene.onLose==id||buttonTargets(scene.entities)||refers(scene.entities)||
+           refers(scene.space.objects)||refers(scene.space.prototypes))
             return say(L"请先移除「"+wide(scene.sceneName)+L"」中的场景跳转",true);
-    mark();
+    mark("移除场景 "+project.sceneName);
     project.activate(project.entry);
     std::erase_if(project.scenes,[&](auto& sc){return sc.sceneId==id;});
     selection=0;
@@ -540,12 +892,13 @@ bool Session::makePrefab(std::string name) {
     int id=1;
     for(auto& v:lib) if(v.name==name) return say(L"预制体名称已存在",true);
     while(std::any_of(lib.begin(),lib.end(),[&](auto& v){return v.id==id;}))++id;
-    mark();
+    mark("创建预制体 "+name);
     Entity model=*source;
     model.id=id;model.prefab=0;model.parent=0;model.name=std::move(name);
+    prefab3d::remapTargets(model,{{source->id,id}});
     lib.push_back(std::move(model));
     source->prefab=id;
-    return say(L"已创建预制体，双击资源卡片可在任意场景放置实例");
+    return say(L"已创建预制体");
 }
 bool Session::placePrefab(int id) {
     if(running) return false;
@@ -554,13 +907,15 @@ bool Session::placePrefab(int id) {
            [](auto& e){return e.rigid!=Rigid::Off;})>=256)return say(L"刚体已达上限",true);
         if(v.launcher&&std::any_of(project.entities.begin(),project.entities.end(),
            [](auto& obj){return obj.launcher;}))return say(L"已存在弹射器",true);
-        mark();
         Entity item=v;item.id=nextId();item.prefab=id;item.parent=0;
+        prefab3d::remapTargets(item,{{id,item.id}});
         item.name+=" "+std::to_string(item.id);
-        item.x=project.width*.5f;item.y=project.height*.5f;
+        if(!prefab3d::rebaseEntity(item,project.width*.5f,project.height*.5f,item.angle))
+            return say(L"放置后关节锚点超出范围",true);
+        mark("放置预制体 "+v.name);
         selection=item.id;
         project.entities.push_back(std::move(item));
-        return say(L"已放置实例，可以单独移动或改名");
+        return say(L"已放置预制体实例");
     }
     return say(L"未找到预制体",true);
 }
@@ -590,26 +945,34 @@ bool Session::syncPrefab(bool revert) {
                 if(!hierarchyOrder(test,edges).empty())return say(L"同步会使父子对象跨越屏幕和世界空间",true);
             }
         }
-        mark();
-        auto apply=[&](Entity& to) {
-            if(to.prefab!=v.id)return;
-            Entity next=v;
-            next.prefab=to.prefab;next.name=to.name;next.id=to.id;next.parent=to.parent;
-            next.x=to.x;next.y=to.y;next.angle=to.angle;next.visible=to.visible;
-            to=std::move(next);
+        Entity definition=model;
+        definition.name=v.name;definition.id=v.id;definition.prefab=0;definition.parent=0;
+        if(!revert)prefab3d::remapTargets(definition,{{source->id,v.id}});
+        std::vector<std::pair<Entity*,Entity>> changes;
+        auto stage=[&](Scene& scene){
+            for(auto& to:scene.entities){
+                if(to.prefab!=v.id||(revert && &to!=source))continue;
+                auto& next=changes.emplace_back(&to,definition).second;
+                next.prefab=to.prefab;next.name=to.name;next.id=to.id;next.parent=to.parent;
+                prefab3d::remapTargets(next,{{v.id,to.id}});
+                if(!prefab3d::rebaseEntity(next,to.x,to.y,to.angle))return false;
+                next.visible=to.visible;
+            }
+            return true;
         };
-        if(revert){apply(*source);return say(L"已还原当前实例的组件");}
-        auto next=*source;next.name=v.name;next.id=v.id;next.prefab=0;next.parent=0;v=std::move(next);
-        for(auto& e:project.entities) apply(e);
-        for(auto& scene:project.scenes) for(auto& e:scene.entities)apply(e);
-        return say(L"已同步至全部场景，保留实例的位置、朝向、可见性和名称");
+        if(!stage(project)||!std::all_of(project.scenes.begin(),project.scenes.end(),stage))
+            return say(L"同步后关节锚点超出范围",true);
+        mark(revert?"还原实例":"同步预制体");
+        if(!revert)v=std::move(definition);
+        for(auto& [to,next]:changes)*to=std::move(next);
+        return say(revert?L"已还原当前实例的组件":L"已同步至全部场景，保留实例的位置、朝向、可见性和名称");
     }
     return say(L"预制体不存在",true);
 }
 bool Session::removePrefab(int id) {
     auto& lib=project.prefabs;
     if(running||std::none_of(lib.begin(),lib.end(),[&](auto& v){return v.id==id;}))return false;
-    mark();
+    mark("移除预制体");
     std::erase_if(lib,[&](auto& v){return v.id==id;});
     for(auto& e:project.entities) if(e.prefab==id)e.prefab=0;
     for(auto& scene:project.scenes) for(auto& e:scene.entities) if(e.prefab==id)e.prefab=0;
@@ -626,12 +989,12 @@ bool Session::keyframe(Keyframe value,bool erase,bool record) {
     auto it=std::find_if(keys.begin(),keys.end(),[&](auto& k){return std::abs(k.t-value.t)<.0001f;});
     if(erase&&it==keys.end())return say(L"请先在时间轴上选中一个关键帧",true);
     if(!erase&&it==keys.end()&&keys.size()>=64)return say(L"每个轨道最多 64 个关键帧",true);
-    if(record)mark();
+    if(record)mark(erase?"删除关键帧":"写入关键帧");
     if(erase)keys.erase(it);
     else if(it!=keys.end()){value.t=it->t;*it=value;}
     else keys.insert(std::lower_bound(keys.begin(),keys.end(),value.t,
         [](auto& k,float t){return k.t<t;}),value);
-    return say(erase?L"已删除当前帧":L"已写入关键帧，拖动时间轴可预览");
+    return say(erase?L"已删除当前帧":L"已写入关键帧");
 }
 
 // A normal, editable project. The runtime has no knowledge of the story,
@@ -732,6 +1095,6 @@ bool Session::adventure(const fs::path& file) {
     std::error_code ec;fs::create_directories(file.parent_path(),ec);
     if(ec||!saveProject(p,file,err))return say(L"示例保存失败  "+wide(err),true);
     project=std::move(p);initDocument(file);selection=0;
-    return say(L"F5 从菜单试玩   ·   F6 直接进入当前场景   ·   可在资源浏览器中查看预制体和脚本");
+    return say(L"已创建项目  "+file.stem().wstring());
 }
 } // namespace studio

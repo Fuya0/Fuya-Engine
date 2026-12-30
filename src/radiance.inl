@@ -69,7 +69,7 @@ R"sh(
 float4 fluxPS(Depth p):SV_TARGET {
     float3 base=p.diffuse;
     [branch] if(flags&1){
-        float4 map=albedoTex.SampleLevel(tile,p.uv*repeatUV,0);
+        float4 map=albedoTex.Sample(tile,p.uv*repeatUV);
         clip(map.a-alphaCutoff);base*=map.rgb;
     }
     float3 n=p.face*rsqrt(max(dot(p.face,p.face),.0000001));
@@ -87,7 +87,7 @@ float4 probePS(SkyVertex v):SV_TARGET {
     [branch] if(any(abs(q.xy)>.72)&&i+1<splits.w){++i;q=mul(float4(p,1),atlasVP[i]).xyz;}
     float3 sum=0;
     float blocked=0.;
-    const int taps=16;
+    int taps=splits.w==1.?8:16;
     float2 dir=float2(1,0);
     [loop] for(int j=0;j<taps;++j){
         float r=(j+.5)/taps;
@@ -108,7 +108,7 @@ float4 probePS(SkyVertex v):SV_TARGET {
         sum+=flux.rgb*(attenuation*area*nl/(r2+.82));
         blocked+=saturate(incidence.y*1.63+.18)*attenuation;
     }
-    float3 energy=palette(float3(1,.85,.64),float3(1,.42,.19),float3(.092,.163,.39));
+    float3 energy=palette(float3(1,.85,.64),float3(1,.645,.372),float3(.092,.163,.39));
     float4 initial=float4(min(1.8,sum*(1.64/taps)*energy*sunLight.w),saturate(1.-blocked*(1.8/taps)));
     [branch] if(rayConfig.x>0)initial=gatherHits(int2(cell),p,initial);
     return initial;
@@ -142,7 +142,7 @@ float4 volumePS(SkyVertex v):SV_TARGET {
     float stepLength=reach/fogGrid.z;
     float cosine=dot(ray/speed,SUN),g=medium.w;
     float phase=(1.-g*g)*pow(max(.04,1.+g*g-2.*g*cosine),-1.5);
-    float3 tint=palette(float3(1,.838,.596),float3(1.,.415,.156),float3(.119,.237,.493));
+    float3 tint=palette(float3(1,.838,.596),float3(1.,.66,.397),float3(.119,.237,.493));
     float3 sky=haze()*.48;
     // Surfaces already receive long-range atmospheric scattering.
     // Only the local, shadowed aerosol layer goes into this integral.

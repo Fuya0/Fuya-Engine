@@ -1,0 +1,108 @@
+name: Fuya checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 17 * * 2,5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuya-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Enforce module contracts and run portable tests
+        run: |
+          cmake -S . -B .codex/linux -DFUYA_DESKTOP=OFF -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build .codex/linux --parallel 2
+          ctest --test-dir .codex/linux --no-tests=error --output-on-failure --output-junit core.xml
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: portable-reports
+          path: |
+            .codex/linux/core.xml
+            .codex/linux/.codex/qa/modules/*.csv
+          include-hidden-files: true
+          retention-days: 14
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [headless, desktop, asan]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compile runtime and verify compatibility, physics and stability
+        if: matrix.profile == 'headless'
+        run: ./scripts/build.ps1 -Headless
+      - name: Build both hosts and run noninteractive editor regressions
+        if: matrix.profile == 'desktop'
+        run: |
+          ./scripts/build.ps1 -PlayerOnly
+          ./scripts/build.ps1 -SkipTests
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $ctest = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/ctest.exe'
+          & $ctest --test-dir .codex/build -C Release -R '^(session|extensions|crash_diagnostics)$' --output-on-failure --no-tests=error --output-junit desktop.xml
+          if ($LASTEXITCODE) { throw 'Editor tests failed' }
+          [xml]$j = Get-Content .codex/build/desktop.xml -Raw
+          if ([int]$j.testsuite.tests -ne 3 -or [int]$j.testsuite.skipped -ne 0) { throw 'Missing editor checks' }
+      - name: Check native memory safety
+        if: matrix.profile == 'asan'
+        run: ./scripts/build.ps1 -MemoryCheck
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: windows-${{ matrix.profile }}-reports
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .codex/acceptance/headless.xml
+            .codex/build/desktop.xml
+            .codex/build*/.codex/qa/modules/*.csv
+            .codex/build-headless/.codex/qa/physics/metrics.csv
+            .codex/build-headless/.codex/qa/stability/stability.csv
+            .codex/phase37/memory/*/asan.xml
+            .codex/phase37/memory/*/results.json
+
+  sustained:
+    needs: [portable, windows]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 175
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run the two-hour mixed workload
+        shell: pwsh
+        run: ./scripts/build.ps1 -Headless -StabilitySeconds 7200
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: long-run-reports
+          include-hidden-files: true
+          retention-days: 14
+          path: |
+            .codex/stability/*/results.json
+            .codex/stability/*/stability.csv
+            .codex/stability/*/cycles.csv
+            .codex/stability/*/error.log

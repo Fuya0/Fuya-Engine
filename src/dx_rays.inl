@@ -1,3 +1,98 @@
+// Native graphics/compute PSOs are initialized once per owning pass.
+// Persist the driver's opaque blob with all pointer-bearing fields replaced
+// by their contents. Neither an address nor struct padding enters the key.
+struct PipelineCache {
+    UINT hits{},misses{},writes{},rejected{};
+private:
+    using Tag=shaderDisk::Digest;
+    static void adapter(Tag& tag,ID3D12Device* d){
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter1> card;
+        DXGI_ADAPTER_DESC1 info{};
+        auto luid=d->GetAdapterLuid();
+        if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))||
+           FAILED(factory->EnumAdapterByLuid(luid,IID_PPV_ARGS(&card)))||FAILED(card->GetDesc1(&info))){
+            tag.valid=false;return;
+        }
+        tag.fields(info.VendorId,info.DeviceId,info.SubSysId,info.Revision,info.Flags);
+        LARGE_INTEGER driver{};
+        if(SUCCEEDED(card->CheckInterfaceSupport(__uuidof(IDXGIDevice),&driver))&&driver.QuadPart)
+            tag.fields(driver.QuadPart);
+        else // WARP and some display drivers supply no version. Limit reuse to this adapter session.
+            tag.fields(luid.LowPart,luid.HighPart);
+    }
+    static void descriptor(Tag& tag,const D3D12_COMPUTE_PIPELINE_STATE_DESC& p){
+        tag.text("Fuya compute v1");
+        tag.block(p.CS.pShaderBytecode,p.CS.BytecodeLength);
+    }
+    static void descriptor(Tag& tag,const D3D12_GRAPHICS_PIPELINE_STATE_DESC& p){
+        tag.text("Fuya graphics v1");
+        for(auto& s:{p.VS,p.PS,p.DS,p.HS,p.GS})tag.block(s.pShaderBytecode,s.BytecodeLength);
+        auto& output=p.StreamOutput;
+        tag.fields(output.NumEntries,output.RasterizedStream);
+        for(UINT i=0;i<output.NumEntries;++i){
+            auto& e=output.pSODeclaration[i];
+            tag.fields(e.Stream,e.SemanticIndex,e.StartComponent,e.ComponentCount,e.OutputSlot,e.SemanticName!=nullptr);
+            if(e.SemanticName)tag.text(e.SemanticName);
+        }
+        tag.block(output.pBufferStrides,output.NumStrides*sizeof(UINT));
+        tag.fields(p.BlendState.AlphaToCoverageEnable,p.BlendState.IndependentBlendEnable);
+        for(auto& rt:p.BlendState.RenderTarget)
+            tag.fields(rt.BlendEnable,rt.LogicOpEnable,rt.SrcBlend,rt.DestBlend,rt.BlendOp,
+                       rt.SrcBlendAlpha,rt.DestBlendAlpha,rt.BlendOpAlpha,rt.LogicOp,rt.RenderTargetWriteMask);
+        auto& r=p.RasterizerState;
+        tag.fields(r.FillMode,r.CullMode,r.FrontCounterClockwise,r.DepthBias,r.DepthBiasClamp,r.SlopeScaledDepthBias,
+                   r.DepthClipEnable,r.MultisampleEnable,r.AntialiasedLineEnable,r.ForcedSampleCount,r.ConservativeRaster);
+        auto& z=p.DepthStencilState;
+        tag.fields(z.DepthEnable,z.DepthWriteMask,z.DepthFunc,z.StencilEnable,z.StencilReadMask,z.StencilWriteMask);
+        for(auto& face:{z.FrontFace,z.BackFace})
+            tag.fields(face.StencilFailOp,face.StencilDepthFailOp,face.StencilPassOp,face.StencilFunc);
+        tag.fields(p.InputLayout.NumElements);
+        for(UINT i=0;i<p.InputLayout.NumElements;++i){
+            auto& e=p.InputLayout.pInputElementDescs[i];
+            tag.text(e.SemanticName);
+            tag.fields(e.SemanticIndex,e.Format,e.InputSlot,e.AlignedByteOffset,e.InputSlotClass,e.InstanceDataStepRate);
+        }
+        tag.fields(p.SampleMask,p.IBStripCutValue,p.PrimitiveTopologyType,p.NumRenderTargets,p.RTVFormats,
+                   p.DSVFormat,p.SampleDesc.Count,p.SampleDesc.Quality);
+    }
+    template<class Desc,class Create>
+    ComPtr<ID3D12PipelineState> load(ID3D12Device* d,Desc p,ID3DBlob* root,Create create){
+        Tag tag;
+        adapter(tag,d);
+        if(root)tag.block(root->GetBufferPointer(),root->GetBufferSize());
+        else tag.valid=false;
+        tag.fields(p.NodeMask,p.Flags);
+        descriptor(tag,p);
+        shaderDisk::Entry disk(tag,true);
+        ComPtr<ID3D12PipelineState> state;
+        if(auto hit=disk.read()){
+            p.CachedPSO={hit->GetBufferPointer(),hit->GetBufferSize()};
+            HRESULT hr=create(p,state);
+            if(SUCCEEDED(hr)){++hits;return state;}
+            if(deviceLost(hr))throw GraphicsError("Load cached D3D12 pipeline",hr);
+            state.Reset();++rejected;
+        }else if(disk.invalid)++rejected;
+        ++misses;
+        p.CachedPSO={};
+        check(create(p,state),"Create D3D12 pipeline");
+        ComPtr<ID3DBlob> bytes;
+        if(!disk.path.empty()&&SUCCEEDED(state->GetCachedBlob(&bytes))&&disk.write(bytes.Get()))++writes;
+        return state;
+    }
+public:
+    ComPtr<ID3D12PipelineState> graphics(ID3D12Device* d,const D3D12_GRAPHICS_PIPELINE_STATE_DESC& p,ID3DBlob* root){
+        return load(d,p,root,[d](auto& desc,auto& state){
+            return d->CreateGraphicsPipelineState(&desc,IID_PPV_ARGS(&state));
+        });
+    }
+    ComPtr<ID3D12PipelineState> compute(ID3D12Device* d,const D3D12_COMPUTE_PIPELINE_STATE_DESC& p,ID3DBlob* root){
+        return load(d,p,root,[d](auto& desc,auto& state){
+            return d->CreateComputePipelineState(&desc,IID_PPV_ARGS(&state));
+        });
+    }
+};
+
 // D3D12 first-hit pass. One slot per in-flight back buffer and per viewport.
 // D3D11On12 samples the resulting texture on the very same direct queue.
 // No per-frame readback, cross-adapter transfer or CPU wait between passes.
@@ -122,7 +217,7 @@ struct NativeRays {
         identifiers.reserve(device.Get(),records.size(),D3D12_RESOURCE_STATE_GENERIC_READ);
         identifiers.upload(records.data(),records.size());
     }
-    void init(ID3D12Device* d,bool hardware){
+    void init(ID3D12Device* d,bool hardware,PipelineCache& cache){
         attempted=true;
         check(d->QueryInterface(IID_PPV_ARGS(&device)),"Get D3D12 ray interface");
         D3D12_DESCRIPTOR_RANGE output{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0,0,0};
@@ -147,7 +242,7 @@ struct NativeRays {
         D3D12_COMPUTE_PIPELINE_STATE_DESC config{};
         config.pRootSignature=root.Get();
         config.CS={fuyaCompute,sizeof(fuyaCompute)};
-        check(d->CreateComputePipelineState(&config,IID_PPV_ARGS(&compute)),"Create D3D12 BVH kernel");
+        compute=cache.compute(d,config,bytes.Get());
     }
     void accelerate(ID3D12GraphicsCommandList4* cmd,Slot& slot,UINT vertices){
         D3D12_RAYTRACING_GEOMETRY_DESC mesh{};

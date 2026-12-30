@@ -133,8 +133,8 @@ void App::chooseAction(int list) {
     };
     const auto sep=[&](){AppendMenuW(menu,MF_SEPARATOR,0,nullptr);};
     if(list==0) {
-        item(L"新建空白项目\tCtrl+N",Op::New);item(L"打开项目\tCtrl+O",Op::Open);
-        item(L"保存\tCtrl+S",Op::Save);item(L"项目目录",Op::Folder);sep();
+        item(L"新建空白 2D 项目\tCtrl+N",Op::New);item(L"打开项目\tCtrl+O",Op::Open);
+        item(L"保存\tCtrl+S",Op::Save);item(L"打开项目目录",Op::Folder);sep();
         item(L"新建弹射示例",Op::Reactor);
         item(L"新建多场景示例",Op::Example);item(L"新建单场景示例",Op::Classic);sep();
         item(L"导出 EXE\tCtrl+B",Op::Export);
@@ -161,12 +161,15 @@ void App::instrument(Op op,int n) {
     if(op==Op::OneFrame) {
         if(!s.running)play(false);
         if(!s.running)return;
+        if(s.game.logicPaused()){
+            s.game.resumeLogic(true);s.paused=false;tick();return;
+        }
         s.paused=false;tick();s.paused=true;
-        s.say(L"已单步推进 1/120 秒    F10 继续单步，P 恢复");return;
+        s.say(L"已前进 1 步（1/120 秒）");return;
     }
     if(s.running)return;
     if(op==Op::Inspector){inspectorPage=n;return;}
-    if(op==Op::Tool){tool=n;stopPreview();return;}
+    if(op==Op::Tool){sculpt=false;tool=n;stopPreview();return;}
     if(op==Op::Center){
         viewZoom=1;pan={};
         if(n&&e){viewZoom=1.65f;const auto b=surface();pan={(p.width/2.f-e->x)*b.w/p.width,(p.height/2.f-e->y)*b.h/p.height};}

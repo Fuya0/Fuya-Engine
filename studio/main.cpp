@@ -1,5 +1,6 @@
 #include "editor.hpp"
 #include <windowsx.h>
+#include "fuya/windows_diagnostics.hpp"
 #include <imm.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -30,8 +31,10 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
         case WM_GETMINMAXINFO:
             reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize={1040,680};return 0;
         case WM_CLOSE:
-            if(a->canLeave())a->quit=true;
+            if(a->canLeave()){a->finishProtection(true);a->quit=true;}
             return 0;
+        case WM_QUERYENDSESSION:
+            a->protect(true);return TRUE;
         case WM_KILLFOCUS:
             a->clearPointer();a->drag=false;a->panning=false;a->focusLost=true;return 0;
         case WM_DPICHANGED:{
@@ -48,13 +51,18 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
             }
             DragFinish(drop);
             if(a->s.running){a->s.say(L"请停止试玩后导入文件",true);return 0;}
-            for(auto& file:files) {
-                if(_wcsicmp(file.extension().c_str(),L".fuya")==0) {
-                    if(files.size()==1&&a->canLeave()&&a->s.open(file))a->defaults();
-                } else if(a->s.addResource(file)) {
-                    a->assetIndex=int(a->s.project.assets.size())-1;a->revealPanel(Resources);
-                }
-            }
+            if(count>256){a->s.say(L"一次最多拖入 256 个文件，请分批导入",true);return 0;}
+            const auto doc=std::find_if(files.begin(),files.end(),[](const auto& file){
+                return _wcsicmp(file.extension().c_str(),L".fuya")==0;
+            });
+            if(doc!=files.end()){
+                if(files.size()==1)a->openProject(*doc);
+                else if(a->hub.visible)a->hub.error="请单独拖入一个项目文件";
+                else a->s.say(L"请将工程与素材分开拖入",true);
+            }else if(!a->hub.visible){
+                a->revealPanel(Resources);
+                importProjectFiles(*a,files);
+            }else a->hub.error="请先打开项目，再拖入素材";
             return 0;
         }
         case WM_ERASEBKGND:return 1;
@@ -81,7 +89,7 @@ void App::syncDevice(){
 }
 void App::shutdownUI() {
     if(!uiReady)return;
-    if(!automated)saveLayout(workspace/"layout.ini");
+    if(!automated&&!hub.visible)saveLayout(workspace/"layout.ini");
     s.logSink=nullptr;
     uiReady=false;
     ImGui::DestroyPlatformWindows();
@@ -97,7 +105,7 @@ void App::paint(const fs::path& shot) {
     c.resize(rect.right,rect.bottom);
     if(!c.begin({.05f,.056f,.07f,1}))return;
     syncDevice();
-    refresh();
+    if(!hub.visible)refresh();
     if(layoutTask){
         if(layoutTask==1)saveLayout(workspace/"custom.ini");
         else if(!loadLayout(workspace/"custom.ini"))s.say(L"尚未保存自定义布局",true);
@@ -108,8 +116,8 @@ void App::paint(const fs::path& shot) {
     ImGui_ImplWin32_NewFrame();
     if(automated)io.DeltaTime=1/60.f;
     ImGui::NewFrame();
-    shortcuts();
-    workspaceUI();
+    if(hub.visible)hubView();
+    else{shortcuts();workspaceUI();}
     ImGui::Render();
     auto* data=ImGui::GetDrawData();
     current.triangles=data->TotalIdxCount/3;
@@ -124,10 +132,13 @@ void App::paint(const fs::path& shot) {
     c.end(!automated);
     ++frames;
     if(io.WantSaveIniSettings){
-        if(!automated)saveLayout(workspace/"layout.ini");
+        if(!automated&&!hub.visible)saveLayout(workspace/"layout.ini");
         io.WantSaveIniSettings=false;
     }
-    sample();
+    if(!hub.visible){
+        sample();
+        if(!ImGui::IsAnyItemActive()||protection.job.valid())protect();
+    }
 }
 
 bool launch(App& a,const fs::path& file) {
@@ -142,7 +153,7 @@ bool launch(App& a,const fs::path& file) {
         a.automated?LONG(H):std::min<LONG>(1040,desktop.bottom-desktop.top-86)};
     AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
     const int width=r.right-r.left,height=r.bottom-r.top;
-    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine 2.0    /    Studio",WS_OVERLAPPEDWINDOW,
+    a.window=CreateWindowW(wc.lpszClassName,L"Fuya Engine " FUYA_VERSION,WS_OVERLAPPEDWINDOW,
         (desktop.right+desktop.left-width)/2,(desktop.top+desktop.bottom-height)/2,width,height,
         nullptr,nullptr,wc.hInstance,&a);
     if(!a.window)throw std::runtime_error("Cannot create editor window");
@@ -152,27 +163,31 @@ bool launch(App& a,const fs::path& file) {
     a.c.open(a.window,r.right,r.bottom);
     a.workspace=a.home/L".codex"/L"workspace";
     if(a.automated)a.workspace=fs::current_path()/".codex"/"qa"/("workspace-"+std::to_string(GetTickCount64()));
+    if(a.beginnerTest){
+        auto root=fs::current_path()/".codex"/"qa"/"first";
+        fs::create_directories(root);
+        auto run=root/"run.txt";
+        uint64_t id{};
+        if(a.testPhase==1){
+            id=GetTickCount64();
+            std::ofstream(run,std::ios::trunc)<<id;
+        }else if(!(std::ifstream(run)>>id))throw std::runtime_error("No interrupted project to resume");
+        auto folder=root/std::to_string(id);
+        a.workspace=folder/"workspace";a.projects=folder/"projects";
+    }
     fs::create_directories(a.workspace);
     a.initUI();
     if(a.automated) {
-        a.smoke(fs::current_path()/".codex"/"qa");
+        if(!a.composeFile.empty())a.composeProject(a.composeFile);
+        else if(a.galleryTest)a.smokeGallery(fs::current_path()/".codex"/"qa"/"gallery");
+        else if(a.beginnerTest)a.smokeBeginner(fs::current_path()/".codex"/"qa"/"first");
+        else a.smoke(fs::current_path()/".codex"/"qa");
         a.shutdownUI();DestroyWindow(a.window);return true;
     }
     DragAcceptFiles(a.window,TRUE);
     fs::create_directories(a.projects);
-    auto doc=file.empty()?a.projects/L"岩冠之境"/L"岩冠之境.fuya":file;
-    const bool loaded=file.empty()&&!fs::exists(doc)?a.s.ruins(doc,false,true,false,false,false,false,false,false,true):a.s.open(doc);
-    if(!loaded) {
-        MessageBoxW(a.window,a.s.message.c_str(),L"项目打开失败",MB_ICONWARNING);
-        auto scratch=a.projects/(L"空白项目-"+std::to_wstring(GetTickCount64()))/L"空白项目.fuya";
-        if(!a.s.fresh(scratch))return false;
-    }
-    if(file.empty()&&loaded&&!a.s.project.space.enabled)a.s.selectScene(a.s.project.entry);
-    a.defaults();
-    if(file.empty()&&loaded&&!a.s.project.space.marks.empty()){
-        a.recallView(0);a.select3D(0);
-    }
-    a.s.say(L"拖动标签可停靠面板    ·    F5 运行    ·    Ctrl+K 搜索命令");
+    a.showHub();
+    if(!file.empty())a.openProject(file);
     ShowWindow(a.window,SW_SHOWMAXIMIZED);UpdateWindow(a.window);
     auto before=Clock::now();
     fuya::FixedClock clock;
@@ -187,13 +202,14 @@ bool launch(App& a,const fs::path& file) {
         }
         if(a.quit)break;
         if(IsIconic(a.window)){
+            if(!a.hub.visible)a.protect();
             MsgWaitForMultipleObjects(0,nullptr,FALSE,100,QS_ALLINPUT);before=Clock::now();continue;
         }
         auto now=Clock::now();
         const double elapsed=std::chrono::duration<double>(now-before).count();before=now;
         a.current.frame=float(elapsed*1000);
         a.watchTime+=elapsed;a.frameTime+=elapsed;
-        if(a.watchTime>.32){a.watchTime=0;a.refreshTools();}
+        if(a.watchTime>.32){a.watchTime=0;if(!a.hub.visible)a.refreshTools();}
         const bool live=a.s.running&&!a.s.paused;
         if(live!=lastRun){clock.reset();lastRun=live;}
         if(a.preview&&!live&&a.s.selected())
@@ -211,15 +227,91 @@ bool launch(App& a,const fs::path& file) {
             gameKeys=capture;
         }
         // Bound the background redraw rate. Never throttle a running game.
-        if(!live&&GetForegroundWindow()!=a.window&&!ImGui::IsMouseDown(0))
+        if(a.hub.visible)MsgWaitForMultipleObjects(0,nullptr,FALSE,25,QS_ALLINPUT);
+        else if(!live&&GetForegroundWindow()!=a.window&&!ImGui::IsMouseDown(0))
             MsgWaitForMultipleObjects(0,nullptr,FALSE,130,QS_ALLINPUT);
     }
     if(gameKeys)ImmAssociateContext(a.window,editorIme);
     a.stage.stop();a.shutdownUI();DestroyWindow(a.window);return true;
 }
+
+// The CLI uses the same new-project, asset, validation and package paths as
+// the editor. A layout script is executed once and its objects become normal,
+// editable scene data. Only attached behaviors run in the shipped player.
+static int projectCommand(App& app,int count,wchar_t** args){
+    using namespace fuya::studio;
+    const std::wstring_view verb=args[1];
+    if(count<3)throw std::runtime_error("expected a .fuya document");
+    auto file=fs::absolute(args[2]);
+    if(verb==L"--new-free"){
+        if(count!=3||fs::exists(file))throw std::runtime_error("expected a new project file");
+        fs::create_directories(file.parent_path());
+        if(!app.s.skyway(file,true,true))throw std::runtime_error(utf8(app.s.message));
+        return 0;
+    }
+    Project p;std::string why;
+    if(!loadProject(p,file,why))throw std::runtime_error(why);
+    if(verb==L"--export-project"){
+        if(count!=3)throw std::runtime_error("expected one project document");
+        Game probe;
+        auto target=file.parent_path()/L"Build"/(file.stem().wstring()+L".exe");
+        if(!probe.start(p,why)||!exportGame(p,app.home/L"FuyaPlayer.exe",target,why))
+            throw std::runtime_error(why);
+        return 0;
+    }
+    if(count<4||!importAsset(p,fs::absolute(args[3]),why))
+        throw std::runtime_error(why.empty()?"expected an asset":why);
+    if(verb!=L"--import-asset"){
+        if(!p.space.scripted||p.assets.back().kind!=Kind::Lua)
+            throw std::runtime_error("expected a scripted 3D project and Lua source");
+        const bool layout=verb==L"--import-scene";
+        if(layout&&(!p.space.objects.empty()||!p.entities.empty()||count!=4))
+            throw std::runtime_error("import into an empty scene before adding components");
+        int host{};
+        if(count>4&&std::wstring_view(args[4])!=L"-"){
+            auto name=utf8(args[4]);
+            for(auto& o:p.space.objects)if(o.name==name){
+                if(host)throw std::runtime_error("ambiguous object name");
+                host=o.id;
+            }
+            if(!host)throw std::runtime_error("missing component owner");
+        }else{
+            host=1;
+            while(p.space.find(host))++host;
+            Object3D control;
+            control.id=host;control.name=utf8(fs::path(args[3]).stem().wstring());
+            control.visible=false;p.space.objects.push_back(std::move(control));
+        }
+        Behavior3D behavior;
+        behavior.script=p.assets.back().name;
+        for(int i=5;i<count;++i){
+            auto opt=utf8(args[i]);
+            auto split=opt.find('=');
+            if(split==std::string::npos)throw std::runtime_error("expected name=value");
+            size_t used{};
+            double v=std::stod(opt.substr(split+1),&used);
+            if(split+1+used!=opt.size())throw std::runtime_error("invalid parameter");
+            behavior.params[opt.substr(0,split)]=v;
+        }
+        p.space.find(host)->behaviors.push_back(std::move(behavior));
+        Game g;
+        if(!g.start(p,why))throw std::runtime_error(why);
+        if(layout){
+            g.tick(1.f/120,{});
+            if(!g.error().empty())throw std::runtime_error(g.error());
+            p.space=g.world().space;
+            std::erase_if(p.space.objects,[host](auto& o){return o.id==host;});
+            p.space.post.enabled=true;
+            p.assets.pop_back();
+        }
+    }
+    if(!saveProject(p,file,why))throw std::runtime_error(why);
+    return 0;
+}
 } // namespace studio
 
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
+    fuya::diagnostics::install(fuya::diagnostics::Host::Editor);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     bool automated=false;
     int result=0;
@@ -229,18 +321,35 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         studio::App app;
         int count{};
         auto args=CommandLineToArgvW(GetCommandLineW(),&count);
-        std::filesystem::path file;
-        for(int i=1;args&&i<count;++i) {
-            if (std::wstring_view(args[i])==L"--smoke")automated=true;
-            else file=args[i];
-        }
-        LocalFree(args);
-        app.automated=automated;
         std::wstring name(32768,L'\0');
         name.resize(GetModuleFileNameW(nullptr,name.data(),DWORD(name.size())));
         app.home=std::filesystem::path(name).parent_path();
+        const std::wstring_view verb=args&&count>1?args[1]:L"";
+        if(verb==L"--new-free"||verb==L"--import-scene"||verb==L"--attach3d"||
+           verb==L"--import-asset"||verb==L"--export-project"){
+            automated=true;
+            try{result=studio::projectCommand(app,count,args);}
+            catch(...){LocalFree(args);throw;}
+            LocalFree(args);CoUninitialize();return result;
+        }
+        std::filesystem::path file;
+        for(int i=1;args&&i<count;++i) {
+            if(std::wstring_view(args[i])==L"--compose"&&i+1<count){
+                automated=true;app.composeFile=std::filesystem::absolute(args[++i]);
+            }else if (std::wstring_view(args[i])==L"--smoke")automated=true;
+            else if(std::wstring_view(args[i])==L"--gallery-create"){automated=true;app.galleryTest=true;}
+            else if(std::wstring_view(args[i])==L"--first-create"){automated=true;app.testPhase=1;}
+            else if(std::wstring_view(args[i])==L"--first-recover"){automated=true;app.testPhase=2;}
+            else file=args[i];
+        }
+        LocalFree(args);
+        app.automated=automated;app.beginnerTest=app.testPhase!=0;
         app.projects=app.home/L".codex"/L"projects";
-        if(!studio::launch(app,file))result=2;
+        try{if(!studio::launch(app,file))result=2;}
+        catch(...){
+            if(!automated&&app.uiReady){try{app.protect(true);}catch(...){}}
+            throw;
+        }
     } catch(const std::exception& error) {
         std::fprintf(stderr,"Studio: %s\n",error.what());
         if(automated)std::ofstream(".codex/qa/studio-error.txt")<<error.what();

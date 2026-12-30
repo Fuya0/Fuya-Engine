@@ -143,7 +143,7 @@ void trackEditor(App& a,Entity& e,float height){
     }
     if(keys&&ui::IsItemHovered()&&ui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
         a.s.keyframe(sample(e,cursor()));
-    if(keys)ui::SetItemTooltip("拖动标尺预览，双击添加帧，拖动菱形调整帧时刻，Shift 关闭吸附");
+    if(keys)ui::SetItemTooltip("双击添加关键帧，拖动菱形调整时间\n按住 Shift 关闭吸附");
     const float playhead=cursor();
     auto d=ui::GetWindowDrawList();
     d->PushClipRect(origin,{right,origin.y+height},true);
@@ -201,17 +201,20 @@ void keySettings(App& a,Entity& e){
     const bool exists=std::any_of(e.keys.begin(),e.keys.end(),[&](auto& x){return std::abs(k.t-x.t)<.0001f;});
     float w=avail();
     const bool separate=w<36*fs;
-    const float button=ui::GetFrameHeight()*2+ui::GetStyle().ItemSpacing.x*4+8*fs;
+    const float spacing=ui::GetStyle().ItemSpacing.x;
+    const float keyWidth=std::clamp((w-2*ui::GetFrameHeight()-3*spacing)*.5f,1.f,6.25f*fs);
+    const bool compact=keyWidth<ui::CalcTextSize("添加关键帧").x+2*ui::GetStyle().FramePadding.x;
+    const float button=ui::GetFrameHeight()*2+spacing*4+2*keyWidth;
     if(ui::ArrowButton("##prev",ImGuiDir_Left))jump(a,e,-1);
-    ui::SetItemTooltip("上一帧");ui::SameLine();
+    ui::SetItemTooltip("上一个关键帧");ui::SameLine();
     if(ui::ArrowButton("##next",ImGuiDir_Right))jump(a,e,1);
-    ui::SetItemTooltip("下一帧");ui::SameLine();
+    ui::SetItemTooltip("下一个关键帧");ui::SameLine();
     ui::BeginDisabled(exists||e.keys.size()>=64);
-    if(ui::Button("＋ 帧",{3.75f*fs,0})){a.preview=false;a.s.keyframe(k);}
-    ui::EndDisabled();ui::SetItemTooltip("添加当前帧");
+    if(ui::Button(compact?"添加":"添加关键帧",{keyWidth,0})){a.preview=false;a.s.keyframe(k);}
+    ui::EndDisabled();ui::SetItemTooltip("在当前位置添加关键帧");
     ui::SameLine();ui::BeginDisabled(!exists);
-    if(ui::Button("删帧",{3.75f*fs,0})){a.preview=false;a.s.keyframe(k,true);}
-    ui::EndDisabled();
+    if(ui::Button(compact?"删除":"删除关键帧",{keyWidth,0})){a.preview=false;a.s.keyframe(k,true);}
+    ui::EndDisabled();ui::SetItemTooltip("删除当前关键帧");
     const int rows=w<20*fs?2:4;
     float field=std::max(2.f,((separate?w:w-button)+4)/rows-ui::GetStyle().ItemSpacing.x);
     constexpr const char* fmt[]{"X   %.1f","Y   %.1f","%.1f °","%.2f ×"};
@@ -225,7 +228,7 @@ void keySettings(App& a,Entity& e){
             i==3?.05f:-limit,i==3?10:limit,fmt[i],ImGuiSliderFlags_AlwaysClamp);
         bool first=firstEdit();
         if(changed&&std::isfinite(*values[i])){a.preview=false;a.s.keyframe(k,false,first);}
-        ui::SetItemTooltip("%s，修改时写入当前帧",desc[i]);
+        ui::SetItemTooltip("%s，修改时写入关键帧",desc[i]);
         ui::PopID();
     }
 }
@@ -238,7 +241,7 @@ void App::sceneList(){
     ui::BeginDisabled(s.running);
     ui::AlignTextToFramePadding();
     ui::TextColored(muted,"场景   %02d",int(order.size()));ui::SameLine();
-    if(ui::Button("＋ 新建",{-1,0})){go(Op::AddScene);ui::EndDisabled();return;}
+    if(ui::Button("新建场景",{-1,0})){go(Op::AddScene);ui::EndDisabled();return;}
     int selected=0;
     bool settings=false;
     const float listHeight=std::max(fs*6.f,ui::GetContentRegionAvail().y-6.9f*ui::GetFrameHeightWithSpacing());
@@ -255,7 +258,7 @@ void App::sceneList(){
             if(ui::IsItemHovered()&&ui::IsMouseDoubleClicked(ImGuiMouseButton_Left)){
                 selected=sc->sceneId;settings=true;
             }
-            ui::SetItemTooltip("%s   /   双击查看关卡参数",sc->sceneName.c_str());
+            ui::SetItemTooltip("%s\n双击打开场景设置",sc->sceneName.c_str());
             if(ui::IsItemVisible()){
                 auto d=ui::GetWindowDrawList();
                 const float top=pos.y+.4f*fs;
@@ -285,14 +288,14 @@ void App::sceneList(){
     const auto w=slot(3);
     if(ui::Button("复制",{w,h}))go(Op::SceneCopy);
     ui::SameLine();
-    if(ui::Button("改名",{w,h}))go(Op::SceneRename);
+    if(ui::Button("重命名",{w,h}))go(Op::SceneRename);
     ui::SameLine();ui::BeginDisabled(project.scenes.empty()||project.entry==project.sceneId);
     if(ui::Button("删除",{-1,h}))go(Op::SceneRemove);
     ui::EndDisabled();
     ui::BeginDisabled(project.entry==project.sceneId);
-    if(ui::Button(project.entry==project.sceneId?"当前为游戏入口":"设为游戏入口",{-1,h}))go(Op::Entry);
+    if(ui::Button(project.entry==project.sceneId?"游戏入口场景":"设为游戏入口",{-1,h}))go(Op::Entry);
     ui::EndDisabled();
-    if(ui::Button("场景设置与摄像机",{-1,h})){go(Op::Select,0);revealPanel(Properties);}
+    if(ui::Button("场景设置",{-1,h})){go(Op::Select,0);revealPanel(Properties);}
     ui::SeparatorText("关卡跳转");
     sceneLink(*this,"胜利",project.onWin);
     sceneLink(*this,"失败",project.onLose);
@@ -304,7 +307,7 @@ void App::animation(){
     if(s.project.space.enabled||(s.running&&s.game.world().space.enabled)){
         rigPanel(*this);return;
     }
-    if(s.running){ui::TextColored(muted,"停止运行后可编辑动画，F5 返回场景");return;}
+    if(s.running){ui::TextColored(muted,"停止试玩后可编辑动画");return;}
     auto e=s.selected();
     const float fs=ui::GetFontSize();
     const float w=avail();
@@ -321,7 +324,7 @@ void App::animation(){
         ui::EndCombo();
     }
     if(!e){
-        ui::TextColored(muted,"选择场景中的对象，再指定动画轨道");
+        ui::TextColored(muted,"选择对象以编辑动画");
         ui::PopStyleVar();return;
     }
     ui::PushID(s.project.sceneId);ui::PushID(e->id);
@@ -330,10 +333,10 @@ void App::animation(){
     if(ui::Combo("##clip",&type,clips,6))go(Op::MotionType,type);
     if(e->motion==Motion::None){
         if(w>27*fs)ui::SameLine();
-        if(ui::Button("＋ 创建关键帧轨道"))go(Op::MotionType,int(Motion::Keys));
+        if(ui::Button("创建关键帧轨道"))go(Op::MotionType,int(Motion::Keys));
         if(e->motion==Motion::None){
             ui::Spacing();
-            ui::TextColored(muted,"可快速应用动画预设");
+            ui::SeparatorText("动画预设");
             for(int i=1;i<5;++i){
                 if(i!=1&&(w>20*fs||i%2==0))ui::SameLine();
                 if(ui::Button(clips[i],{4.5f*fs,2.f*fs}))go(Op::MotionType,i);
@@ -355,14 +358,15 @@ void App::animation(){
     if(w>37*fs||(w<23*fs&&w>20*fs))ui::SameLine();
     if(ui::Button(preview?"暂停":"预览",{fs*3.55f,0})){preview=!preview;record=false;}
     ui::SameLine();
-    if(ui::Button("复位",{fs*3.55f,0})){stopPreview();record=false;}
+    if(ui::Button("重置",{fs*3.55f,0})){stopPreview();record=false;}
+    ui::SetItemTooltip("停止预览并返回起点");
     ui::SameLine();
     if(keys){
         ui::PushStyleColor(ImGuiCol_Button,record?ImVec4(.65f,.21f,.23f,1):ImVec4(.29f,.18f,.23f,1));
         ui::PushStyleColor(ImGuiCol_Text,record?ImVec4(1,1,1,1):ImVec4(1,.63f,.63f,1));
         if(ui::Button(record?"录制中":"录制",{fs*4.6f,0})){record=!record;preview=false;}
         ui::PopStyleColor(2);
-        ui::SetItemTooltip("开启后拖动场景对象，将变换写入当前帧");
+        ui::SetItemTooltip("拖动场景对象，将变换写入关键帧");
         if(w>44*fs){ui::SameLine();ui::TextColored(muted,"%d / 64",int(e->keys.size()));}
     }else{
         record=false;

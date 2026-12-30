@@ -14,7 +14,7 @@ struct ColorSource {
         return x+32*(y+64-(4u<<(depth-level)));
     }
     // Average sRGB samples in linear space. Alpha values stay linear.
-    static std::vector<BYTE> reduce(const BYTE* src,UINT edge){
+    static std::vector<BYTE> reduce(const BYTE* src,UINT w,UINT h,bool mask){
         static const auto linear=[](){
             std::array<UINT,256> lut{};
             for(UINT i=0;i<256;++i){
@@ -31,27 +31,120 @@ struct ColorSource {
             }
             return lut;
         }();
-        std::vector<BYTE> out(size_t(edge)*edge);
-        for(UINT y=0;y<edge/2;++y){
-            auto* a=src+y*edge*8;
-            auto* b=a+edge*4;
-            BYTE* dst=out.data()+y*edge*2;
-            for(UINT x=0;x<edge/2;++x,a+=8,b+=8,dst+=4){
-                for(UINT k=0;k<3;++k)
-                    dst[k]=srgb[(linear[a[k]]+linear[a[k+4]]+linear[b[k]]+linear[b[k+4]]+2)/4];
-                dst[3]=BYTE((UINT(a[3])+a[7]+b[3]+b[7]+2)/4);
+        UINT width=std::max(1u,w/2),height=std::max(1u,h/2);
+        std::vector<BYTE> out(size_t(width)*height*4);
+        if((w>1&&(w&1))||(h>1&&(h&1))){
+            // For odd dimensions a 2x2 box misses the last row or column.
+            // Integrate its true footprint including fractional border pixels.
+            for(UINT y=0;y<height;++y)for(UINT x=0;x<width;++x){
+                UINT l=x*w,r=l+w,t=y*h,b=t+h;
+                double rgb[3]{},alpha=0;
+                for(UINT j=t/height;j<=(b-1)/height;++j){
+                    UINT dy=std::min(b,(j+1)*height)-std::max(t,j*height);
+                    for(UINT i=l/width;i<=(r-1)/width;++i){
+                        UINT dx=std::min(r,(i+1)*width)-std::max(l,i*width);
+                        auto* tap=src+(size_t(j)*w+i)*4;
+                        double weight=double(dx)*dy*tap[3];
+                        for(UINT k=0;k<3;++k)rgb[k]+=weight*linear[tap[k]];
+                        alpha+=weight;
+                    }
+                }
+                auto* dst=out.data()+(size_t(y)*width+x)*4;
+                if(alpha>0)for(UINT k=0;k<3;++k)dst[k]=srgb[UINT(rgb[k]/alpha+.5)];
+                dst[3]=BYTE(alpha/(double(w)*h)+.5);
+            }
+            return out;
+        }
+        for(UINT y=0;y<height;++y){
+            // A 1xN map is valid. Repeat the short dimension into both taps.
+            auto* a=src+size_t(y)*w*8;
+            auto* b=h==1?a:a+w*4;
+            BYTE* dst=out.data()+size_t(y)*width*4;
+            for(UINT x=0;x<width;++x,dst+=4){
+                UINT i=x*8,j=w==1?i:i+4;
+                UINT sum=UINT(a[i+3])+a[j+3]+b[i+3]+b[j+3];
+                // Weight by opacity before filtering to keep dark/white atlas
+                // gutters out of the silhouette. Store straight RGB for glTF.
+                if(mask&&sum){
+                    for(UINT k=0;k<3;++k)
+                        dst[k]=srgb[(linear[a[i+k]]*a[i+3]+linear[a[j+k]]*a[j+3]+
+                                     linear[b[i+k]]*b[i+3]+linear[b[j+k]]*b[j+3]+sum/2)/sum];
+                }else{
+                    for(UINT k=0;k<3;++k)
+                        dst[k]=srgb[(linear[a[i+k]]+linear[a[j+k]]+linear[b[i+k]]+linear[b[j+k]]+2)/4];
+                }
+                dst[3]=BYTE((sum+2)/4);
             }
         }
         return out;
     }
-    void create(ID3D11Device* device,UINT number,const BYTE* pixels,UINT edge,std::vector<BYTE>& tail){
+    struct Coverage {
+        UINT threshold{};
+        double area{};
+        Coverage(const BYTE* p,UINT w,UINT h,float cutoff){
+            if(cutoff<=0||cutoff>1)return;
+            threshold=UINT(std::ceil(cutoff*255.f));
+            size_t count=size_t(w)*h,covered=0;
+            for(size_t i=0;i<count;++i)covered+=p[i*4+3]>=threshold;
+            area=double(covered)/double(count);
+        }
+        // Find the threshold nearest to the authored opaque fraction using
+        // one histogram. Exact matches can be impossible on the last mips.
+        void preserve(std::vector<BYTE>& pixels) const{
+            if(!threshold||area<=0||area>=1)return;
+            size_t count=pixels.size()/4;
+            std::array<UINT,256> hist{};
+            for(size_t i=3;i<pixels.size();i+=4)++hist[pixels[i]];
+            double desired=area*double(count),best=double(count)+1.;
+            UINT covered=0,cut=threshold;
+            for(UINT i=255;i>0;--i){
+                covered+=hist[i];
+                double err=std::abs(double(covered)-desired);
+                if(err<best||(err==best&&std::abs(int(i)-int(threshold))<std::abs(int(cut)-int(threshold)))){
+                    cut=i;best=err;
+                }
+            }
+            if(cut==threshold)return;
+            // Bound corrections on sparse mips. Never fill a transparent
+            // texel or erase solid coverage when scaling a hard mask.
+            float scale=std::clamp((float(threshold)-.5f)/(float(cut)-.5f),.68f,1.85f);
+            std::array<BYTE,256> map{};
+            for(UINT i=1;i<255;++i)map[i]=BYTE(std::min(255.f,float(i)*scale+.5f));
+            map[255]=255;
+            for(size_t i=3;i<pixels.size();i+=4)pixels[i]=map[pixels[i]];
+        }
+    };
+    static void maskMips(ID3D11DeviceContext* dc,ID3D11Texture2D* tex,const BYTE* pixels,UINT w,UINT h,float cutoff){
+        Coverage coverage(pixels,w,h,cutoff);
+        std::vector<BYTE> mip;
+        UINT level=0;
+        while(w>1||h>1){
+            // Filter the uncorrected chain so adjustments never compound.
+            auto next=reduce(level?mip.data():pixels,w,h,true);
+            if(level){
+                coverage.preserve(mip);
+                dc->UpdateSubresource(tex,level,nullptr,mip.data(),w*4,0);
+            }
+            w=std::max(1u,w/2);h=std::max(1u,h/2);
+            ++level;mip=std::move(next);
+        }
+        if(level){
+            coverage.preserve(mip);
+            dc->UpdateSubresource(tex,level,nullptr,mip.data(),w*4,0);
+        }
+    }
+    void create(ID3D11Device* device,UINT number,const BYTE* pixels,UINT edge,std::vector<BYTE>& tail,float cutoff=0){
         id=number;
         data[0].assign(pixels,pixels+edge*edge*4);
+        Coverage coverage(pixels,edge,edge,cutoff);
         while(edge>256){
-            auto mip=reduce(data[levels].data(),edge);
+            auto mip=reduce(data[levels].data(),edge,edge,coverage.threshold!=0);
+            if(levels)coverage.preserve(data[levels]);
             ++levels;edge/=2;
-            if(edge==256)tail=std::move(mip);
-            else data[levels]=std::move(mip);
+            if(edge==256){
+                coverage.preserve(mip);
+                tail=std::move(mip);
+            }else data[levels]=std::move(mip);
         }
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=32;desc.Height=64;desc.Format=DXGI_FORMAT_R32_UINT;
@@ -92,7 +185,11 @@ struct ColorCache {
         ++serial;resident=uploads=misses=bytes=0;enabled=use;
         std::erase_if(views,[](const auto& node){return node.second.expired();});
         std::erase_if(sources,[](const auto& node){return node.second.expired();});
-        if(!enabled&&atlas&&sources.empty())*this={};
+        // Release feedback and atlas storage after the last virtual image
+        // retires, even if the new scene keeps the feature enabled.
+        if(atlas&&sources.empty()){
+            *this={};enabled=use;serial=1;
+        }
     }
     void add(ID3D11ShaderResourceView* srv,const std::shared_ptr<ColorSource>& data){
         views[srv]=data;sources[data->id]=data;

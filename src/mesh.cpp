@@ -1,4 +1,7 @@
 #include "fuya/gltf.hpp"
+#include <ufbx.h>
+#include <memory>
+#include <stdexcept>
 #include <charconv>
 #include <array>
 #include <algorithm>
@@ -32,7 +35,118 @@ bool reference(std::string_view word,int n,int& result){
     return result>=0&&result<n;
 }
 struct Corner {int pos{-1},tex{-1},normal{-1};};
+// Existing OBJ assets use independent unit extents for compatibility. Imported
+// assemblies need one common scale so their original proportions survive.
+constexpr std::string_view fbxHeader="# Fuya FBX static\n";
+constexpr std::size_t objLimit=32U*1024*1024;
+
+class StaticObj {
+    std::string out{fbxHeader};
+    std::size_t positions{},textures{},normals{},triangles{};
+    std::vector<uint32_t> indices;
+    void checkSize() const {
+        if(out.size()>objLimit)throw std::runtime_error("FBX 转换后的 OBJ 超过 32 MiB，请精简网格");
+    }
+    void scalar(ufbx_real x) {
+        if(!std::isfinite(x)||std::abs(x)>1.e6)
+            throw std::runtime_error("FBX 顶点、UV 或法线数值无效");
+        char buf[48];
+        const auto end=std::to_chars(buf,buf+sizeof(buf),static_cast<float>(x));
+        out.append(buf,end.ptr);
+    }
+    void triple(ufbx_vec3 point) {
+        scalar(point.x);out+=' ';scalar(point.y);out+=' ';scalar(point.z);out+='\n';
+        checkSize();
+    }
+    void index(std::size_t base,uint32_t local) {
+        char buf[24];
+        const auto end=std::to_chars(buf,buf+sizeof(buf),base+local+1);
+        out.append(buf,end.ptr);
+    }
+public:
+    void add(const ufbx_node& node) {
+        if(!node.visible||!node.mesh||!node.mesh->num_triangles)return;
+        const auto& mesh=*node.mesh;
+        const auto& pos=mesh.vertex_position;
+        const auto& uv=mesh.vertex_uv;
+        const auto& normal=mesh.vertex_normal;
+        if(mesh.num_triangles>500000-triangles || pos.values.count>600000-positions ||
+           uv.values.count>1500000-textures || normal.values.count>1500000-normals)
+            throw std::runtime_error("FBX 合并实例后超过 60 万顶点或 50 万三角面，请拆分模型");
+        if(mesh.max_face_triangles>8192)
+            throw std::runtime_error("FBX 单个多边形过大，请先在建模软件中三角化");
+        const auto& world=node.geometry_to_world;
+        const auto normalMatrix=ufbx_matrix_for_normals(&world);
+        const bool mirrored=ufbx_matrix_determinant(&world)<0;
+        for(auto point:pos.values) {
+            out+="v ";triple(ufbx_transform_position(&world,point));
+        }
+        for(auto tex:uv.values) {
+            out+="vt ";scalar(tex.x);out+=' ';scalar(tex.y);out+='\n';checkSize();
+        }
+        for(auto n:normal.values) {
+            out+="vn ";triple(ufbx_vec3_normalize(ufbx_transform_direction(&normalMatrix,n)));
+        }
+        indices.resize(3*mesh.max_face_triangles);
+        for(auto face:mesh.faces){
+            if(face.num_indices<3)continue;
+            const auto count=ufbx_triangulate_face(indices.data(),indices.size(),&mesh,face);
+            if(count!=face.num_indices-2)throw std::runtime_error("无法三角化 FBX 多边形");
+            for(uint32_t i=0;i<count;++i){
+                if(mirrored)std::swap(indices[i*3+1],indices[i*3+2]);
+                out+='f';
+                for(unsigned j=0;j<3;++j){
+                    const auto corner=indices[i*3+j];
+                    out+=' ';index(positions,pos.indices[corner]);
+                    if(uv.exists||normal.exists)out+='/';
+                    if(uv.exists)index(textures,uv.indices[corner]);
+                    if(normal.exists){out+='/';index(normals,normal.indices[corner]);}
+                }
+                out+='\n';checkSize();
+            }
+        }
+        positions+=pos.values.count;textures+=uv.values.count;
+        normals+=normal.values.count;triangles+=mesh.num_triangles;
+    }
+    std::string finish() {
+        if(!triangles)throw std::runtime_error("FBX 没有可见网格，请选择包含几何体的文件");
+        return std::move(out);
+    }
+};
 }
+
+// FBX is imported once as static geometry. Each instance has a world-space
+// transform, while split indices retain UV seams and hard normals.
+std::string fbxToObj(std::string_view bytes){
+    if(bytes.empty()||bytes.size()>objLimit)throw std::runtime_error("FBX 为空或超过 32 MiB");
+    ufbx_load_opts opts{};
+    opts.file_format=UFBX_FILE_FORMAT_FBX;
+    opts.load_external_files=false;
+    opts.ignore_embedded=true;
+    opts.ignore_animation=true;
+    opts.skip_skin_vertices=true;
+    opts.skip_mesh_parts=true;
+    opts.node_depth_limit=128;
+    opts.temp_allocator.memory_limit=128U*1024*1024;
+    opts.result_allocator.memory_limit=256U*1024*1024;
+    opts.index_error_handling=UFBX_INDEX_ERROR_HANDLING_ABORT_LOADING;
+    opts.target_axes=ufbx_axes_left_handed_y_up;
+    opts.target_unit_meters=1;
+    opts.generate_missing_normals=true;
+    ufbx_error error{};
+    std::unique_ptr<ufbx_scene,decltype(&ufbx_free_scene)> scene(
+        ufbx_load_memory(bytes.data(),bytes.size(),&opts,&error),&ufbx_free_scene);
+    if(!scene){
+        if(error.type==UFBX_ERROR_MEMORY_LIMIT||error.type==UFBX_ERROR_NODE_DEPTH_LIMIT)
+            throw std::runtime_error("FBX 层级或内存超限，请简化层级或分批导出");
+        throw std::runtime_error("无法解析 FBX，请检查文件版本、完整性和网格索引");
+    }
+    if(scene->nodes.count>65536)throw std::runtime_error("FBX 节点过多，请拆分场景");
+    StaticObj output;
+    for(auto* node:scene->nodes)output.add(*node);
+    return output.finish();
+}
+
 // OBJ geometry, optional UV and authored normals. Material paths never access
 // the filesystem. Separate indices preserve hard edges and texture seams.
 bool parseObj(std::string_view data,std::vector<Vertex3D>& triangles,std::string& error){
@@ -40,6 +154,7 @@ bool parseObj(std::string_view data,std::vector<Vertex3D>& triangles,std::string
     auto fail=[&](const char* reason){error=reason;triangles.clear();return false;};
     if(data.size()>32*1024*1024||data.find('\0')!=data.npos)return fail("OBJ 超过 32 MiB 或含二进制数据");
     if(data.starts_with("\xef\xbb\xbf"))data.remove_prefix(3);
+    const bool uniformScale=data.starts_with(fbxHeader);
     std::vector<V3> vertices,normals;
     std::vector<std::array<float,2>> uvs;
     std::vector<std::array<Corner,3>> faces;
@@ -91,6 +206,10 @@ bool parseObj(std::string_view data,std::vector<Vertex3D>& triangles,std::string
         }
     }
     auto span=b-a,center=(a+b)*.5f;
+    if(uniformScale){
+        const auto longest=std::max({span.x,span.y,span.z});
+        span={longest,longest,longest};
+    }
     for(auto& v:vertices){
         v=v-center;
         v={v.x/std::max(span.x,1e-8f),v.y/std::max(span.y,1e-8f),v.z/std::max(span.z,1e-8f)};

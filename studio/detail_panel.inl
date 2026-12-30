@@ -1,5 +1,5 @@
 // Static model cost and distance controls. Same reducer as the GPU cache.
-if(o->shape==Mesh3D::Model&&!o->mesh.empty()&&section("模型精度    Detail / LOD")){
+if(o->shape==Mesh3D::Model&&!o->mesh.empty()&&section("模型精度（LOD）")){
     struct ModelStats {
         std::string file;
         unsigned revision{},parts{},maps{},triangles[3]{};
@@ -36,23 +36,24 @@ if(o->shape==Mesh3D::Model&&!o->mesh.empty()&&section("模型精度    Detail / 
         info={};info.file=o->mesh;info.revision=s.assetRevision;
         if(auto* asset=p.asset(o->mesh))info.inspect(*asset);
     }
-    if(gltfName(o->mesh))ui::TextDisabled("%u 组三角网格    ·    %u 张内嵌贴图",info.parts,info.maps);
+    if(gltfName(o->mesh))ui::TextDisabled("%u 组网格    ·    %u 张内嵌贴图",info.parts,info.maps);
     else ui::TextDisabled("%s",info.uv?"OBJ   ·   原始 UV":"OBJ   ·   轴向投影");
     if(!info.triangles[1]&&!info.triangles[2]){
-        ui::Text("%u 三角面    /    %s",info.triangles[0],info.animated?"保留动画拓扑":"保留原网格");
+        ui::Text("%u 个三角面    ·    %s",info.triangles[0],info.animated?"保留动画拓扑":"保留原网格");
     }else{
         auto& policy=o->detail;
-        toggle("启用模型分级",policy.enabled);
+        toggle("启用 LOD",policy.enabled);
         ui::BeginDisabled(!policy.enabled);
         int choice=policy.preview+1;
-        line("精度");
-        if(ui::Combo("##detailMode",&choice,"自动切换\0固定原模\0固定中景\0固定远景\0")){
+        line("切换模式");
+        if(ui::Combo("##detailMode",&choice,"自动切换\0固定原始模型\0固定中景\0固定远景\0")){
             s.mark();policy.preview=choice-1;
         }
         if(!choice){
             number("中景倍数",policy.nearRatio,.08f,.5f,std::min(100.f,policy.farRatio-.25f));
+            ui::SetItemTooltip("切换距离 = 倍数 × 模型最大边长");
             number("远景倍数",policy.farRatio,.1f,policy.nearRatio+.25f,250);
-            ui::TextDisabled("切换距离 = 倍数 × 模型最大边长");
+            ui::SetItemTooltip("切换距离 = 倍数 × 模型最大边长");
         }
         ui::EndDisabled();
         unsigned fallback=info.triangles[0];

@@ -165,7 +165,7 @@ void App::hierarchy(){
             }
             ui::SameLine(0,0);
             if(ui::InvisibleButton("visibility",{23*scale,h})&&!s.running)go(Op::Visible,id);
-            tip("显隐对象");
+            tip("切换对象可见性");
             auto eye=center(item());
             d->AddEllipse(xy(eye),{6*scale,4*scale},ui::IsItemHovered()?fg:dim);
             if(e->visible)d->AddCircleFilled(xy(eye),2*scale,dim);
@@ -218,7 +218,7 @@ void App::views(bool game){
     auto& p=s.project;
     auto* d=ui::GetWindowDrawList();
     auto width=ui::GetContentRegionAvail().x;
-    bool compact=width<650*scale;
+    bool compact=width<(p.space.enabled?800:715)*scale;
     ui::SetCursorPosX(9*scale);ui::SetCursorPosY(ui::GetCursorPosY()+7*scale);
     ui::PushStyleVar(ImGuiStyleVar_FramePadding,{7*scale,4*scale});
     auto toggle=[&](const char* label,bool on,const char* hover){
@@ -235,18 +235,37 @@ void App::views(bool game){
         }
         const char* toolNames[]{"移动","旋转","缩放","平移"};
         const char* keys[]{"W","E","R","Q"};
-        for(int i=0;i<4;++i){
-            if(i)ui::SameLine(0,3*scale);
-            if(toggle(width<430*scale?keys[i]:toolNames[i],tool==i,keys[i]))tool=i;
+        const char* hints[]{"移动对象    W","旋转对象    E","缩放对象    R","平移视图    Q"};
+        const float room=width/scale-(p.space.enabled?85:0);
+        if(room>=264){
+            for(int i=0;i<4;++i){
+                if(i)ui::SameLine(0,3*scale);
+                if(toggle(room<485?keys[i]:toolNames[i],tool==i,hints[i]))tool=i;
+            }
+            ui::SameLine(0,10*scale);
         }
-        ui::SameLine(0,10*scale);
-        if(toggle("网格",grid,"切换 16 像素网格与吸附"))grid=!grid;
-        if(!compact){ui::SameLine();if(toggle("相机",cameraFrame,"相机取景框"))cameraFrame=!cameraFrame;}
-        if(width>432*scale){ui::SameLine();if(toggle("碰撞",debugPhysics,"F8 碰撞轮廓与法线"))go(Op::OverlayPhysics);}
-        if(width>375*scale){
+        if(room>=555){
+            if(toggle("吸附",grid,"显示网格并吸附，步长 16 像素，旋转步长 15°"))grid=!grid;
+            ui::SameLine();if(toggle("取景框",cameraFrame,"显示游戏相机取景框"))cameraFrame=!cameraFrame;
+            ui::SameLine();if(toggle("碰撞轮廓",debugPhysics,"切换碰撞调试    F8"))go(Op::OverlayPhysics);
+        }else{
+            if(ui::Button("工具"))ui::OpenPopup("canvasTools");
+            if(ui::BeginPopup("canvasTools")){
+                if(room<264){
+                    for(int i=0;i<4;++i)if(ui::MenuItem(toolNames[i],keys[i],tool==i))tool=i;
+                    ui::Separator();
+                }
+                ui::MenuItem("网格吸附",nullptr,&grid);
+                ui::MenuItem("相机取景框",nullptr,&cameraFrame);
+                if(ui::MenuItem("碰撞轮廓","F8",debugPhysics))go(Op::OverlayPhysics);
+                if(ui::MenuItem("重置视图"))go(Op::Center);
+                ui::EndPopup();
+            }
+        }
+        if(room>320){
             ui::SameLine();
             if(ui::Button(std::format("{:.0f}%",viewZoom*100).c_str()))go(Op::Center);
-            tip("恢复画布大小    F 聚焦选中对象");
+            tip("重置缩放与平移");
         }
         if(!compact){
             ui::SameLine(width-152*scale);ui::SetNextItemWidth(141*scale);
@@ -260,13 +279,25 @@ void App::views(bool game){
             if(next&&next!=p.sceneId)go(Op::SceneSelect,next);
         }
     }else{
-        if(toggle(!s.running?"从本关运行":s.paused?"继续":"暂停",s.paused,"F6 运行本关，P 暂停或继续"))
+        if(toggle(!s.running?"运行当前场景":s.paused?"继续":"暂停",s.paused,!s.running?"运行当前场景    F6":s.paused?"继续运行    P":"暂停运行    P"))
             go(s.running?Op::Pause:Op::PlayHere);
         ui::SameLine();
-        if(toggle(slow?"0.25x":"1.0x",slow,"切换四分之一速度"))go(Op::Slow);
-        if(!p.space.enabled&&width>322*scale){ui::SameLine();if(toggle("碰撞",debugPhysics,"F8"))go(Op::OverlayPhysics);}
-        if(s.running&&width>406*scale){ui::SameLine();if(ui::Button("重试"))go(Op::Replay);}
-        if(width>490*scale){
+        if(toggle(slow?"0.25x":"1.0x",slow,slow?"恢复正常速度":"切换到四分之一速度"))go(Op::Slow);
+        if(!p.space.enabled&&width>322*scale){ui::SameLine();if(toggle("碰撞轮廓",debugPhysics,"切换碰撞调试    F8"))go(Op::OverlayPhysics);}
+        if(s.running&&width>406*scale){ui::SameLine();if(ui::Button("重新运行"))go(Op::Replay);tip("从本次起点重新运行    R");}
+        const bool game3D=s.running?s.game.world().space.enabled:p.space.enabled;
+        if(game3D&&width>302*scale){
+            ui::SameLine();
+            const auto label=autoGameBudget&&s.running?
+                std::format("自动 · {} px###autoRes",gameBudget.width):std::string("自动分辨率###autoRes");
+            if(toggle(label.c_str(),autoGameBudget,"仅调整运行中的 3D 游戏视图，目标 60 FPS")){
+                autoGameBudget=!autoGameBudget;
+                gameBudget.reset();
+            }
+            if(ui::IsItemHovered()&&autoGameBudget&&gameBudget.predictedMs>0)
+                ui::SetTooltip("GPU 预测 %.1f ms    已调整 %u 次",gameBudget.predictedMs,gameBudget.changes);
+        }
+        if(width>(game3D?635:490)*scale){
             ui::SameLine();auto* sc=s.running?p.scene(s.game.world().sceneId):&p;
             ui::TextDisabled("   %s   /   %d x %d",sc?sc->sceneName.c_str():"",p.width,p.height);
         }
@@ -299,6 +330,7 @@ void App::views(bool game){
                 pad.action=held(ImGuiKey_Space,ImGuiKey_Enter);
                 pad.attack=ui::IsKeyDown(ImGuiKey_J);pad.dodge=ui::IsKeyDown(ImGuiKey_K);pad.sprint=io.KeyShift;pad.walk=ui::IsKeyDown(ImGuiKey_V);
                 pad.leftCam=ui::IsKeyDown(ImGuiKey_Q);pad.rightCam=ui::IsKeyDown(ImGuiKey_E);pad.interact=ui::IsKeyDown(ImGuiKey_F);
+                pad.toggleLock=ui::IsKeyDown(ImGuiKey_L);pad.toggleLow=ui::IsKeyDown(ImGuiKey_B);
                 pad.atlas=ui::IsKeyDown(ImGuiKey_M);pad.gear=ui::IsKeyDown(ImGuiKey_I);pad.choice=ui::IsKeyDown(ImGuiKey_G);
                 pad.storm=ui::IsKeyDown(ImGuiKey_1);pad.ward=ui::IsKeyDown(ImGuiKey_2);
                 pad.save=ui::IsKeyDown(ImGuiKey_F2);pad.load=ui::IsKeyDown(ImGuiKey_F3);pad.resume=ui::IsKeyDown(ImGuiKey_C);
@@ -372,7 +404,7 @@ void App::views(bool game){
                 size.y=std::clamp(snap(size.y+2*delta.y),1.f,4096.f);
                 if(e.launcher||io.KeyShift)size.y=sizeBase.y*size.x/sizeBase.x;
             }
-            if(!moved)s.mark();
+            if(!moved)s.mark(record?"录制关键帧":tool==1?"旋转对象":resize||tool==2?"调整尺寸":"移动对象");
             if(record&&e.motion==Motion::Keys){
                 preview=false;
                 s.keyframe({std::clamp(previewAt/e.period,0.f,1.f),dest.x-e.x,dest.y-e.y,
@@ -424,8 +456,24 @@ void App::views(bool game){
         c.clip(0,0,float(p.width),float(p.height));
         if(game&&s.running){
             auto& w=s.game.world();
-            stage.draw(c,p,&w,w.time,debugPhysics);
+            if(autoGameBudget&&w.space.enabled){
+                if(budgetScene!=w.sceneId){
+                    budgetScene=w.sceneId;
+                    gameBudget.reset();
+                }
+                const auto edge=unsigned(std::max(0.f,k*float(std::max(p.width,p.height))));
+                if(!s.paused)gameBudget.update(c.gpuTiming().frame,c.resolvedTimings(),current.frame,edge);
+                else gameBudget.suspend();
+                // Never carry a Game override into Scene, thumbnails or other panels.
+                struct RestoreBudget {
+                    fuya::Canvas& canvas;
+                    ~RestoreBudget(){canvas.spatialBudget(0);}
+                } restore{c};
+                c.spatialBudget(gameBudget.width);
+                stage.draw(c,p,&w,w.time,debugPhysics);
+            }else stage.draw(c,p,&w,w.time,debugPhysics);
         } else if(game) {
+            budgetScene=-1;
             World initial;initial.entities=p.entities;initial.sceneId=p.sceneId;initial.lives=p.lives;
             if(p.space.enabled){
                 initial.space=p.space;

@@ -93,8 +93,11 @@ void plotRig(App& a,const ChoreoTrack& tr,float duration,bool live,float clock,f
         ui::SetTooltip("%.3f s    %.0f%%\nX %.1f°    Y %.1f°    Z %.1f°",k.phase*duration,k.weight*100,v[0],v[1],v[2]);
     }
     else if(he>=0)ui::SetTooltip("%.3f s    %s",tr.events[he].phase*duration,eventLabels[tr.events[he].kind]);
-    else if(hover&&mouse.x>=left&&mouse.x<=right)
+    else if(hover&&mouse.x>=left&&mouse.x<=right){
         d->AddLine({mouse.x,top},{mouse.x,bottom},rgb(0x91bcff,150));
+        if(ui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)&&!rig.dragging)
+            ui::SetTooltip("拖动定位时间，拖动圆点调权重。紫环表示旋转，菱形表示事件。");
+    }
     if(ui::IsItemClicked(ImGuiMouseButton_Left)){
         rig.playing=false;rig.from=-1;rig.dragging=true;rig.moved=false;
         rig.key=hk;rig.event=he;
@@ -148,7 +151,7 @@ void trackInspector(App& a,Object3D& o,const GltfModel& model,ChoreoTrack& tr,fl
     }
     row("速率");
     numeric(s,"##rate",state.rate,8);
-    row("过渡秒");
+    row("过渡 s");
     numeric(s,"##fade",state.fade,3);
     row("叠加");
     if(ui::BeginCombo("##layer",tr.layer.empty()?"关闭":tr.layer.c_str())){
@@ -170,7 +173,7 @@ void trackInspector(App& a,Object3D& o,const GltfModel& model,ChoreoTrack& tr,fl
         }
         ui::EndCombo();
     }
-    ui::SetItemTooltip("叠加层只影响此节点及全部后代，选择关键帧可修正该节点局部 XYZ 角度");
+    ui::SetItemTooltip("叠加层影响选中节点及其子树。选择关键帧可调整局部旋转。");
     row("叠加速率");numeric(s,"##speed",tr.speed,8);
     row("缓动");
     int ease=tr.easing;
@@ -179,7 +182,7 @@ void trackInspector(App& a,Object3D& o,const GltfModel& model,ChoreoTrack& tr,fl
     ui::SetItemTooltip("同时作用于状态过渡与关键帧插值");
     if(std::abs(tr.duration-duration)>.0001f){
         ui::TextColored({1,.76f,.43f,1},"源动作时长已改变");
-        if(ui::Button("将轨道对齐此片段")){s.mark();tr.duration=duration;}
+        if(ui::Button("匹配片段时长")){s.mark();tr.duration=duration;}
     }
     if(ui::Button("移除本状态分层与事件",{-1,0})){
         s.mark();std::erase_if(o.tracks,[](auto& t){return t.state==rig.state;});rig.reset();
@@ -214,7 +217,7 @@ void cueSettings(App& a,ChoreoTrack& tr,float duration){
                 }
                 ui::PopStyleColor();ui::PopID();
             }
-        }else if(width>31*fs){ui::SameLine();ui::TextDisabled("指定遮罩根后可调 XYZ");}
+        }
         if(width>22*fs)ui::SameLine();
         if(ui::Button("删除关键帧")){
             s.mark();tr.keys.erase(tr.keys.begin()+rig.key);rig.key=-1;
@@ -235,8 +238,7 @@ void cueSettings(App& a,ChoreoTrack& tr,float duration){
         }
         ui::SameLine();
         if(ui::Button("删除事件")){s.mark();tr.events.erase(tr.events.begin()+rig.event);rig.event=-1;}
-    }else if(tr.layer.empty())ui::TextColored(muted,"选择叠加片段启用权重曲线，事件可单独使用");
-    else ui::TextColored(muted,"圆点调权重，紫环含骨骼旋转，菱形控制特效或音效");
+    }else if(tr.layer.empty())ui::TextDisabled("选择叠加片段以编辑权重曲线");
 }
 #include "match_panel.inl"
 void liveMotion(App& a){
@@ -301,18 +303,18 @@ void rigPanel(App& a){
     ui::SameLine();
     if(ui::Button(rig.playing?"暂停":"播放"))rig.playing=!rig.playing;
     ui::SameLine();
-    if(ui::Button("复位")){rig.reset();rig.playing=false;if(a.showMatch)matcher.rewind();}
-    if(total>=26*fs)ui::SameLine();
-    if(ui::Button("聚焦")){
+    if(ui::Button("回到起点")){rig.reset();rig.playing=false;if(a.showMatch)matcher.rewind();}
+    if(total>=30*fs)ui::SameLine();
+    if(ui::Button("聚焦角色")){
         a.select3D(o->id);a.orbit.target=o->pos;a.orbit.pitch=8;
         a.orbit.yaw=o->rotation.y-145;a.orbit.distance=std::max(2.f,o->size.y*1.65f);
     }
     ui::SetItemTooltip("近距离查看骨骼与分层效果");
     ui::SameLine();
     if(ui::Checkbox("足部 IK",&a.showFootIK)&&a.showFootIK)a.showBodyIK=a.showMatch=false;
-    if(total>33*fs)ui::SameLine();
+    if(total>37*fs)ui::SameLine();
     if(ui::Checkbox("全身 IK",&a.showBodyIK)&&a.showBodyIK)a.showFootIK=a.showMatch=false;
-    if(total>41*fs)ui::SameLine();
+    if(total>45*fs)ui::SameLine();
     if(ui::Checkbox("运动匹配",&a.showMatch)&&a.showMatch)a.showBodyIK=a.showFootIK=false;
     if(a.showMatch!=matcher.active){
         matcher.active=a.showMatch;matcher.attempted=false;rig.reset();rig.playing=true;
@@ -379,7 +381,7 @@ void rigPanel(App& a){
     ui::PushID(o->id);ui::PushID(index);
     if(ui::BeginChild("##take",{side?total-17*fs:0,area})){
         ui::BeginDisabled(tr.keys.size()>=32);
-        if(ui::Button("＋ 关键帧")){
+        if(ui::Button("添加关键帧")){
             float phase=rig.clock/duration;
             auto& edit=ensureTrack();
             auto it=std::lower_bound(edit.keys.begin(),edit.keys.end(),phase,[](auto& k,float t){return k.phase<t;});
@@ -390,7 +392,7 @@ void rigPanel(App& a){
         }
         ui::EndDisabled();
         ui::SameLine();ui::BeginDisabled(tr.events.size()>=32);
-        if(ui::Button("＋ 事件")){
+        if(ui::Button("添加事件")){
             auto& edit=ensureTrack();
             edit.events.push_back({std::min(.99999f,rig.clock/duration),1,{}});
             rig.event=int(edit.events.size())-1;rig.key=rig.from=-1;rig.playing=false;
@@ -403,7 +405,6 @@ void rigPanel(App& a){
         float h=std::max(9.1f*fs,ui::GetContentRegionAvail().y-ui::GetFrameHeightWithSpacing()-2);
         plotRig(a,tr,duration,false,rig.clock,h);
         if(selected)cueSettings(a,*selected,duration);
-        else ui::TextColored(muted,"拖动时间轴定位，再添加关键帧或事件");
     }
     ui::EndChild();
     if(side)ui::SameLine();
@@ -411,12 +412,12 @@ void rigPanel(App& a){
         if(selected)trackInspector(a,*o,model,*selected,duration);
         else{
             ui::TextColored(accent,"主层    %s",action->name.c_str());
-            ui::TextWrapped("为当前状态添加分层，设置遮罩骨骼、动作、时长与缓动。");
-            if(ui::Button("＋ 添加分层",{-1,0})){
+            if(ui::Button("添加分层",{-1,0})){
                 auto& edit=ensureTrack();
                 for(auto& clip:model.clips)if(clip.name!=action->name){edit.layer=clip.name;break;}
                 edit.keys={{0,0},{.5f,.65f},{1,0}};
             }
+            ui::SetItemTooltip("为当前状态创建叠加轨道和三个初始关键帧");
         }
     }
     ui::EndChild();ui::PopID();ui::PopID();

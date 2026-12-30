@@ -1,41 +1,33 @@
 // Project browser helpers. Native multi-selection only reads the files
-// explicitly chosen by the author. Existing names are never overwritten.
-void importMany(App& app){
-    if(app.s.running)return;
+// explicitly chosen by the author. Import and replace share a single filter.
+std::vector<fs::path> pickFiles(App& app,const wchar_t* title){
+    if(app.s.running)return {};
     std::vector<wchar_t> names(65536);
     const auto directory=app.s.document.parent_path();
     OPENFILENAMEW dlg{};
     dlg.lStructSize=sizeof(dlg);dlg.hwndOwner=app.window;
-    dlg.lpstrTitle=L"批量导入    /    Ctrl 或 Shift 多选";
+    dlg.lpstrTitle=title;
     dlg.lpstrInitialDir=directory.c_str();dlg.lpstrFile=names.data();dlg.nMaxFile=DWORD(names.size());
-    dlg.lpstrFilter=L"支持的资源\0*.png;*.wav;*.lua;*.obj;*.gltf;*.glb\0贴图\0*.png\0声音\0*.wav\0模型\0*.obj;*.glb;*.gltf\0脚本\0*.lua\0\0";
+    dlg.lpstrFilter=L"支持的资源\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.wav;*.mp3;*.lua;*.obj;*.gltf;*.glb;*.fbx\0"
+        L"图片\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0音频\0*.wav;*.mp3\0"
+        L"模型\0*.obj;*.glb;*.gltf;*.fbx\0脚本\0*.lua\0\0";
     dlg.Flags=OFN_EXPLORER|OFN_ALLOWMULTISELECT|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
     if(!GetOpenFileNameW(&dlg)){
         if(CommDlgExtendedError())app.s.say(L"无法读取选择，请分批导入。",true);
-        return;
+        return {};
     }
     fs::path first=names.data();
     const wchar_t* p=names.data()+first.native().size()+1;
     std::vector<fs::path> paths;
     if(!*p)paths.push_back(first);
     else for(;*p;p+=std::wcslen(p)+1)paths.push_back(first/p);
-    int count{};
-    for(auto& path:paths)if(app.s.addResource(path))++count;
-    if(count){
-        app.assetIndex=int(app.s.project.assets.size())-1;
-        app.library.folder=0;app.library.filter.clear();app.refresh();
-    }
-    if(paths.size()>1){
-        bool partial=size_t(count)!=paths.size();
-        app.s.say(L"已导入 "+std::to_wstring(count)+L" / "+std::to_wstring(paths.size())+
-            (partial?L" 项，请查看控制台中的跳过原因":L" 项"),partial);
-    }
+    return paths;
 }
 
 using MapSlot=std::string Object3D::*;
 constexpr MapSlot slots[]{&Object3D::albedoMap,&Object3D::normalMap,&Object3D::metalRoughMap,
                           &Object3D::aoMap,&Object3D::emissiveMap};
-constexpr const char* mapTitles[]{"基色","法线","金属粗糙","遮蔽","自发光"};
+constexpr const char* mapTitles[]{"基色","法线","金属 / 粗糙","遮蔽","自发光"};
 Object3D* paintTarget(App& app){
     auto& space=app.s.project.space;
     auto* obj=space.find(app.object3D);
@@ -163,7 +155,7 @@ bool bakeTile(App& app,const auto& style,bool apply){
         ++s.assetRevision;s.dirty=true;
         app.library.folder=Images;app.library.filter=id;
         app.refresh();
-        return s.say(L"已生成 "+wide(id)+L" 的 "+std::to_wstring(maps.size())+L" 张 PNG，请按 Ctrl+S 保存"+(apply?L"。Ctrl+Z 可撤销绑定，保留图片":L""));
+        return s.say(wide(id)+L" 已生成 "+std::to_wstring(maps.size())+L" 张 PNG"+(apply?L"，撤销绑定会保留贴图":L"")+L"。请保存项目");
     }catch(const std::exception& e){return s.say(L"贴图生成失败："+wide(e.what()),true);}
 }
 void tilePreview(const TileStyle& style,float side){
@@ -182,18 +174,25 @@ void tilePreview(const TileStyle& style,float side){
     dl->AddRect(p,{p.x+side,p.y+side},line,4);
 }
 
+void materialNext(const char* label){
+    const auto& style=ui::GetStyle();
+    float right=ui::GetCursorScreenPos().x+ui::GetContentRegionAvail().x;
+    float end=ui::GetItemRectMax().x+style.ItemSpacing.x+2*style.FramePadding.x+ui::CalcTextSize(label).x;
+    if(end<=right)ui::SameLine();
+}
+
 void assignMaps(App& app){
     const auto* o=paintTarget(app);
     if(!o){
-        ui::TextDisabled("选择一个 3D 对象后，可在此应用贴图");
+        ui::TextWrapped("选择可应用贴图的 3D 对象");
         return;
     }
-    ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"PBR    /    %s",o->name.c_str());
-    ui::TextDisabled("从项目拖入 PNG，或点击下拉菜单");
+    ui::TextWrapped("目标    %s",o->name.c_str());
+    if(o->liveSurface)ui::TextWrapped("更改贴图将解除实时绑定");
     for(int i=0;i<5;++i){
         const auto& value=o->*slots[i];
         ui::PushID(i);
-        ui::SetNextItemWidth(-82*app.scale);
+        ui::SetNextItemWidth(-94*app.scale);
         if(ui::BeginCombo(mapTitles[i],value.empty()?"未绑定":value.c_str())){
             if(ui::Selectable("移除贴图",value.empty()))assignTexture(app,i,{});
             for(const auto& a:app.s.project.assets)if(a.kind==Kind::Image){
@@ -201,6 +200,7 @@ void assignMaps(App& app){
             }
             ui::EndCombo();
         }
+        ui::SetItemTooltip("%s",i==2?"G 通道为粗糙度，B 通道为金属度":"可从资源库拖入 PNG");
         if(ui::BeginDragDropTarget()){
             if(auto* payload=ui::AcceptDragDropPayload("FUYA_ASSET")){
                 int index=*static_cast<const int*>(payload->Data);
@@ -224,11 +224,26 @@ void classicTiles(App& app){
     ui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{6*scale,3*scale});
     ui::BeginDisabled(app.s.running);
     if(ui::BeginChild("##recipe",{left,split?0.f:251*scale})){
-        ui::TextColored(ui::ColorConvertU32ToFloat4(blue),"贴图制作    /    256 × 256");
+        ui::TextColored(ui::ColorConvertU32ToFloat4(blue),"256 × 256");
         ui::SameLine();
-        ui::SetNextItemWidth(-1);
+        // Leave space for both actions even when the dock is shallow.
+        float actions=ui::CalcTextSize("生成贴图").x+ui::CalcTextSize("生成并应用").x
+            +4*ui::GetStyle().FramePadding.x+2*ui::GetStyle().ItemSpacing.x;
+        bool inlineActions=ui::GetContentRegionAvail().x>actions+130*scale;
+        ui::SetNextItemWidth(inlineActions?-actions:-1.f);
         int kind=style.kind;
         if(ui::Combo("##surfaceTemplate",&kind,"鎏金纹章\0砌石\0木纹\0冰脉\0"))style=TileStyle::preset(kind);
+        if(inlineActions)ui::SameLine();
+        if(ui::Button("生成贴图"))bakeTile(app,style,false);
+        ui::SetItemTooltip("生成基色、法线和 ORM 贴图\nORM 通道依次为遮蔽、粗糙度、金属度");
+        materialNext("生成并应用");
+        ui::BeginDisabled(!paintTarget(app));
+        if(ui::Button("生成并应用"))bakeTile(app,style,true);
+        ui::EndDisabled();
+        if(ui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)){
+            if(auto* o=paintTarget(app))ui::SetTooltip("替换 %s 的贴图并解除实时绑定",o->name.c_str());
+            else ui::SetTooltip("请先选择可应用贴图的 3D 对象");
+        }
         const bool sideBySide=left>=360*scale;
         float side=std::min(154*scale,std::max(90*scale,left*.29f));
         if(sideBySide){tilePreview(style,side);ui::SameLine();}
@@ -243,15 +258,6 @@ void classicTiles(App& app){
         ui::PopItemWidth();
         ui::EndGroup();
         if(!sideBySide)tilePreview(style,side);
-        if(ui::Button("生成贴图"))bakeTile(app,style,false);
-        ui::SameLine();
-        ui::BeginDisabled(!paintTarget(app));
-        if(ui::Button("生成并应用"))bakeTile(app,style,true);
-        ui::EndDisabled();
-        if(left>436*scale){
-            ui::SameLine();ui::TextDisabled("基色  +  法线  +  ORM");
-            ui::SetItemTooltip("ORM 线性数据    /    R 遮蔽    G 粗糙度    B 金属度");
-        }
     }
     ui::EndChild();
     if(split)ui::SameLine();

@@ -163,7 +163,8 @@
         const auto& field=space.terrain;
         V3 eye{data.eyeTime.x,data.eyeTime.y,data.eyeTime.z};
         float half=field.span*.5f;
-        float tile=2.2f;
+        const bool authored=!space.frontier.enabled&&!space.frontier.canopy.empty();
+        float tile=authored?1.88f:2.2f;
         double offsetX=field.offsetX,offsetZ=field.offsetZ;
         bool shifted=offsetX!=0||offsetZ!=0;
         // Far grass uses the same triangular ground as the character.
@@ -210,7 +211,12 @@
                 if(beyond&&!field.endless)continue;
                 int ix=int(std::floor(field.gridX(x)+.5)),iz=int(std::floor(field.gridZ(z)+.5));
                 float mask=field.trail(ix,iz)/255.f;
-                if(mask>.46f)continue;
+                if(field.deformable&&ix>=0&&ix<field.n&&iz>=0&&iz<field.n){
+                    const auto cell=size_t(iz*field.n+ix);
+                    if(cell<field.mud.size())mask=std::max(mask,field.mud[cell]/255.f);
+                    if(cell<field.rut.size()&&field.rut[cell]>.01f)continue;
+                }
+                if(mask>(authored?.16f:.46f))continue;
                 auto ground=[&](float px,float pz){return beyond?outsideHeight(px,pz):field.height(px,pz);};
                 float height=ground(x,z);
                 if((space.lighting.enabled||field.endless)&&space.frontier.enabled&&space.frontier.lake&&height<.03f)continue;
@@ -223,6 +229,13 @@
                 float yaw=random(seed)*360;
                 float h=.5f+.29f*std::cos(phase)+.42f*(random(seed)-.5f);
                 unsigned leaf=h<.32f?0x2b795f:h<.67f?0x78a546:0xb8cf57;
+                if(authored){
+                    size*=.67f+.21f*drift;
+                    if(size<.042f)continue;
+                    leaf=h<.32f?0x48542b:h<.67f?0x707439:0x979052;
+                    part(blade,p,{size*.89f,size,size*.74f},leaf,0,.94f,15,{tilt,yaw,5});
+                    continue;
+                }
                 part(blade,p,{size*1.62f,size,size*1.47f},leaf,0,.92f,15,{tilt,yaw,5});
                 if((i==2||(i==4&&drift>.65f))&&dist<18&&size>.19f){
                     float k=.82f*size;

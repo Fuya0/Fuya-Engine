@@ -73,6 +73,7 @@ struct Entity {
     unsigned particleColor{0xffb65b};
     std::string shader;
     int parent{}; // Scene-local stable ID. Zero is the scene root. Poses stay in world space.
+    std::vector<Component> behaviors;
 };
 enum class Trigger {Talk,Collect,Defeat,Camp,Boss,Choice,Reach,Cast};
 enum class Prize {None,Blade,Armor,Storm,Ward,Heal};
@@ -308,12 +309,25 @@ inline Vec2 toWorld(Vec2 point,Vec2 center,float zoom,int width,int height) {
     return (point-Vec2{width*.5f,height*.5f})/zoom+center;
 }
 
+// Editor changes travel on the same input tape as steering and throttle.
+struct DriveAdjustment {
+    int owner{},field{};
+    float value{};
+};
+struct DriveParameter {const char* key;float fallback,low,high;};
+inline constexpr DriveParameter driveParameters[]{
+    {"engineTorque",420,0,5000},{"finalDrive",4.1f,.1f,20},{"lowRatio",2.6f,1,10},
+    {"grip",1.18f,0,4},{"spring",36000,0,1e6f},{"damping",4400,0,1e5f},
+    {"fragility",1,0,10}
+};
 struct Pad {
     bool left{},right{},up{},down{},action{},click{};
     float mx{}, my{};
     bool attack{}, dodge{}, sprint{}, leftCam{}, rightCam{}, interact{};
     float lookX{},lookY{};
     bool choice{},storm{},ward{},gear{},save{},load{},resume{},atlas{},walk{};
+    bool toggleLock{},toggleLow{};
+    DriveAdjustment adjustment{};
 };
 enum class Phase { Playing, Won, Lost };
 struct ScriptMessage {
@@ -341,7 +355,29 @@ struct Expedition {
     int destination{}; // Optional compass target, local to the current journey.
     std::string objective;
 };
+struct OverlayItem {
+    int id{};
+    std::string text;
+    float x{},y{},w{180},h{32},size{18},radius{},alpha{1};
+    unsigned color{0xffffff};
+    int align{};
+    bool visible{true},bold{true},panel{};
+};
+struct LogicTrace {
+    bool spatial{};
+    int owner{},slot{};
+    std::vector<int> path;
+    std::string signal;
+    float at{};
+    std::string function;
+    std::vector<std::string> stack;
+    int node{},peer{};
+    float argument{},result{};
+};
 struct World {
+    LogicTrace logicTrace;
+    std::map<std::string,double> variables;
+    std::vector<OverlayItem> overlay;
     std::vector<Entity> entities;
     int score{}, lives{};
     int sceneId{1},totalScore{},hovered{};
@@ -366,12 +402,68 @@ struct World {
     bool jumpHeld{}, success{},atlas{};
     std::vector<ScriptMessage> console; // active scene only, bounded per tick
 };
+namespace physics {
+// Per public step. Work counters accumulate across substeps. Occupancy and
+// convergence describe the last substep, with the resulting sleep state.
+struct SolverStats {
+    unsigned bodies{},dynamic{},sleeping{},islands{},substeps{};
+    unsigned candidates{},contacts{},warmStarts{},iterations{},sweeps{};
+    float maxPenetration{},maxResidual{};
+    unsigned workers{1},parallelBatches{},colors{},serialRows{},parallelRows{};
+    unsigned reclaimedLanes{},blockingBarriers{},assistedBatches{};
+};
+}
+
 // CPU costs cover the most recent tick (including all fixed substeps).
 // Lua memory and instance count describe the currently active scene.
 struct RuntimeProfile {
     float scriptMs{}, physicsMs{};
     std::size_t luaBytes{}, scriptCount{}, luaCalls{};
+    physics::SolverStats solver{};
 };
+struct PhysicsHistory {
+    int first{},cursor{},last{};
+    bool available{};
+    int limit{},pending{-1},processed{};
+    bool exhausted{};
+};
+// World units follow the scene (logical pixels in 2D, metres in 3D).
+// Velocity is per second. An impulse has units of mass times velocity.
+enum class PhysicsBackend { Component2D,Component3D,Legacy2D,Adventure3D };
+struct PhysicsHandle {
+    std::uint64_t generation{};
+    int scene{},owner{};
+    PhysicsBackend backend{};
+    bool operator==(const PhysicsHandle&)const=default;
+};
+struct PhysicsBody {
+    PhysicsHandle handle;
+    V3 center{},velocity{},angularVelocity{}; // degrees/s for angular motion
+    float mass{};
+    bool dynamic{},sleeping{},grounded{},canSleep{},canReportGround{};
+};
+struct PhysicsEvent {
+    int a{},b{};
+    bool began{};
+    float impulse{},fraction{};
+    V3 point{},normal{};
+};
+// Handles are scoped to this live scene generation. Slot numbers in the
+// C++ API are zero-based. Lua uses one-based slots like other Lua arrays.
+inline constexpr unsigned runtimeApiVersion=1;
+struct ComponentHandle {
+    std::uint64_t generation{};
+    int scene{},owner{};
+    std::size_t slot{};
+    bool operator==(const ComponentHandle&)const=default;
+};
+struct ComponentView {
+    ComponentHandle handle;
+    ComponentKind kind{};
+    bool enabled{},switchable{};
+};
+enum class SubmitResult { Queued, Inactive, StaleHandle, Structural, Invalid, Full };
+
 class Game {
 public:
     Game();
@@ -379,6 +471,26 @@ public:
     bool start(const Project& project,std::string& error,bool fromCurrent=false);
     bool reload(const Project& project,std::string& error);
     void tick(float seconds,const Pad& pad);
+    void stop();
+    // Stop keeps the last frame available for inspection. Unload releases
+    // the project, world, native physics and script state as well.
+    void unload();
+    bool running()const;
+    std::vector<ComponentView> components(int owner=0)const;
+    SubmitResult setEnabled(ComponentHandle handle,bool enabled);
+    SubmitResult postSignal(std::string_view topic,double value=0);
+    void debugLogic(bool enabled=true);
+    PhysicsHistory history() const;
+    std::vector<Pad> driveInputs() const;
+    bool seekPhysics(int frame);
+    std::vector<PhysicsEvent> physicsEvents() const;
+    // Reads the current solver state. Writes enter the fixed-step command
+    // queue, in order, with the same generation checks as component edits.
+    bool physicsBody(int owner,PhysicsBody& out) const;
+    SubmitResult applyImpulse(PhysicsHandle,V3 momentum);
+    SubmitResult setVelocity(PhysicsHandle,V3 velocity);
+    bool logicPaused() const;
+    void resumeLogic(bool singleStep=false);
     void saveFolder(fs::path directory);
     bool saveSlot(const fs::path& file,std::string& error) const;
     bool loadSlot(const fs::path& file,std::string& error);
@@ -390,13 +502,15 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     fs::path saves_;
-    bool fileKey_{};
+    bool fileKey_{},debugEnabled_{};
     void updateSave(bool automatic);
 };
 
 // Project .fuya document plus editable files under assets/.
 bool saveProject(const Project&,const fs::path& document,std::string& error);
 bool loadProject(Project&,const fs::path& document,std::string& error);
+// Logical leaf after conversion. The chosen source file is never modified.
+fs::path importedAssetName(const fs::path& source);
 bool importAsset(Project&,const fs::path& source,std::string& error);
 bool exportGame(const Project&,const fs::path& player,const fs::path& output,std::string& error);
 // Pass true in the player to defer visual assets to SceneStream. Project

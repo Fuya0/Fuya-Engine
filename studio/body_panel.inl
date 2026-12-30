@@ -117,6 +117,7 @@ void endpointControls(App& a,Object3D& o,const BodyReport& result){
     auto& g=r.goals[i];
     ui::PushID(i);
     rigSlider(a.s,"权重",g.weight);
+    if(i>=3)ui::SetItemTooltip("在贴地姿态上叠加脚部目标");
     rigSlider(a.s,"X",g.x,-1,1);
     rigSlider(a.s,"Y",g.y,-1,1);
     rigSlider(a.s,"Z",g.z,-1.2f,1.2f);
@@ -124,7 +125,7 @@ void endpointControls(App& a,Object3D& o,const BodyReport& result){
     if(i<3){
         rigSlider(a.s,"躯干跟随",r.reach);
         ui::SetItemTooltip("先调整躯干，再求解手臂与视线");
-    }else ui::TextWrapped("脚部目标权重大于零时会叠加在贴地姿态上。");
+    }
     if(i>0&&result.solved[i]){
         auto diff=result.after[i*3+2]-V3{g.x,g.y,g.z};
         float mm=1000*o.size.y*std::hypot(diff.x,diff.y,diff.z);
@@ -156,18 +157,18 @@ void sourceControls(App& a,Object3D& o,const GltfModel* donor){
             ui::EndCombo();
         }
         rigSlider(s,"传递权重",r.mix);
-    }else ui::TextWrapped("导入含骨骼与动画的独立 GLB，即可用它驱动当前角色。");
+    }else ui::TextWrapped("选择带骨骼动画的 GLB 作为动作源。");
     rigSlider(s,"IK 强度",r.strength);
     int id=r.state;
     rigField("应用状态");
     if(ui::Combo("##slot",&id,motionLabels,8)){s.mark();r.state=id;rig.reset();}
-    ui::TextDisabled("只覆盖该状态，保留其他动作");
+    ui::SetItemTooltip("只替换选中状态的动作");
 }
 void bindingControls(App& a,BodyRig& r,const BodyReport& result,const GltfModel& model,const GltfModel* donor){
     auto& lab=motionLab;
-    ui::Checkbox("编辑源骨架",&lab.sourceMap);
+    ui::Checkbox("编辑源映射",&lab.sourceMap);
     auto* m=lab.sourceMap?donor:&model;
-    if(!m){ui::TextDisabled("请先在动作源里选择模型");return;}
+    if(!m){ui::TextDisabled("先选择动作源模型");return;}
     auto& indices=lab.sourceMap?r.sourceMap:r.targetMap;
     auto& mapped=lab.sourceMap?result.source:result.target;
     auto label=[&](int index){
@@ -187,16 +188,16 @@ void bindingControls(App& a,BodyRig& r,const BodyReport& result,const GltfModel&
         }
         ui::PopID();
     }
-    if(ui::Button("还原自动映射",{-1,0})){a.s.mark();indices=inferJoints;}
+    if(ui::Button("恢复自动映射",{-1,0})){a.s.mark();indices=inferJoints;}
 }
 void bodyPanel(App& a,Object3D& o,const GltfModel& model){
     auto& s=a.s;auto& lab=motionLab;
     float fs=ui::GetFontSize(),total=avail();
     auto& r=o.body;
     bool enabled=r.enabled;
-    if(ui::Checkbox("启用",&enabled)){s.mark();r.enabled=enabled;}
-    ui::SameLine();ui::Checkbox("原动作对照",&lab.bypass);
-    ui::SetItemTooltip("仅临时关闭场景预览中的重定向和全身 IK");
+    if(ui::Checkbox("启用全身 IK",&enabled)){s.mark();r.enabled=enabled;}
+    ui::SameLine();ui::Checkbox("预览原动作",&lab.bypass);
+    ui::SetItemTooltip("仅在场景预览中停用重定向和全身 IK");
     Object3D test=o;
     test.motion=Motion3D(r.state);test.clip=stateName(o,r.state);
     test.animationSpeed=1;test.animTime=rig.clock;

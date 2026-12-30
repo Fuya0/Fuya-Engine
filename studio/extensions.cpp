@@ -1,8 +1,13 @@
 #include "extensions.hpp"
 #include <windows.h>
-#include <lua.hpp>
+// Match fuya_lua's C++ linkage. Lua errors unwind native callback locals.
+#include <lua.h>
+#include <lauxlib.h>
+#include <lualib.h>
+#include <exception>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -109,7 +114,8 @@ struct Run {
     int selected{},edits{},outputCount{};
     std::vector<std::string> messages;
     Scene draft;
-    bool active{},faulted{};
+    bool active{},faulted{},declared{};
+    std::string issue;
 };
 Run& context(lua_State* l){
     void* p{};
@@ -157,9 +163,69 @@ Run& editing(lua_State* l,bool only3d=false){
     if(++r.edits>128)luaL_error(l,"一次命令最多 128 项变更");
     return r;
 }
+std::string_view argText(lua_State* l,int i){
+    luaL_checktype(l,i,LUA_TSTRING);
+    size_t n{};
+    const auto* text=lua_tolstring(l,i,&n);
+    return {text,n};
+}
+const PluginFeature* feature(std::string_view name){
+    for(auto& entry:pluginFeatures)if(name==entry.name)return &entry;
+    return nullptr;
+}
+int supports(lua_State* l){
+    lua_pushboolean(l,feature(argText(l,1))!=nullptr);return 1;
+}
+int hasCapability(lua_State* l){
+    const auto* entry=feature(argText(l,1));
+    const auto& r=context(l);
+    lua_pushboolean(l,r.declared&&entry&&r.ext->contract.allows(entry->access));return 1;
+}
+PluginContract contract(lua_State* l){
+    PluginContract result;
+    if(lua_isnoneornil(l,4)){
+        // Preserve the original editor API without granting future features.
+        result.capabilities=unsigned(PluginAccess::Read)|unsigned(PluginAccess::Edit)|
+            unsigned(PluginAccess::Create)|unsigned(PluginAccess::Settings);
+        return result;
+    }
+    luaL_checktype(l,4,LUA_TTABLE);
+    lua_pushnil(l);
+    while(lua_next(l,4)){
+        const auto key=argText(l,-2);
+        if(key!="api"&&key!="capabilities")luaL_error(l,"未知插件声明选项");
+        lua_pop(l,1);
+    }
+    lua_getfield(l,4,"api");
+    if(!lua_isinteger(l,-1)||lua_tointeger(l,-1)!=pluginApiVersion)
+        luaL_error(l,"插件 API 不兼容，编辑器支持版本 %d",pluginApiVersion);
+    result.api=pluginApiVersion;
+    lua_pop(l,1);
+    lua_getfield(l,4,"capabilities");
+    luaL_checktype(l,-1,LUA_TTABLE);
+    const int list=lua_gettop(l);
+    const size_t n=lua_rawlen(l,list);
+    size_t total{};
+    lua_pushnil(l);
+    while(lua_next(l,list)){
+        if(!lua_isinteger(l,-2)||lua_tointeger(l,-2)<1||size_t(lua_tointeger(l,-2))>n)
+            luaL_error(l,"capabilities 必须为连续数组");
+        const auto* entry=feature(argText(l,-1));
+        if(!entry)luaL_error(l,"未知插件能力 %s",lua_tostring(l,-1));
+        if(result.allows(entry->access))luaL_error(l,"重复的插件能力 %s",lua_tostring(l,-1));
+        result.capabilities|=unsigned(entry->access);
+        ++total;
+        lua_pop(l,1);
+    }
+    if(total!=n)luaL_error(l,"capabilities 必须为连续数组");
+    lua_pop(l,1);
+    return result;
+}
 int describe(lua_State* l){
     auto& r=context(l);
-    if(r.active) return luaL_error(l,"命令执行时不能更改插件信息");
+    if(r.active||r.declared)return luaL_error(l,"每个插件只能在加载时声明一次");
+    r.ext->contract=contract(l);
+    r.declared=true;
     r.ext->title=message(l,1,80);r.ext->version=message(l,2,32);r.ext->description=message(l,3,320);
     return 0;
 }
@@ -171,6 +237,15 @@ int reg(lua_State* l){
     commands.push_back(message(l,1,96));
     auto& title=commands.back();
     if(std::count(commands.begin(),commands.end(),title)>1)return luaL_error(l,"插件命令重名");
+    auto& ids=r.ext->commandIds;
+    if(lua_isnoneornil(l,3))ids.push_back(title);
+    else{
+        auto id=argText(l,3);
+        if(id.empty()||id.size()>64||id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")!=id.npos)
+            return luaL_error(l,"命令 ID 只允许 1 至 64 个英文字符、数字、点、下划线或短横线");
+        ids.emplace_back(id);
+    }
+    if(std::count(ids.begin(),ids.end(),ids.back())>1)return luaL_error(l,"命令 ID 重复");
     lua_pushvalue(l,2);
     r.handlers[commands.size()-1]=luaL_ref(l,LUA_REGISTRYINDEX);
     return 0;
@@ -207,7 +282,9 @@ Entity* entity(Run& r,int id){
     for(auto& e:r.draft.entities)if(e.id==id)return &e;
     return nullptr;
 }
-constexpr const char* roles[]{"decor","platform","player","pickup","exit","hazard","mover","spring"};
+constexpr const char* roles[]{"decor","platform","player","pickup","exit","hazard","mover","spring",
+                              "enemy","wall","crate","heal","beacon","light"};
+static_assert(std::size(roles)==size_t(Role3D::Light)+1);
 int selected(lua_State* l){
     auto& r=context(l);
     const int id=lua_isnoneornil(l,1)?r.selected:integer(l,1,1000000);
@@ -218,7 +295,8 @@ int selected(lua_State* l){
     const auto put=[&](const char* key,float x){lua_pushnumber(l,x);lua_setfield(l,-2,key);};
     lua_pushinteger(l,id);lua_setfield(l,-2,"id");
     lua_pushinteger(l,o?o->color:e->color);lua_setfield(l,-2,"color");
-    lua_pushstring(l,o?roles[int(o->role)]:"entity");lua_setfield(l,-2,"role");
+    lua_pushstring(l,!o?"entity":size_t(o->role)<std::size(roles)?roles[int(o->role)]:"unknown");
+    lua_setfield(l,-2,"role");
     lua_pushstring(l,o?o->name.c_str():e->name.c_str());lua_setfield(l,-2,"name");
     put("x",o?o->pos.x:e->x);put("y",o?o->pos.y:0);put("z",o?o->pos.z:e->y);
     put("w",o?o->size.x:e->w);put("h",o?o->size.y:1);put("d",o?o->size.z:e->h);
@@ -266,7 +344,7 @@ int spawn(lua_State* l){
     if(world.objects.size()>=1024)return luaL_error(l,"3D 场景已满");
     const auto kind=luaL_checkstring(l,1);
     const auto index=std::find(std::begin(roles),std::end(roles),std::string_view(kind))-std::begin(roles);
-    if(index>=std::ssize(roles))return luaL_error(l,"未知类型");
+    if(index>int(Role3D::Spring))return luaL_error(l,"该角色不支持直接创建");
     if(index==int(Role3D::Player)&&std::any_of(world.objects.begin(),world.objects.end(),
         [](auto& o){return o.role==Role3D::Player;}))return luaL_error(l,"场景已有玩家");
     if(world.nextId()==INT_MAX)return luaL_error(l,"对象 ID 超出限制");
@@ -284,6 +362,115 @@ int spawn(lua_State* l){
     lua_pushinteger(l,o.id);return 1;
 }
 
+ComponentSpace dimension(const Run& r){
+    return r.draft.space.enabled?ComponentSpace::Spatial:ComponentSpace::Planar;
+}
+std::vector<Component>* attached(lua_State* l,int id){
+    auto& r=context(l);
+    if(r.draft.space.enabled){
+        if(auto* o=r.draft.space.find(id))return &o->behaviors;
+    }else if(auto* e=entity(r,id))return &e->behaviors;
+    return nullptr;
+}
+int components(lua_State* l){
+    const auto& r=context(l);
+    auto describe=[&](const ComponentDescriptor& item){
+        lua_createtable(l,0,6);
+        lua_pushlstring(l,item.key.data(),item.key.size());lua_setfield(l,-2,"key");
+        lua_pushstring(l,item.label);lua_setfield(l,-2,"label");
+        lua_pushboolean(l,item.needsBody);lua_setfield(l,-2,"needs_body");
+        lua_pushboolean(l,item.singleton);lua_setfield(l,-2,"singleton");
+    };
+    if(lua_isnoneornil(l,1)){
+        lua_newtable(l);int count=0;
+        for(auto& item:componentCatalog())if(item.supports(dimension(r))){
+            describe(item);lua_rawseti(l,-2,++count);
+        }
+        return 1;
+    }
+    const auto* parts=attached(l,integer(l,1,1000000));
+    if(!parts)return luaL_error(l,"找不到组件所属对象");
+    const auto& list=*parts;
+    lua_createtable(l,int(list.size()),0);
+    int slot=0;
+    for(auto& part:list){
+        const auto* item=describeComponent(part.kind);
+        if(!item)return luaL_error(l,"未知组件");
+        describe(*item);
+        lua_pushboolean(l,part.enabled);lua_setfield(l,-2,"enabled");
+        lua_createtable(l,0,int(part.params.size()));
+        for(auto& [key,value]:part.params){
+            lua_pushnumber(l,value);lua_setfield(l,-2,key.c_str());
+        }
+        lua_setfield(l,-2,"params");lua_rawseti(l,-2,++slot);
+    }
+    return 1;
+}
+int addPart(lua_State* l){
+    auto& r=editing(l);
+    const auto id=integer(l,1,1000000);
+    auto* parts=attached(l,id);
+    if(!parts)return luaL_error(l,"找不到组件所属对象");
+    auto& list=*parts;
+    const auto* item=findComponent(argText(l,2));
+    if(!item||item->kind==ComponentKind::Script)return luaL_error(l,"请选择内置组件");
+    if(r.draft.space.enabled){
+        if(!r.draft.space.scripted)return luaL_error(l,"请先启用自由组件模式");
+    }else if(item->needsBody||item->kind==ComponentKind::Body){
+        const auto* owner=entity(r,id);
+        if(!owner||screenSpace(*owner)||owner->rigid!=Rigid::Off)
+            return luaL_error(l,"请选择场景实体并关闭原有刚体");
+    }
+    if(!attachComponent(list,item->kind,dimension(r),r.issue))return luaL_error(l,"%s",r.issue.c_str());
+    lua_pushinteger(l,lua_Integer(list.size()));return 1;
+}
+int setParameter(lua_State* l){
+    auto& r=editing(l);
+    auto* parts=attached(l,integer(l,1,1000000));
+    if(!parts)return luaL_error(l,"找不到组件所属对象");
+    auto& list=*parts;
+    const int slot=integer(l,2,int(list.size()));
+    if(!slot)return luaL_error(l,"组件序号从 1 开始");
+    const auto key=argText(l,3);
+    auto& params=list[slot-1].params;
+    const auto it=std::find_if(params.begin(),params.end(),[&](const auto& pair){return pair.first==key;});
+    if(it==params.end())return luaL_error(l,"找不到该组件参数");
+    it->second=luaL_checknumber(l,4);
+    if(!validateComponents(list,r.issue,int(dimension(r))))return luaL_error(l,"%s",r.issue.c_str());
+    return 0;
+}
+
+// No scene callback is published directly. A Lua alias or reassignment of
+// the fuya table cannot bypass access checks held by the native closure.
+struct Binding {const char* name;PluginAccess access;lua_CFunction call;};
+constexpr Binding bindings[]{
+    {"selected",PluginAccess::Read,selected},{"pickups",PluginAccess::Read,pickups},
+    {"is3d",PluginAccess::Read,is3d},{"count",PluginAccess::Read,objectCount},
+    {"components",PluginAccess::Read,components},{"spawn",PluginAccess::Create,spawn},
+    {"move",PluginAccess::Edit,moveOne},{"tint",PluginAccess::Edit,tint},
+    {"set_parameter",PluginAccess::Edit,setParameter},{"attach_component",PluginAccess::Edit,addPart},
+    {"theme",PluginAccess::Settings,theme},{"sun",PluginAccess::Settings,sun},
+    {"goal",PluginAccess::Settings,goal},{"hud",PluginAccess::Settings,hud}
+};
+int invoke(lua_State* l){
+    const auto& entry=bindings[size_t(lua_tointeger(l,lua_upvalueindex(1)))];
+    const auto& r=context(l);
+    if(!r.active){
+        if(entry.access==PluginAccess::Read&&r.ext->contract.api==0)return entry.call(l);
+        return luaL_error(l,"场景 API 仅可在命令中调用");
+    }
+    if(!r.ext->contract.allows(entry.access)){
+        for(auto& feature:pluginFeatures)if(entry.access==feature.access)
+            return luaL_error(l,"%s 需要声明 %s",entry.name,feature.name.data());
+        return luaL_error(l,"该操作不可用");
+    }
+    return entry.call(l);
+}
+// Lua itself throws an opaque pointer. Only translate native exceptions.
+template<lua_CFunction Fn> int guarded(lua_State* l){
+    try { return Fn(l); }
+    catch(const std::exception&) { return luaL_error(l,"native plugin operation failed"); }
+}
 int boot(lua_State* l){
     luaL_requiref(l,"_G",luaopen_base,1);lua_pop(l,1);
     luaL_requiref(l,"math",luaopen_math,1);lua_pop(l,1);
@@ -291,13 +478,18 @@ int boot(lua_State* l){
             "setmetatable","getmetatable","rawget","rawset","rawequal","rawlen"}){
         lua_pushnil(l);lua_setglobal(l,key);
     }
-    static const luaL_Reg api[]={{"plugin",describe},{"command",reg},{"log",emit},{"selected",selected},
-        {"spawn",spawn},{"sun",sun},{"theme",theme},{"goal",goal},{"move",moveOne},{"pickups",pickups},
-        {"tint",tint},{"is3d",is3d},{"count",objectCount},{"hud",hud},{nullptr,nullptr}};
-    luaL_newlib(l,api);lua_setglobal(l,"fuya");
+    static const luaL_Reg api[]={{"plugin",guarded<describe>},{"command",guarded<reg>},{"log",guarded<emit>},
+        {"supports",guarded<supports>},{"has_capability",guarded<hasCapability>},{nullptr,nullptr}};
+    luaL_newlib(l,api);
+    lua_pushinteger(l,pluginApiVersion);lua_setfield(l,-2,"api_version");
+    for(size_t i=0;i<std::size(bindings);++i){
+        lua_pushinteger(l,lua_Integer(i));lua_pushcclosure(l,guarded<invoke>,1);
+        lua_setfield(l,-2,bindings[i].name);
+    }
+    lua_setglobal(l,"fuya");
     return 0;
 }
-bool evaluate(Extension& out,Run& r,int index,const Extension* previous=nullptr) {
+void evaluate(Extension& out,Run& r,int index,const Extension* previous=nullptr,const Scene* scene=nullptr,int selectedId=0) {
     if(out.source.empty()||out.source.size()>maxSource||wide(out.source).empty()||out.source.find('\0')!=out.source.npos)
         throw std::runtime_error("插件必须为 UTF-8 Lua 文本，大小不超过 128 KiB");
     std::unique_ptr<lua_State,decltype(&lua_close)> owner(lua_newstate(limited,&r),lua_close);
@@ -309,19 +501,28 @@ bool evaluate(Extension& out,Run& r,int index,const Extension* previous=nullptr)
         size_t n{};auto* text=lua_type(l,-1)==LUA_TSTRING?lua_tolstring(l,-1,&n):nullptr;
         throw std::runtime_error(text?std::string(text,std::min(n,size_t(512))):"插件执行错误");
     };
-    lua_pushcfunction(l,boot);ok(lua_pcall(l,0,0,0));
+    lua_pushcfunction(l,guarded<boot>);ok(lua_pcall(l,0,0,0));
     auto source=std::string_view(out.source);
     if(source.starts_with("\xef\xbb\xbf"))source.remove_prefix(3);
     ok(luaL_loadbufferx(l,source.data(),source.size(),"@plugin","t"));ok(lua_pcall(l,0,0,0));
     if(out.commands.empty()||out.title.empty())throw std::runtime_error("必须调用 fuya.plugin 并注册至少一个命令");
     if(index>=0){
-        if(!previous||out.commands!=previous->commands||index>=int(out.commands.size()))
+        if(!previous||!scene||out.commands!=previous->commands||out.commandIds!=previous->commandIds||
+           out.contract!=previous->contract||out.title!=previous->title||out.version!=previous->version||
+           out.description!=previous->description||index>=int(out.commands.size()))
             throw std::runtime_error("插件注册结果不一致，请重新加载");
-        r.active=true;
+        // Registration sees only an empty world, even on later invocations.
+        r.draft=*scene;r.selected=selectedId;r.active=true;
         lua_rawgeti(l,LUA_REGISTRYINDEX,r.handlers[index]);ok(lua_pcall(l,0,0,0));
     }
-    out.enabled=true;
-    return true;
+}
+// Publish only validated snapshots. No Lua closures, VM state or stale
+// shortcuts survive the exchange; the next call gets a new isolated VM.
+void publish(Extension& ext,Extension candidate){
+    static std::atomic<std::uint64_t> generation{0};
+    candidate.generation=++generation;
+    candidate.enabled=true;
+    ext=std::move(candidate);
 }
 }
 
@@ -336,17 +537,29 @@ bool readPlugin(const Extension& ext,std::string& code,std::string& error) {
     error.clear();return true;
 }
 
+PluginCommand Extension::bind(std::string_view id)const{
+    if(!enabled||std::find(commandIds.begin(),commandIds.end(),id)==commandIds.end())return {};
+    return {generation,std::string(id)};
+}
 bool enablePlugin(Extension& ext) {
     try{
-        Extension next;next.file=ext.file;next.sample=ext.sample;
-        if(!readPlugin(ext,next.source,ext.error))return false;
+        Extension next;next.file=ext.file;
+        std::string issue;
+        if(!readPlugin(ext,next.source,issue))throw std::runtime_error(issue);
+        next.sample=ext.sample&&ext.source==next.source;
         Run r;
         evaluate(next,r,-1);
-        ext=std::move(next);return true;
-    }catch(const std::exception& e){ext.error=e.what();return false;}
+        publish(ext,std::move(next));return true;
+    }catch(const std::exception& e){
+        ext.error=e.what();
+        if(ext.enabled){ext.changed=true;ext.reloadError=ext.error;}
+        return false;
+    }
 }
 void disablePlugin(Extension& ext){
-    ext.enabled=ext.changed=false;ext.error.clear();ext.commands.clear();ext.source.clear();
+    Extension inactive;inactive.file=ext.file;
+    inactive.title=utf8(ext.file.stem().wstring());
+    ext=std::move(inactive);
 }
 void discoverPlugins(PluginHost& host,const fs::path& folder){
     try{
@@ -374,7 +587,8 @@ void discoverPlugins(PluginHost& host,const fs::path& folder){
             }else{
                 for(auto& sample:examples)if(path.filename()==sample.file&&readPlugin(value,source,err)&&source==sample.source){
                     // Evaluate exactly the reviewed built-in bytes, never a second disk read.
-                    value.sample=true;value.source=sample.source;Run r;evaluate(value,r,-1);
+                    Extension builtin;builtin.file=path;builtin.sample=true;builtin.source=sample.source;
+                    Run r;evaluate(builtin,r,-1);publish(value,std::move(builtin));
                 }
             }
             found.push_back(std::move(value));
@@ -387,19 +601,20 @@ bool createPlugin(PluginHost& host,fs::path& created){
     // New templates are discovered like any other external source. The
     // author must explicitly validate and enable them in the editor.
     static const std::string source=R"lua(-- 仅在编辑器执行。修改名称、颜色和命令后，点击“保存并启用”。
-fuya.plugin("本地工具", "1.0", "对当前选中对象运行自定义命令。")
+fuya.plugin("本地工具", "1.0", "对当前选中对象运行自定义命令。",
+    {api=1, capabilities={"scene.read", "object.write"}})
 
 fuya.command("染成琥珀色", function()
     local obj = assert(fuya.selected(), "请先选择一个对象")
     fuya.tint(obj.id, 0xffb84d)
     fuya.log("已更新 " .. obj.name)
-end)
+end, "tint")
 
 fuya.command("向前移动", function()
     local obj = assert(fuya.selected(), "请先选择一个对象")
     local dz = fuya.is3d() and 1 or 16
     fuya.move(obj.id, 0, 0, dz)
-end)
+end, "move")
 )lua";
     if(host.root.empty()||host.plugins.size()>=64){host.error="插件目录不可用或已达到 64 个上限";return false;}
     for(int i=1;i<=64;++i){
@@ -430,25 +645,31 @@ bool editPlugin(Extension& ext,const std::string& original,const std::string& so
                 DeleteFileW(temp.c_str());throw std::runtime_error("无法保存插件");
             }
         }
-        ext=std::move(checked);error.clear();return true;
+        publish(ext,std::move(checked));error.clear();return true;
     }catch(const std::exception& e){error=e.what();return false;}
 }
 bool executePlugin(Extension& ext,int index,Session& s,int& id){
-    if(s.running||!ext.enabled||index<0||index>=int(ext.commands.size()))
-        return s.say(L"请停止试玩并启用插件",true);
+    if(index<0||size_t(index)>=ext.commandIds.size())return s.say(L"插件命令不可用",true);
+    return executePlugin(ext,ext.bind(ext.commandIds[index]),s,id);
+}
+bool executePlugin(Extension& ext,const PluginCommand& command,Session& s,int& id){
+    if(s.running||!ext.enabled)return s.say(L"请停止试玩并启用插件",true);
+    const auto handler=std::find(ext.commandIds.begin(),ext.commandIds.end(),command.id);
+    if(!command.generation||ext.generation!=command.generation||handler==ext.commandIds.end())
+        return s.say(L"插件命令已过期，请重新选择",true);
+    const int index=int(handler-ext.commandIds.begin());
     try{
         // A fresh isolated VM works on a private scene copy. Failed commands
         // commit neither state nor undo records, even if several edits ran.
-        Run r;r.draft=static_cast<const Scene&>(s.project);
-        r.selected=r.draft.space.enabled?id:s.selection;
+        Run r;
         Extension loaded;loaded.source=ext.source;
-        evaluate(loaded,r,index,&ext);
+        evaluate(loaded,r,index,&ext,&s.project,s.project.space.enabled?id:s.selection);
         if(r.draft!=static_cast<const Scene&>(s.project)){
-            s.mark();
+            s.mark(ext.title+" / "+ext.commands[index]);
             static_cast<Scene&>(s.project)=std::move(r.draft);
             if(s.project.space.enabled){id=r.selected;s.selection=0;}
         }
-        if(s.logSink)for(auto& line:r.messages)s.logSink(L"[插件] "+wide(line),false);
+        if(s.logSink)for(auto& line:r.messages)s.notifyLog(L"[插件] "+wide(line),false);
         ext.error.clear();return s.say(L"已执行  "+wide(ext.title)+L"  /  "+wide(ext.commands[index]));
     }catch(const std::exception& e){
         ext.error=e.what();return s.say(L"插件未应用  "+wide(ext.error),true);

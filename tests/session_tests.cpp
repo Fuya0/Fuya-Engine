@@ -21,17 +21,19 @@ struct Workspace {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::path blank = root / L"空白项目" / L"航行测试.fuya";
     fs::path sample = root / "sample" / "sample.fuya";
+    fs::path history = root / "history" / "history.fuya";
 
     fs::path multi=root/"multi"/"multi.fuya";
     fs::path campaign=root/"campaign"/"start.fuya";
     fs::path range=root/"range"/"range.fuya";
     fs::path tree=root/"tree"/"tree.fuya";
+    fs::path scripts=root/"script-3d"/"scripts.fuya";
     Workspace() { check(fs::create_directory(root), "workspace collision"); }
     ~Workspace() {
         std::error_code ec;
-        for (const auto& file : {blank, sample, multi, campaign, range, tree}) {
+        for (const auto& file : {blank, sample, multi, campaign, range, tree, history, scripts}) {
             const auto assets = file.parent_path() / "assets";
-            for (const auto* name : {"motion.lua", "pickup.wav", "orbit.lua", "fly.lua"}) fs::remove(assets / name, ec);
+            for (const auto* name : {"motion.lua", "pickup.wav", "orbit.lua", "fly.lua", "rotate.lua", "rotate2.lua"}) fs::remove(assets / name, ec);
             fs::remove(assets, ec);
             fs::remove(file, ec);
             fs::remove(file.parent_path(), ec);
@@ -111,7 +113,30 @@ void testPrefabAssembly(const fs::path& root) {
     check(withTexture&&destination.assets.size()==2&&destination.assets[0].data=="old"&&
           destination.asset(destination.space.prototypes.back().albedoMap)->data=="new","case-insensitive asset collision");
     check(pref::copyModel(destination,textured,textured.space,source,"副本",err)&&destination.assets.size()==2,"reuse matching dependency");
+    Project scripted;
+    scripted.space.enabled=scripted.space.scripted=true;
+    gem.albedoMap.clear();
+    gem.behaviors={{"spin.lua",true,{{"rpm",7.5}}},{"spin.lua",false,{}}};
+    scripted.space.objects={gem};
+    int scriptModel=pref::capture(scripted.space,{17},"脚本灯");
+    auto count=destination.assets.size();old=destination.space;
+    check(scriptModel&&!pref::copyModel(destination,scripted,scripted.space,scriptModel,"脚本灯",err)&&
+          destination.space==old&&destination.assets.size()==count,"missing script blocks prefab transfer");
+    scripted.assets.push_back({"spin.lua",Kind::Lua,"function update(self,dt) end"});
+    destination.assets.push_back({"SPIN.LUA",Kind::Lua,"-- existing"});
+    int clone=pref::copyModel(destination,scripted,scripted.space,scriptModel,"脚本灯",err);
+    check(clone&&destination.assets.size()==count+2,"copy a shared Lua dependency only once");
+    const auto& scripts=destination.space.prototypes.back().behaviors;
+    check(scripts.size()==2&&scripts[0].params.at("rpm")==7.5&&!scripts[1].enabled&&scripts[0].script==scripts[1].script&&
+          scripts[0].script!="spin.lua"&&destination.asset(scripts[0].script)&&
+          destination.asset(scripts[0].script)->data==scripted.assets[0].data,"Lua collision remaps both components");
+    auto scriptFile=root/"script-kit"/"kit.fuya";
+    check(pref::exportModel(scripted,scriptModel,scriptFile,err)&&loadProject(kit,scriptFile,err)&&kit.space.scripted&&
+          kit.space.objects.at(0).behaviors==gem.behaviors&&kit.asset("spin.lua"),"portable script prefab");
     std::error_code ec;
+    fs::remove(scriptFile.parent_path()/"assets"/"spin.lua",ec);
+    fs::remove(scriptFile.parent_path()/"assets",ec);
+    fs::remove(scriptFile,ec);fs::remove(scriptFile.parent_path(),ec);
     fs::remove(portable,ec);fs::remove(portable.parent_path(),ec);fs::remove(file,ec);
 }
 
@@ -134,6 +159,259 @@ void testPrefabHistory(){
     editor.undo();check(m==before,"whole instance edit undo");
     editor.undo();check(validPrefabs(m)&&m.objects.size()==2,"undo placement");
 }
+void testBehaviors(const fs::path& file){
+    Session s;
+    check(s.skyway(file,true,true)&&s.open(file),"create and reopen free 3D");
+    auto& p=s.project;
+    auto& m=p.space;
+    check(m.enabled&&m.scripted&&!m.adventure&&m.objects.empty()&&p.entities.empty()&&!p.hud&&
+          !m.camera.follow&&p.width==1280&&p.height==720,"free 3D starts empty");
+    check(s.addScene("分场景")&&m.scripted&&!m.camera.follow&&m.objects.empty(),"new scene inherits script mode");
+    s.undo();
+    Object3D first;first.id=41;first.name="蓝方";
+    Object3D second;second.id=42;second.name="红方";second.pos.x=3;
+    m.objects={first,second};
+    m.scripted=false;
+    check(!s.newBehavior(55)&&!s.attachBehavior(41,"absent.lua")&&!m.scripted&&p.assets.empty(),"invalid targets are atomic");
+    check(s.newBehavior(41)&&m.scripted&&!s.dirty&&p.assets.size()==1&&
+          m.find(41)->behaviors.at(0).params.at("speed")==50,"create and bind script in one operation");
+    s.undo();
+    check(!m.scripted&&p.assets.empty()&&m.find(41)->behaviors.empty(),"undo restores rules and assets");
+    s.undo(true);
+    check(m.scripted&&p.asset("rotate.lua")&&m.find(41)->behaviors.at(0).script=="rotate.lua","redo restores script");
+    check(s.newBehavior(41)&&s.attachBehavior(42,"rotate.lua")&&p.assets.size()==2,"multiple and shared bindings");
+    auto components=[&]() -> auto& {return m.find(41)->behaviors;};
+    check(components().size()==2&&components()[1].script=="rotate2.lua","unique new script");
+    s.mark("编辑脚本参数");
+    components()[1].params={{"stride",2.25}};
+    m.find(42)->behaviors[0].params["speed"]=100;
+    s.mark("调整脚本顺序");
+    std::swap(components()[0],components()[1]);components()[1].enabled=false;
+    s.undo();
+    check(components()[0].enabled&&components()[0].script=="rotate.lua"&&components()[1].params.at("stride")==2.25,
+          "undo component order and edits");
+    s.undo(true);
+    check(!components()[1].enabled&&components()[0].script=="rotate2.lua","redo component order");
+    s.mark("移除脚本");
+    components().erase(components().begin());
+    s.undo();
+    check(components().size()==2&&!s.removeResource(0)&&!s.removeResource(1),"undo removal and protect references");
+    const std::string move=R"lua(function update(self,dt)
+    local obj=get3d(self.id)
+    set3d(self.id, {x=obj.x+param('stride',0)})
+end)lua";
+    check(s.editScript("rotate2.lua",move)&&s.save()&&s.open(file)&&m.scripted&&components().size()==2&&
+          !components()[1].enabled&&components()[0].params.at("stride")==2.25,"serialized ordered components");
+    check(s.play()&&s.step({})&&s.game.error().empty(),"play script components");
+    auto live=[&](int id) -> const Object3D& {return *s.game.world().space.find(id);};
+    check(live(41).pos.x==2.25f&&live(41).rotation.y==0&&live(42).rotation.y>0&&m.find(41)->pos.x==0,
+          "independent scripts and disabled instance");
+    check(!s.newBehavior(41)&&!s.attachBehavior(41,"rotate.lua"),"protect scene during play");
+    check(s.editScript("rotate2.lua","function update(self,dt) set3d(self.id,{x=8}) end")&&
+          s.step({})&&live(41).pos.x==8&&!s.failed,"hot reload 3D component");
+    const float before=live(42).rotation.y;
+    check(!s.editScript("rotate2.lua","function update(")&&s.failed&&s.step({})&&
+          live(41).pos.x==8&&live(42).rotation.y>before,"bad update preserves live script");
+    s.stop();
+    check(s.attachBehavior(41,"rotate.lua"),"second instance of the same script");
+    components()[1].enabled=true;
+    components()[2].params["speed"]=70;
+    check(s.play()&&s.step({})&&s.game.error().empty()&&std::abs(live(41).rotation.y-1.f)<.001f&&
+          live(42).rotation.y>0&&live(42).rotation.y<1&&live(41).pos.x==8,
+          "three active components run in order with independent numeric parameters");
+    s.stop();
+    check(s.addScene("副场景")&&!s.removeResource(0)&&!s.removeResource(1),"references in another scene");
+    s.undo();
+    while(components().size()<16)check(s.attachBehavior(41,"rotate.lua"),"attach up to component limit");
+    check(!s.attachBehavior(41,"rotate.lua")&&!s.newBehavior(41)&&components().size()==16&&p.assets.size()==2,
+          "component capacity");
+}
+
+void testDriveComparison(){
+    Session session;
+    auto& p=session.project;
+    auto& m=p.space;m.enabled=m.scripted=true;
+    auto& t=m.terrain;t.n=129;t.span=32;t.deformable=true;
+    t.heights.resize(t.n*t.n);t.mud.resize(t.n*t.n,155);t.paint.resize(t.n*t.n);
+    auto body=makeComponent(ComponentKind::Body,true);
+    body.params["mass"]=1200;body.params["mode"]=1;body.params["gravity"]=-18;body.params["rotate"]=1;
+    auto vehicle=makeComponent(ComponentKind::Vehicle,true);
+    vehicle.params["fullWheel"]=1;vehicle.params["drivetrain"]=1;vehicle.params["damage"]=1;
+    Object3D car;car.name="test";car.id=1;car.size={2,.7f,3.6f};car.pos={0,.87f,-6};
+    car.behaviors={body,vehicle};m.objects={car};
+    const auto design=m;
+    check(session.play(true),"blank terrain vehicle");
+    auto& game=session.game;
+    Pad pad;pad.up=true;
+    for(int i=0;i<150;++i){
+        pad.toggleLock=i>=12&&i<18;pad.toggleLow=i==19;
+        if(i==53)session.driveEdit={1,0,533};
+        check(session.step(pad)&&game.error().empty(),"capture controls");
+    }
+    const auto end=game.world().space;
+    const auto* live=end.find(1);
+    check(live->drive.locked&&live->drive.low&&live->behaviors[1].value("engineTorque")==533,"gear edges and tuning");
+    check(design==m&&end.terrain.heights!=t.heights,"runtime ruts must be isolated");
+    check(game.seekPhysics(28)&&game.world().space.find(1)->behaviors[1].value("engineTorque")==420,"rewind tuning");
+    check(game.seekPhysics(150)&&game.world().space==end,"exact replay with tuning and ruts");
+    check(session.compareDrive(1),"paired playback");
+    for(int n=0;n<200&&session.comparison&&session.comparison->trials[0];++n)session.advanceComparison();
+    check(session.comparison&&session.comparison->frame==150,"complete both trials");
+    for(auto& r:session.comparison->values)check(r.rut>0&&r.contacts>0&&std::isfinite(r.slip),"trial statistics");
+    check(game.world().space==end&&game.history().cursor==150&&m==design,"isolated comparison");
+    check(session.commitDrive(1)&&session.undoCount()==1&&m.terrain==design.terrain,"single tuning transaction");
+    session.stop();session.undo();check(m==design,"revert live tuning");
+    session.undo(true);check(m.objects[0].behaviors[1].value("engineTorque")==533,"redo tuning");
+    p.assets.push_back({"probe.lua",Kind::Lua,R"lua(
+        local ticks=0
+        function update(self,dt)
+            local h,m,r,w=terrain_sample(0,-6)
+            assert(h and m>0 and r and w)
+            ticks=ticks+1
+            if ticks==20 then assert(vehicle_command(self.id,1)) end
+        end
+    )lua"});
+    m.objects[0].behaviors.emplace_back().script="probe.lua";
+    check(session.play(true),"soil probe startup");
+    for(int i=0;i<90;++i)check(session.step(pad)&&game.error().empty(),"Lua terrain probe");
+    const auto scripted=game.world().space;
+    check(scripted.find(1)->drive.locked&&game.driveInputs().empty(),"Lua lock command");
+    auto seek=[&](int frame){
+        for(int i=0;i<100;++i){
+            if(game.seekPhysics(frame))return true;
+            if(game.history().pending<0)break;
+        }
+        return false;
+    };
+    check(seek(12)&&!game.world().space.find(1)->drive.locked,"Lua rewind before lock");
+    check(seek(90)&&game.world().space==scripted,"Lua terrain and lock restore");
+    std::string why;
+    p.assets.back().data+="\n-- changed script";
+    check(game.reload(p,why)&&game.world().space==scripted,"script reload preserves soil, wheels and vehicle");
+    check(session.step(pad)&&game.error().empty()&&game.world().space.find(1)->drive.locked,"continue after reload");
+}
+
+void testPhysicsReplay(){
+    Project p;p.space.enabled=p.space.scripted=true;
+    auto body=makeComponent(ComponentKind::Body,true);
+    auto vehicle=makeComponent(ComponentKind::Vehicle,true);
+    auto collider=makeComponent(ComponentKind::Collider,true);
+    collider.params["sx"]=2;collider.params["sy"]=.68;collider.params["sz"]=3.6;
+    Object3D road;road.name="ground";road.pos={0,-1,100};road.size={20,2,500};
+    road.id=1;road.behaviors={body};
+    Object3D car;car.name="rig";car.pos={0,.8f,0};car.size={2,.7f,3.6f};car.id=2;
+    body.params["mass"]=1200;body.params["mode"]=1;body.params["gravity"]=-18;
+    car.behaviors={body,vehicle,collider};
+    auto& logic=car.behaviors.emplace_back(makeComponent(ComponentKind::Logic,true));
+    auto after=makeLogicNode(LogicOp::After,1,0,0);after.next=2;after.value=1.337f;
+    logic.logic.nodes={after,makeLogicNode(LogicOp::AddScore,2,0,0)};
+    p.space.objects={road,car};
+    Game game;std::string why;
+    check(game.start(p,why),"start replay test");game.debugLogic();
+    Pad drive;drive.up=true;
+    for(int i=0;i<357;i++)game.tick(1.f/120,drive);
+    const auto end=game.world();
+    check(end.score==1&&end.space.objects[1].pos.z>18&&game.history().last==357,"drive and record");
+    auto reached=[&]{
+        auto& now=game.world();
+        return now.score==end.score&&now.variables==end.variables&&now.space.objects==end.space.objects&&
+            now.space.camera==end.space.camera&&now.time==end.time;
+    };
+    check(game.seekPhysics(0)&&game.world().score==0,"seek to initial state");
+    check(game.seekPhysics(357)&&reached(),"seek exact wheel state and graph result");
+    check(game.seekPhysics(144)&&game.world().score==0,"restore boundary");
+    for(int i=144;i<357;i++)game.tick(1.f/120,drive);
+    check(reached(),"deterministic re-simulation");
+    check(game.seekPhysics(111),"select brake point");
+    Pad stop;stop.action=true;
+    for(int i=0;i<121;i++)game.tick(1.f/120,stop);
+    check(game.history().last==232&&!game.seekPhysics(357)&&game.world().score==1&&
+          game.world().space.objects[1].pos.z<end.space.objects[1].pos.z-5,"branch replaces old future");
+    for(int i=0;i<1500;i++)game.tick(1.f/120,stop);
+    const auto h=game.history();
+    check(h.first>0&&!game.seekPhysics(h.first-1)&&game.seekPhysics(h.first)&&game.seekPhysics(h.last),
+          "bounded history eviction");
+    check(game.start(p,why)&&game.history().last==0,"restart clears timeline");
+    game.debugLogic(false);game.tick(.25f,drive);
+    check(!game.history().available,"player does not record");
+}
+void testLogicSteps(){
+    Session s;
+    auto& p=s.project;
+    p.space.enabled=p.space.scripted=true;
+    auto& owner=p.space.objects.emplace_back();owner.id=71;owner.name="relay";
+    auto& c=owner.behaviors.emplace_back(makeComponent(ComponentKind::Logic,true));
+    auto node=[](int id,LogicOp op,int next,std::string text="",std::string input=""){
+        auto n=makeLogicNode(op,id,0,0);
+        n.next=next;n.text=text;n.input=input;return n;
+    };
+    using enum LogicOp;
+    c.logic.nodes={node(1,OnStart,2),node(2,Send,0,"ping"),node(3,OnSignal,4,"ping"),
+                   node(4,Call,5,"outer","$arg"),node(5,AddScore,6,"","$result"),node(6,Win,0)};
+    c.logic.find(2)->value=7;
+    c.functions={{"outer",{{node(1,Function,2),node(2,Call,3,"inner","$arg"),node(3,Return,0,"","$result")}}},
+                 {"inner",{{node(1,Function,2),node(2,AddValue,3,"count","$arg"),node(3,Return,0,"","count")}}}};
+    c.functions.back().graph.find(2)->breakpoint=true;
+    check(s.play()&&s.step({})&&s.paused&&s.game.logicPaused(),"signal breakpoint");
+    auto& w=s.game.world();
+    const auto time=w.time;
+    check(w.logicTrace.stack.size()==2&&w.logicTrace.function=="inner"&&w.logicTrace.argument==7&&
+          w.logicTrace.peer==71&&!w.variables.contains("count"),"stop before side effect");
+    s.game.tick(.25f,{});
+    check(w.time==time&&!w.variables.contains("count"),"paused tick must be inert");
+    s.game.resumeLogic(true);s.paused=false;s.step({});
+    check(s.paused&&s.game.logicPaused()&&w.logicTrace.node==3&&w.variables.at("count")==7&&w.time==time,
+          "step exactly one action");
+    s.game.resumeLogic(true);s.paused=false;s.step({});
+    check(s.paused&&w.logicTrace.function=="outer"&&w.logicTrace.result==7,"step out of nested graph");
+    s.game.resumeLogic();s.paused=false;s.step({});
+    check(!s.game.logicPaused()&&w.variables.at("count")==7&&w.score==7&&w.time==time&&w.phase==Phase::Won,
+          "continuation retains signal, result and fixed clock");
+    Game standalone;std::string error;
+    check(standalone.start(p,error),"player start with debug metadata");standalone.tick(.02f,{});
+    check(standalone.world().score==7&&!standalone.logicPaused()&&standalone.world().phase==Phase::Won,
+          "player ignores editor breakpoints");
+    c.functions.back().graph.find(2)->op=Call;
+    c.functions.back().graph.find(2)->text="outer";
+    check(!validateComponents(owner.behaviors,error),"indirect recursive call accepted");
+}
+void testComponentResources(){
+    Session s;
+    auto& p=s.project;
+    p.assets={{"spin.lua",Kind::Lua,"function update() end"},{"hit.wav",Kind::Audio,{}}};
+    auto logic=makeComponent(ComponentKind::Logic,true);
+    logic.enabled=false;
+    auto node=makeLogicNode(LogicOp::Sound,1,0,0);
+    node.text="hit.wav";logic.logic.nodes={node};
+    logic.logic.nodes.push_back(makeLogicNode(LogicOp::Hint,2,0,1));
+    logic.logic.nodes[1].text="hit.wav";
+    auto entry=makeLogicNode(LogicOp::Function,1,0,0);
+    node.id=2;node.text="chime.wav";entry.next=node.id;
+    logic.functions.push_back({"提示音",{{entry,node}}});
+    p.assets.push_back({"chime.wav",Kind::Audio,{}});
+    std::vector<Component> components={{"spin.lua",false,{}},logic};
+    unsigned count=0;
+    visitComponentAssets(components,[&](const std::string& key,std::size_t slot,int id,std::string_view fn){
+        check((key=="spin.lua"&&slot==1&&!id&&fn.empty())||(key=="hit.wav"&&slot==2&&id==1&&fn.empty())||
+              (key=="chime.wav"&&slot==2&&id==2&&fn=="提示音"),"component resource identity");
+        ++count;
+    });
+    check(count==3,"count scripts and sound nodes across all component graphs");
+    auto protect=[&](auto& owner){
+        owner.behaviors=components;
+        check(!s.removeResource(0)&&!s.removeResource(1)&&!s.removeResource(2)&&p.assets.size()==3&&!s.undoCount(),
+              "even disabled components protect their dependencies");
+        owner.behaviors.clear();
+    };
+    protect(p.entities.emplace_back());
+    protect(p.prefabs.emplace_back());
+    auto& next=p.scenes.emplace_back();
+    protect(next.entities.emplace_back());
+    protect(next.space.objects.emplace_back());
+    protect(next.space.prototypes.emplace_back());
+    check(s.removeResource(2)&&s.removeResource(1)&&s.removeResource(0)&&p.assets.empty(),"unbound components release assets");
+}
+
 void testEditing(const fs::path& file) {
     Session s;
     check(s.fresh(file) && s.project.entities.empty() && !s.dirty && s.document == file,
@@ -178,6 +456,64 @@ void replaceScript(const fs::path& path, const std::string& source) {
     out << source;
     out.close();
     check(out.good(), "external script write");
+}
+
+void testHistory(const Workspace& files){
+    Session s;
+    auto revision=s.editRevision();
+    check(s.fresh(files.history)&&s.editRevision()>revision,"start history");
+    check(s.undoLabel().empty()&&s.redoLabel().empty(),"empty history");
+    s.create(Shape::Ship);
+    check(s.undoCount()==1&&s.undoLabel()=="添加飞船"&&s.save()&&!s.dirty,"save point");
+    const auto ship=s.selection;
+    auto x=s.selected()->x;
+    revision=s.editRevision();
+    s.mark("移动飞船");s.move({32,0});
+    s.duplicate();
+    check(s.editRevision()>revision&&s.undoLabel(1)=="移动飞船","action labels");
+    const auto other=s.selection;
+    check(!s.jumpHistory(-4)&&s.selection==other&&s.dirty,"ignore invalid jump");
+    check(s.jumpHistory(-2)&&s.redoCount()==2&&s.redoLabel()=="移动飞船"&&
+        s.selected()->x==x&&s.selection==ship&&!s.dirty,"jump back to saved scene");
+    revision=s.editRevision();
+    check(s.jumpHistory(2)&&s.selection==other&&s.dirty&&s.editRevision()>revision,"jump redo");
+    check(s.jumpHistory(-2),"prepare branch");
+    const auto audio=files.sample.parent_path()/"assets"/"pickup.wav";
+    check(s.addResource(audio)&&!s.redoCount()&&s.project.assets.size()==1,"import starts branch");
+    check(!s.addResource(audio)&&s.undoCount()==2,"failed import keeps history");
+    s.bind("pickup.wav");
+    check(!s.removeResource(0)&&s.undoCount()==3,"cannot remove linked asset");
+    s.undo();
+    check(s.removeResource(0)&&s.project.assets.empty()&&s.redoCount()==0,"detach resource");
+    revision=s.editRevision();
+    check(s.jumpHistory(-2)&&s.project.assets.empty()&&!s.dirty&&s.editRevision()>revision,
+        "undo import and removal across same asset");
+    s.undo(true);
+    check(s.project.assets.size()==1&&s.project.assets.front().data==readScript(audio)&&s.save(),"restore payload");
+    s.undo(true);
+    check(s.project.assets.empty()&&s.dirty&&fs::exists(files.history.parent_path()/"assets"/"pickup.wav"),
+        "resource undo never deletes the file");
+    s.undo();check(!s.dirty,"clean when restoring asset membership");
+    check(s.newScript()&&!s.dirty,"new script autosave");
+    const auto scriptPath=files.history.parent_path()/"assets"/"motion.lua";
+    const std::string external="function update(self,dt) self.angle=self.angle+11 end\n";
+    replaceScript(scriptPath,external);
+    s.watch();
+    s.undo();
+    check(s.dirty&&!s.project.asset("motion.lua")&&s.selected()->script.empty()&&
+        readScript(scriptPath)==external,"undo leaves external script intact");
+    s.undo(true);
+    check(!s.dirty&&s.project.asset("motion.lua")&&s.project.asset("motion.lua")->data==external&&
+        s.selected()->script=="motion.lua","redo restores latest script and link");
+    check(s.play()&&!s.jumpHistory(-1)&&!s.dirty,"preview protects history");
+    s.stop();
+    s.markRecovered();
+    check(s.dirty&&s.undoCount()==0&&s.redoCount()==0,"recovery starts a new branch");
+    s.mark();s.project.width+=4;s.undo();
+    check(s.dirty&&s.project.width==960,"undo retains unsaved recovery");
+    check(s.open(files.history)&&!s.dirty&&!s.undoCount()&&!s.redoCount(),"load resets history");
+    for(int i=0;i<85;++i){s.mark("移动");s.move({1,0});}
+    check(s.undoCount()==64&&s.jumpHistory(-64)&&!s.undoCount()&&s.redoCount()==64,"bounded history");
 }
 
 void testPreview(const fs::path& file) {
@@ -445,9 +781,15 @@ int main() {
         Workspace files;
         testPrefabAssembly(files.root);
         testPrefabHistory();
+        testBehaviors(files.scripts);
+        testComponentResources();
+        testLogicSteps();
+        testPhysicsReplay();
+        testDriveComparison();
         testEditing(files.blank);
         testPreview(files.blank);
         testSample(files.sample);
+        testHistory(files);
         testAuthoring(files.multi);
         testHierarchy(files.tree);
         testConsole();

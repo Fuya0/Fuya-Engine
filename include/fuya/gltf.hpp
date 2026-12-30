@@ -77,6 +77,9 @@ struct GltfPart {
 struct DetailMesh {
     std::vector<GltfVertex> vertices;
     std::vector<std::pair<unsigned,unsigned>> sections;
+    // Maximum vertex motion from the bind mesh in its own coordinate
+    // system. Negative when a collapsed group vanished completely.
+    float maxDisplacement{-1};
 };
 std::vector<GltfVertex> detailVertices(const std::vector<Vertex3D>&);
 DetailMesh makeDetailMesh(const std::vector<GltfVertex>&,const std::vector<GltfPart>&,int level);

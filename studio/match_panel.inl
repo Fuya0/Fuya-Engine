@@ -16,7 +16,7 @@ struct MatcherPreview {
     }
 };
 MatcherPreview matcher;
-constexpr const char* gaitNames[]{"待机","慢走","跑步","疾跑","左弯","右弯"};
+constexpr const char* gaitNames[]{"待机","慢走","跑步","疾跑","左转","右转"};
 void reportMotion(const MotionPlayback& play,const Object3D& obj,float width,float height){
     if(!play.bank||play.current<0){
         ui::TextColored(muted,"战斗、腾空或闪避中，运动检索已暂停");return;
@@ -106,11 +106,12 @@ void matchPanel(App& app,Object3D& o,const GltfModel& model){
     auto& a=lab.avatar;
     a.matching=cfg;a.animationSpeed=o.animationSpeed;a.tracks=o.tracks;
     bool enabled=cfg.enabled;
-    if(ui::Checkbox("启用",&enabled)){s.mark();cfg.enabled=enabled;a.matching.enabled=enabled;lab.rewind();}
-    if(width>=23*fs)ui::SameLine();
-    if(ui::Button("转向与步速"))lab.page=0;
+    if(ui::Checkbox("启用运动匹配",&enabled)){s.mark();cfg.enabled=enabled;a.matching.enabled=enabled;lab.rewind();}
+    if(width>=27*fs)ui::SameLine();
+    if(ui::Button("步态预览"))lab.page=0;
     ui::SameLine();if(ui::Button("权重"))lab.page=1;
     ui::SameLine();if(ui::Button("片段"))lab.page=2;
+    ui::SetItemTooltip("待机、跑步和疾跑片段取自角色状态机");
     auto& play=lab.playback;
     if(play.bank&&(rig.playing||play.current<0)){
         // Always evaluate the lab, even when the author has disabled playback
@@ -122,7 +123,7 @@ void matchPanel(App& app,Object3D& o,const GltfModel& model){
         float from{},to{};
         advanceMatching(a,play,Motion3D::Run,dt,lab.age,lab.previousRate,from,to);
     }
-    if(play.bank&&width>=37*fs){
+    if(play.bank&&width>=41*fs){
         ui::SameLine();
         ui::TextColored(mint,"%u 帧   %s   %.2f s",play.bank->frames,a.clip.c_str(),a.animTime*a.animationSpeed);
     }
@@ -130,8 +131,8 @@ void matchPanel(App& app,Object3D& o,const GltfModel& model){
     bool side=width>39*fs;
     float area=std::max(fs*9,ui::GetContentRegionAvail().y);
     if(ui::BeginChild("##matchLab",{side?width-17.3f*fs:0,area})){
-        if(!play.bank)ui::TextWrapped("需要可识别的髋、膝、脚踝及不同的待机、跑步片段。检查全身 IK 的目标骨骼映射或状态机。");
-        else if(a.animationSpeed<=0)ui::TextWrapped("请先将模型的动画速度设为大于零。");
+        if(!play.bank)ui::TextWrapped("检查全身 IK 的髋、膝和脚踝映射，并为待机和跑步指定不同片段。");
+        else if(a.animationSpeed<=0)ui::TextWrapped("将动画速度设为正值。");
         else reportMotion(play,a,avail(),ui::GetContentRegionAvail().y-2);
     }
     ui::EndChild();
@@ -153,14 +154,14 @@ void matchPanel(App& app,Object3D& o,const GltfModel& model){
             if(ui::Button("站立")){lab.speed=0;lab.curve=0;}
             ui::SameLine();if(ui::Button("步行")){lab.speed=cfg.walkSpeed;lab.curve=0;}
             ui::SameLine();if(ui::Button("疾跑")){lab.speed=1.48f;lab.curve=0;}
-            if(ui::Button("左弯")){lab.speed=1;lab.curve=-137;}
+            if(ui::Button("左转")){lab.speed=1;lab.curve=-137;}
             ui::SameLine();if(ui::Button("直行")){lab.speed=1;lab.curve=0;}
-            ui::SameLine();if(ui::Button("右弯")){lab.speed=1;lab.curve=137;}
-            ui::TextDisabled("仅预览    检索 %u 次",play.searches);
+            ui::SameLine();if(ui::Button("右转")){lab.speed=1;lab.curve=137;}
+            ui::TextDisabled("预览检索 %u 次",play.searches);
         }else if(lab.page==1){
             adjust("轨迹",cfg.trajectory,0,4);adjust("姿态",cfg.pose,0,4);
             adjust("足速",cfg.velocity,0,4);adjust("连续性",cfg.continuity,0,4);
-            adjust("过渡秒",cfg.transition,.02f,.5f);adjust("检索 Hz",cfg.cadence,3,30);
+            adjust("过渡 s",cfg.transition,.02f,.5f);adjust("检索 Hz",cfg.cadence,3,30);
         }else{
             for(int i=0;i<3;++i){
                 auto& key=cfg.extra[i];
@@ -177,8 +178,7 @@ void matchPanel(App& app,Object3D& o,const GltfModel& model){
                     ui::EndCombo();
                 }
             }
-            adjust("慢走比",cfg.walkSpeed,.1f,.9f);
-            ui::TextWrapped("待机、跑步、疾跑使用当前角色的状态机映射。");
+            adjust("慢走速比",cfg.walkSpeed,.1f,.9f);
         }
     }
     ui::EndChild();ui::PopID();

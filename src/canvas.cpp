@@ -3,8 +3,17 @@
 #include "fuya/gltf.hpp"
 #include <DirectXMath.h>
 #include <cstring>
+#include <filesystem>
+#include <atomic>
+#include <chrono>
+#include <unordered_map>
 
 #include <windows.h>
+#include <bcrypt.h>
+#if __has_include(<d3dkmthk.h>)
+#include <d3dkmthk.h>
+#endif
+#include <thread>
 #include <d2d1_2.h>
 #include <d3d11.h>
 #include <d3d12.h>
@@ -87,6 +96,8 @@ public:
         check(format_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER), "Vertical alignment");
         check(format_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP), "Disable word wrapping");
     }
+
+    void trim() noexcept { cache_={};next_=0; }
 
     IDWriteTextLayout* get(std::wstring_view s, float w, float h, float size, Align align, bool bold) {
         for (const auto& e : cache_) {
@@ -203,6 +214,10 @@ class Textures {
     }
 
 public:
+    void trim() noexcept { cache_.clear();bytes_=0;clock_=0; }
+    std::uint64_t bytes() const noexcept {return bytes_;}
+    unsigned count() const noexcept {return unsigned(cache_.size());}
+
     IWICImagingFactory* wic() {
         if (!factory_) {
             check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -237,7 +252,10 @@ public:
         const size_t bytes = size_t(size.width) * size.height * 4;
         // Soft budget: a single large atlas can occupy the cache on its own.
         constexpr size_t budget = 256u * 1024u * 1024u;
-        while (!cache_.empty() && bytes_ + bytes > budget) {
+        // Tiny animated sprites can otherwise retain millions of COM handles
+        // before the pixel budget is reached. Bound both dimensions.
+        constexpr size_t maxSprites = 4096;
+        while (!cache_.empty() && (cache_.size() >= maxSprites || bytes_ + bytes > budget)) {
             auto oldest = std::min_element(cache_.begin(), cache_.end(), [](const auto& a, const auto& b) {
                 return a.second.used < b.second.used;
             });
@@ -273,6 +291,10 @@ class Paths {
     ComPtr<ID2D1DeviceContext1> accelerated_;
 
 public:
+    void trim() noexcept {
+        strokes_={};cache_={};clock_=0;nextStroke_=0;
+    }
+
     void init(ID2D1Factory* factory, ID2D1DeviceContext* painter) {
         painter->QueryInterface(IID_PPV_ARGS(&accelerated_));
         factory_ = factory;
@@ -375,6 +397,7 @@ struct Surface {
     Textures textures;
     Paths paths;
 
+    ~Surface(){if(dx)try{dx->drain();}catch(...){}}
     Surface(HWND window, UINT w, UINT h, D3D_DRIVER_TYPE driver, bool modernBackend=false) {
         software = driver == D3D_DRIVER_TYPE_WARP;
         if(modernBackend){
@@ -390,6 +413,7 @@ struct Surface {
         check(device.As(&dxgi), "Query IDXGIDevice1");
         if(!dx)check(dxgi->SetMaximumFrameLatency(1), "DXGI SetMaximumFrameLatency");
         check(dxgi->GetAdapter(&adapter), "DXGI GetAdapter");
+        if(!software)counters.monitor.attach(adapter.Get());
         check(adapter->GetParent(IID_PPV_ARGS(&factory)), "Query DXGI factory");
 
         ComPtr<ID2D1Factory1> d2d;
@@ -553,6 +577,8 @@ struct Canvas::Impl {
     UINT width{}, height{};
     bool drawing{}, profile{}, legacy{};
     std::uint64_t serial{};
+    unsigned spatialLimit{};
+    SpatialOptions spatialOverrides{};
     unsigned clips{};
     std::vector<D2D1_MATRIX_3X2_F> transforms;
     std::unique_ptr<Surface> surface;
@@ -609,6 +635,9 @@ unsigned Canvas::texturedDraws() const {return impl_->surface?impl_->surface->sp
 unsigned Canvas::activeLights() const {return impl_->surface?impl_->surface->spatial.lightCount:0;}
 
 bool Canvas::d3d12() const {return impl_->surface&&impl_->surface->dx;}
+FramePacing Canvas::framePacing() const {
+    return d3d12()?impl_->surface->dx->pacing:FramePacing{};
+}
 bool Canvas::dxrSupported() const {return d3d12()&&impl_->surface->dx->supported;}
 bool Canvas::dxrActive() const {return d3d12()&&impl_->surface->dx->dxr;}
 bool Canvas::computeRays() const {return d3d12()&&impl_->surface->dx->compute;}
@@ -845,7 +874,67 @@ bool Canvas::material(float x,float y,float w,float h,unsigned shader,unsigned r
     }
 }
 
+void Canvas::trimDrawingCache(){
+    if(impl_->drawing)throw std::logic_error("Trim drawing resources between frames");
+    impl_->labels.trim();
+    if(auto& frame=impl_->surface){
+        frame->textures.trim();
+        frame->paths.trim();
+    }
+}
+
+void Canvas::trimSpatialCache(){
+    if(impl_->drawing)throw std::logic_error("Trim spatial resources between frames");
+    if(!impl_->surface)return;
+    auto& frame=*impl_->surface;
+    // This is an explicit unload, never part of normal per-frame eviction.
+    // Get the previous scene's work off the queue before admitting its
+    // replacement. Keep the swap chain and the editor's layer handles alive.
+    try{
+        if(frame.dx){
+            auto& dx=*frame.dx;
+            dx.wait(dx.sequence);
+            // After an explicit unload, release all retired scene references.
+            // Retry native rendering next project after a scene budget failure.
+            for(auto& slot:dx.pool){
+                slot.retained.clear();
+                slot.owners.clear();
+            }
+            dx.blocked=!dx.sharing||DxBridge::setting(L"FUYA_NATIVE",L"0");
+        }
+        frame.immediate->ClearState();
+        frame.spatial.trim();
+        frame.immediate->Flush(); // process deferred D3D11 object destruction
+        ComPtr<IDXGIDevice3> dxgi;
+        if(SUCCEEDED(frame.device.As(&dxgi)))dxgi->Trim();
+    }catch(const GraphicsError& error){
+        if(!deviceLost(error.code))throw;
+        if(frame.dx)impl_->legacy=true;
+        impl_->surface.reset();
+    }
+}
+
+std::uint64_t Canvas::spriteCacheBytes() const {
+    return impl_->surface?impl_->surface->textures.bytes():0;
+}
+unsigned Canvas::spriteCount() const {
+    return impl_->surface?impl_->surface->textures.count():0;
+}
+
 void Canvas::profileGpu(bool enable) {impl_->profile=enable;}
+void Canvas::spatialOptions(SpatialOptions options) {
+    if(options.shadowEdge)options.shadowEdge=std::clamp(options.shadowEdge,512u,2048u);
+    impl_->spatialOverrides=options;
+}
+void Canvas::spatialBudget(unsigned edge) {
+    impl_->spatialLimit=edge?std::clamp(edge,640u,2048u):0u;
+}
+unsigned Canvas::reconstructedResolution() const {
+    return impl_->surface?impl_->surface->spatial.displayEdge:0u;
+}
+unsigned Canvas::spatialResolution() const {
+    return impl_->surface?impl_->surface->spatial.resolution:0u;
+}
 
 GpuTiming Canvas::gpuTiming() const {
     return impl_->surface ? impl_->surface->counters.current() : GpuTiming{};
@@ -862,7 +951,7 @@ void Canvas::spatial(const studio::Project& project,const studio::Space& space,f
     try {
         RayScope scope(f.dx.get());
         auto* bitmap=f.spatial.render(f.device.Get(),f.immediate.Get(),f.painter.Get(),f.counters,
-                                      project,space,time,selected,f.software);
+                                      project,space,time,selected,f.software,impl_->spatialLimit,impl_->spatialOverrides);
         const auto box=D2D1::RectF(0,0,float(project.width),float(project.height));
         f.painter->DrawBitmap(bitmap,&box,1.f,D2D1_INTERPOLATION_MODE_LINEAR,nullptr,nullptr);
     } catch(const GraphicsError& error) {

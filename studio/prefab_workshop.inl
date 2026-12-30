@@ -68,12 +68,13 @@ void workshopPreview(App& app,Workshop& w,int instance){
         }
         if(io.MouseWheel)w.distance=std::clamp(w.distance*std::pow(.88f,io.MouseWheel),.4f,3.f);
     }
-    ui::TextDisabled("拖动旋转   滚轮缩放     /     %.2f × %.2f × %.2f m",extent.x,extent.y,extent.z);
+    if(!ui::IsMouseDragging(0))ui::SetItemTooltip("拖动旋转，滚轮缩放");
+    ui::TextDisabled("尺寸   %.2f × %.2f × %.2f m",extent.x,extent.y,extent.z);
 }
 }
 void App::prefabWorkshop(){
     auto& project=s.project;auto& m=project.space;
-    const char* title="三维预制体工坊    /    PREFAB STUDIO###prefab3d";
+    const char* title="三维预制体###prefab3d";
     static Workshop w;
     if(s.running||!m.enabled)openPrefab3D=false;
     bool visible=ui::IsPopupOpen(title);
@@ -133,16 +134,17 @@ void App::prefabWorkshop(){
     ui::Text("已选  %zu  件",ids.size());
     ui::SetNextItemWidth(-1);ui::InputTextWithHint("##captureLabel","输入新母版名称",&w.label);
     ui::BeginDisabled(!eligible||!prefab3d::available(m,w.label));
-    if(ui::Button("提取并关联",{-1,0})){
+    if(ui::Button("创建母版并关联",{-1,0})){
         int key=0;
         if(transaction([&](Space& scene){key=prefab3d::capture(scene,ids,w.label);return key!=0;},"已提取母版，原对象保留为首个实例。")){
             w.setModel(m,key);w.chooseInstance(m,*ids.begin());w.label.clear();
         }
     }
     ui::EndDisabled();
-    ui::TextWrapped("Ctrl 多选装饰、灯光、墙或机关。已关联部件需先解包。每组最多 256 件。");
+    if(ui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled|ImGuiHoveredFlags_ForTooltip))
+        ui::SetTooltip("Ctrl 多选装饰、灯光、墙或机关，最多 256 件。\n先解包已关联的部件，再输入新母版名称。");
     ui::Spacing();ui::SeparatorText("跨场景复用");
-    if(ui::Button("读取其他工程…",{-1,0})){
+    if(ui::Button("选择来源工程…",{-1,0})){
         auto file=choose(window,true,s.document.parent_path());
         if(!file.empty()){
             auto source=std::make_unique<Project>();std::string error;
@@ -157,7 +159,7 @@ void App::prefabWorkshop(){
             if(ui::Selectable((other.sceneName+" / "+part.prefab.label).c_str(),false,ImGuiSelectableFlags_NoAutoClosePopups)){
                 donor=&p;from=&other;importId=part.id;
             }
-            ui::SetItemTooltip("复制 %s 和关联的材质、模型、贴图及音效",part.prefab.label.c_str());
+            ui::SetItemTooltip("复制 %s、组件、逻辑图和引用的脚本、材质、模型、贴图与音效",part.prefab.label.c_str());
             ui::PopID();
         }
     };
@@ -176,7 +178,7 @@ void App::prefabWorkshop(){
         // files, exactly like the editor's existing texture workflow.
         Project candidate;candidate.space=m;candidate.assets=project.assets;
         std::string error;
-        int key=prefab3d::copyModel(candidate,*donor,from->space,importId,name,error);
+        int key=prefab3d::copyModel(candidate,*donor,from->space,importId,name,error,donor==&project);
         if(!key)w.note(error,true);
         else{
             s.mark();m=std::move(candidate.space);
@@ -192,10 +194,11 @@ void App::prefabWorkshop(){
         ui::TextColored(mint,"%s",root->prefab.label.c_str());
         auto* selected=m.find(w.selected);
         int instance=selected&&selected->prefab.model==w.model?selected->prefab.instance:0;
-        if(instance){ui::SameLine();ui::Checkbox("预览场景实例",&w.showInstance);}
-        ui::SameLine();if(ui::SmallButton("复位视角")){w.bearing=-28;w.elevation=19;w.distance=1;}
+        if(instance){ui::SameLine();ui::Checkbox("预览实例",&w.showInstance);}
+        ui::SameLine();if(ui::SmallButton("重置视角")){w.bearing=-28;w.elevation=19;w.distance=1;}
         workshopPreview(*this,w,w.showInstance?instance:0);
-        ui::SeparatorText("母版结构  /  选择部件以配置覆盖");
+        ui::SeparatorText("母版部件");
+        ui::SetItemTooltip("选择部件可设置覆盖。删除单个部件会解包整个实例。");
         for(auto& part:m.prototypes)if(part.prefab.model==w.model){
             int id=0;
             if(instance)for(auto& obj:m.objects)
@@ -210,7 +213,7 @@ void App::prefabWorkshop(){
             }
             ui::EndDisabled();ui::PopID();
         }
-        ui::SeparatorText("在场景中定位");
+        ui::SeparatorText("场景实例");
         for(auto& item:m.objects)if(item.prefab.model==w.model&&item.id==item.prefab.instance){
             ui::PushID(&item);
             if(ui::Selectable(std::format("实例 #{:03}     X {:.1f}    Y {:.1f}    Z {:.1f}",item.id,item.pos.x,item.pos.y,item.pos.z).c_str(),
@@ -219,7 +222,7 @@ void App::prefabWorkshop(){
             }
             ui::PopID();
         }
-    }else ui::TextWrapped("在场景中选择一个或多个三维对象，填写名称后提取母版。也可以从其他关卡或独立工程中复制。");
+    }else ui::TextWrapped("从场景选取对象创建母版，或从其他关卡和工程复制。");
     ui::EndChild();ui::SameLine();
     ui::BeginChild("##operations",{0,height},ImGuiChildFlags_Borders);
     if(prefab3d::master(m,w.model)){
@@ -228,7 +231,7 @@ void App::prefabWorkshop(){
         float xyz[]{w.position.x,w.position.y,w.position.z};
         if(ui::DragFloat3("##pos",xyz,.1f,-1.e6f,1.e6f,"%.2f"))w.position={xyz[0],xyz[1],xyz[2]};
         ui::SetItemTooltip("场景位置 X、Y、Z。贴地时忽略 Y。");
-        if(ui::Button("用当前视点")){w.position=orbit.target;w.ground=m.terrain.valid();}
+        if(ui::Button("取视图中心")){w.position=orbit.target;w.ground=m.terrain.valid();}
         ui::SameLine();ui::BeginDisabled(!m.terrain.valid());ui::Checkbox("贴地",&w.ground);ui::EndDisabled();
         ui::SliderFloat("朝向",&w.yaw,-180,180,"%.1f°");
         ui::DragFloat("缩放",&w.factor,.01f,.01f,100.f,"%.2f",ImGuiSliderFlags_AlwaysClamp);
@@ -240,15 +243,15 @@ void App::prefabWorkshop(){
         if(overlaps)ui::TextColored(amber,"当前位置已有同类实例");
         if(ui::Button("放置新实例",{-1,0})){
             int placed=0;
-            if(transaction([&](Space& scene){placed=prefab3d::place(scene,w.model,at,w.yaw,w.factor);return placed!=0;},"已放置关联实例，可继续修改位置。"))
+            if(transaction([&](Space& scene){placed=prefab3d::place(scene,w.model,at,w.yaw,w.factor);return placed!=0;},"已放置关联实例。"))
                 setSelection(placed);
         }
         auto* pick=m.find(w.selected);
         bool linked=pick&&pick->prefab.model==w.model;
         ui::BeginDisabled(!linked);
-        if(ui::Button("变换当前实例")&&transaction([&](Space& scene){return prefab3d::reposition(scene,w.selected,at,w.yaw,w.factor);},"实例变换已保存。"))
+        if(ui::Button("应用变换")&&transaction([&](Space& scene){return prefab3d::reposition(scene,w.selected,at,w.yaw,w.factor);},"已应用实例变换。"))
             setSelection(w.selected);
-        ui::SameLine();if(ui::Button("聚焦整组")){
+        ui::SameLine();if(ui::Button("聚焦实例")){
             setSelection(w.selected);
             AssemblyBounds bounds;
             for(auto& item:m.objects)if(group3D.contains(item.id))bounds.include(item);
@@ -262,23 +265,24 @@ void App::prefabWorkshop(){
         if(linked){
             int object=w.selected;
             ui::TextColored(mint,"%s   #%d",pick->name.c_str(),object);
-            ui::TextWrapped("勾选的部件属性仅属于当前实例，不写入母版，也不受同步影响。");
+            ui::TextDisabled("同步时保留勾选属性");
             auto protect=[&](const char* titleText,unsigned bit){
                 bool on=(pick->prefab.locks&bit)!=0;
                 if(ui::Checkbox(titleText,&on)){s.mark();pick->prefab.locks^=bit;}
+                ui::SetItemTooltip("该属性仅在当前实例生效，更新和同步母版时均忽略它");
             };
             protect("局部变换",prefab3d::Transform);ui::SameLine();protect("材质",prefab3d::Material);
-            protect("名称可见",prefab3d::Identity);ui::SameLine();protect("组件",prefab3d::Component);
-            if(ui::Button("从本组更新母版并同步全部",{-1,0})){
+            protect("名称与可见性",prefab3d::Identity);ui::SameLine();protect("组件",prefab3d::Component);
+            if(ui::Button("更新母版并同步本关实例",{-1,0})){
                 transaction([&](Space& scene){return prefab3d::sync(scene,object,true);},"已同步本关全部实例，保留受保护的覆盖。");
             }
-            if(ui::Button("还原整组"))transaction([&](Space& scene){return prefab3d::sync(scene,object,false);},"已清除覆盖，保留整组位置、旋转和缩放。");
-            ui::SameLine();
+            if(ui::Button("清除整组覆盖"))transaction([&](Space& scene){return prefab3d::sync(scene,object,false);},"已清除覆盖，保留整组位置、旋转和缩放。");
+            ui::SetItemTooltip("恢复母版属性，保留整组位置、旋转和缩放");
             if(ui::Button("解包实例")&&transaction([&](Space& scene){return prefab3d::unlinkInstance(scene,object);},"已转为独立场景对象。"))w.selected=0;
-            ui::SameLine();if(ui::Button("去编辑")){
+            ui::SameLine();if(ui::Button("编辑部件")){
                 select3D(object);spaceOp(Op::Center);revealPanel(Properties);openPrefab3D=false;
             }
-        }else ui::TextWrapped("从中间列表点选场景实例即可还原、同步或解包。");
+        }else ui::TextWrapped("选择场景实例以管理覆盖。");
         ui::SeparatorText("母版管理");
         ui::SetNextItemWidth(-90*scale);ui::InputText("##rename",&w.rename);
         ui::SameLine();ui::BeginDisabled(!prefab3d::available(m,w.rename,w.model));
@@ -294,7 +298,7 @@ void App::prefabWorkshop(){
             if(prefab3d::exportModel(project,w.model,path,error))w.note("已导出 Prefabs / "+stamp+" / Assembly.fuya 和资源目录。");
             else w.note(error,true);
         }
-        ui::SameLine();if(ui::Button("打开目录")){
+        ui::SameLine();if(ui::Button("打开导出目录")){
             auto path=s.document.parent_path()/L"Prefabs";
             std::error_code ec;
             if(fs::is_directory(path,ec))reveal(window,path);else w.note("请先导出母版。",true);
@@ -305,8 +309,7 @@ void App::prefabWorkshop(){
         }
     }else ui::TextDisabled("尚未选择母版");
     ui::EndChild();
-    if(w.status.empty())ui::TextDisabled("关闭工坊后用 Ctrl+Z 撤销，Ctrl+S 保存工程。删除单个成员会自动解包所在实例。");
-    else ui::TextColored(w.isError?amber:mint,"%s",w.status.c_str());
+    if(!w.status.empty())ui::TextColored(w.isError?amber:mint,"%s",w.status.c_str());
     if(!openPrefab3D){w.external.reset();ui::CloseCurrentPopup();}
     ui::EndPopup();
 }

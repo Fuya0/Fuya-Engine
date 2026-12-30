@@ -1,5 +1,7 @@
 #include "fuya/gltf.hpp"
+#if FUYA_SCAN_TESTS
 #include "../studio/detail_maps.hpp"
+#endif
 #include "fuya/project.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -439,14 +441,23 @@ void detailGeometry(){
     auto mid=makeDetailMesh(packed,{a,b},1);
     auto farMesh=makeDetailMesh(packed,{a,b},2);
     check(!farMesh.vertices.empty()&&farMesh.vertices.size()<mid.vertices.size()&&mid.vertices.size()<packed.size(),"lod reduction");
+    check(mid.maxDisplacement>0&&mid.maxDisplacement<farMesh.maxDisplacement,"measured LOD error");
     for(auto* reduced:{&mid,&farMesh}){
         auto& sections=reduced->sections;
         check(sections.size()==2&&sections[0].first==0&&sections[1].first==sections[0].second&&
               sections[1].first+sections[1].second==reduced->vertices.size(),"material boundaries");
         for(auto& v:reduced->vertices)check(std::isfinite(v.pos.x)&&std::abs(v.normal.z)>.99f,"finite proxy");
     }
+    auto island=packed;
+    for(int i=0;i<3;++i){
+        auto v=packed.front();v.pos.z=.5f+i*.000001f;
+        island.push_back(v);
+    }
+    auto vanished=makeDetailMesh(island,{},1);
+    check(!vanished.vertices.empty()&&vanished.maxDisplacement<0,"orphaned LOD island");
     std::cout<<"Static model triangles "<<model.triangles<<" / "<<mid.vertices.size()/3<<" / "<<farMesh.vertices.size()/3<<"\n";
 }
+#if FUYA_SCAN_TESTS
 void scanChannels(){
     check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)),"WIC worker init");
     struct ComScope {~ComScope(){CoUninitialize();}} scope;
@@ -470,6 +481,7 @@ void scanChannels(){
     BYTE pixel[4]{};WICRect at{37,22,1,1};
     check(SUCCEEDED(converter->CopyPixels(&at,4,4,pixel))&&pixel[0]>30&&pixel[0]<100&&pixel[0]+pixel[1]==255&&pixel[2]==128,"ORM packing");
 }
+#endif
 void rangerMaterials(){
     GltfModel model;
     std::string why;
@@ -506,6 +518,10 @@ void basic(){
 }
 }
 int main(){
-    try{rangerMaterials();detailGeometry();scanChannels();locomotion();basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
+    try{rangerMaterials();detailGeometry();
+#if FUYA_SCAN_TESTS
+        scanChannels();
+#endif
+        locomotion();basic();texturesAndMix();layered();footholds();bodyRig();skin(false);skin(true);return 0;}
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
 }

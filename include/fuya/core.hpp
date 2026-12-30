@@ -4,13 +4,307 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <vector>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace fuya {
+
+// Render work is latency-sensitive. Background requests are speculative and
+// may opt out under back pressure. Tasks within a priority are started FIFO
+// by the queue; completion order across workers is deliberately unspecified.
+enum class TaskPriority : std::size_t { Render, Normal, Background };
+
+struct TaskStats {
+    std::size_t workers{}, capacity{}, queued{}, running{}, peakQueued{};
+    std::uint64_t submitted{}, completed{}, inlined{}, failed{}, rejected{};
+    std::array<std::uint64_t, 3> byPriority{};
+};
+
+// Portable CPU-only scheduler. No graphics context or thread-affine API is
+// propagated to a worker. Transfer ownership of inputs or join before reuse.
+class TaskPool {
+    using Job = std::function<void()>;
+    std::array<std::deque<Job>, 3> queues_;
+    std::vector<std::thread> threads_;
+    mutable std::mutex mutex_;
+    std::condition_variable ready_, idle_;
+    TaskStats stats_;
+    std::size_t renderRun_{}, foregroundRun_{};
+    bool closed_{};
+    inline static thread_local TaskPool* current_{};
+
+    Job takeLocked() {
+        // Reserve service for waiting lower priorities even during a long
+        // render backlog. These counters are scoped to the whole pool.
+        const bool serveBackground = !queues_[2].empty() && foregroundRun_ >= 16;
+        const bool serveNormal = !queues_[1].empty() && renderRun_ >= 8;
+        const std::size_t slot = serveBackground ? 2 : serveNormal ? 1 :
+            !queues_[0].empty() ? 0 : !queues_[1].empty() ? 1 : 2;
+        renderRun_ = slot == 0 && !queues_[1].empty() ? renderRun_ + 1 : 0;
+        foregroundRun_ = slot != 2 && !queues_[2].empty() ? foregroundRun_ + 1 : 0;
+        Job job = std::move(queues_[slot].front());
+        queues_[slot].pop_front();
+        --stats_.queued;
+        ++stats_.running;
+        return job;
+    }
+
+    void run(Job job) {
+        auto* previous = current_;
+        current_ = this;
+        job(); // packaged_task forwards user exceptions to its future
+        job = {}; // allow captured owners to release outside the queue lock
+        current_ = previous;
+        std::lock_guard lock(mutex_);
+        ++stats_.completed;
+        --stats_.running;
+        if (!stats_.running && !stats_.queued) idle_.notify_all();
+    }
+
+    void worker() {
+        for (;;) {
+            std::unique_lock lock(mutex_);
+            ready_.wait(lock, [this]{ return closed_ || stats_.queued; });
+            if (!stats_.queued) return;
+            Job job = takeLocked();
+            lock.unlock();
+            run(std::move(job));
+        }
+    }
+
+    template<class F>
+    using Result = std::invoke_result_t<std::decay_t<F>&>;
+
+    template<class F>
+    auto dispatch(F&& fn, TaskPriority priority, bool allowInline)
+        -> std::optional<std::future<Result<F>>> {
+        const auto slot = static_cast<std::size_t>(priority);
+        if (slot >= queues_.size()) throw std::invalid_argument("Invalid task priority");
+        auto task = std::make_shared<std::packaged_task<Result<F>()>>(
+            [this, held=std::optional<std::decay_t<F>>(std::in_place,std::forward<F>(fn))]() mutable -> Result<F> {
+                // Some standard libraries keep packaged_task's callable alive
+                // in the future's shared state. Drop its captures before the
+                // ready notification, on both normal and exceptional return.
+                struct Release {
+                    std::optional<std::decay_t<F>>& owner;
+                    ~Release(){owner.reset();}
+                } release{held};
+                try {
+                    return std::invoke(*held);
+                } catch (...) {
+                    std::lock_guard lock(mutex_);
+                    ++stats_.failed;
+                    throw;
+                }
+            });
+        auto result = task->get_future();
+        Job job = [task = std::move(task)]{ (*task)(); };
+        std::unique_lock lock(mutex_);
+        // An executing task must not enqueue work behind itself then block
+        // waiting for it. This includes a chain through another pool.
+        const bool immediate = current_ || !stats_.workers || stats_.queued >= stats_.capacity;
+        if (closed_ || (immediate && !allowInline)) {
+            ++stats_.rejected;
+            if (allowInline) throw std::logic_error("Task pool closed");
+            return std::nullopt;
+        }
+        if (!immediate) queues_[slot].push_back(std::move(job));
+        ++stats_.byPriority[slot];
+        ++stats_.submitted;
+        if (immediate) {
+            ++stats_.running;
+            ++stats_.inlined;
+            lock.unlock();
+            run(std::move(job));
+        } else {
+            ++stats_.queued;
+            stats_.peakQueued = (std::max)(stats_.peakQueued, stats_.queued);
+            lock.unlock();
+            ready_.notify_one();
+        }
+        return result;
+    }
+
+public:
+    static std::size_t defaultWorkers() noexcept {
+        const auto n = std::thread::hardware_concurrency();
+        return (std::min)(6u, n > 2 ? n - 2 : n > 1 ? 1u : 0u);
+    }
+
+    explicit TaskPool(std::size_t workers = defaultWorkers(), std::size_t capacity = 256) {
+        if (!capacity) throw std::invalid_argument("Empty task queue");
+        stats_.capacity = capacity;
+        threads_.reserve(workers);
+        for (std::size_t i = 0; i < workers; ++i) {
+            try {
+                threads_.emplace_back([this]{ worker(); });
+            } catch (const std::system_error&) {
+                // Keep any workers already started. A pool with none can
+                // still execute required submissions on the calling thread.
+                break;
+            } catch (...) {
+                close();
+                for (auto& thread : threads_) thread.join();
+                throw;
+            }
+        }
+        stats_.workers = threads_.size();
+    }
+    TaskPool(const TaskPool&) = delete;
+    TaskPool& operator=(const TaskPool&) = delete;
+
+    // The owning thread closes and drains before releasing worker state.
+    // Do not destroy the pool from a callback running on that same pool.
+    ~TaskPool() {
+        close();
+        for (auto& thread : threads_) thread.join();
+    }
+
+    std::size_t workerCount() const noexcept { return stats_.workers; }
+    TaskStats stats() const {
+        std::lock_guard lock(mutex_);
+        return stats_;
+    }
+
+    template<class F>
+    auto submit(F&& fn, TaskPriority priority = TaskPriority::Normal) -> std::future<Result<F>> {
+        return std::move(*dispatch(std::forward<F>(fn), priority, true));
+    }
+
+    // A refused submission never runs the callable, including on the caller.
+    // As for submit(), ownership of an rvalue callable may be consumed.
+    template<class F>
+    auto trySubmit(F&& fn, TaskPriority priority = TaskPriority::Background)
+        -> std::optional<std::future<Result<F>>> {
+        return dispatch(std::forward<F>(fn), priority, false);
+    }
+
+    // fn(first, last) may run concurrently on disjoint half-open chunks.
+    // Launch at most one helper per worker; the caller handles a share. Join
+    // even on failure so a borrowed input is always safe to reuse on return.
+    template<class F>
+    void parallelFor(std::size_t count, std::size_t grain, F&& fn,
+                     TaskPriority priority = TaskPriority::Render) {
+        if (!grain) throw std::invalid_argument("Zero task grain");
+        if (!count) return;
+        const std::size_t chunks = 1 + (count - 1) / grain;
+        std::size_t helpers = 0;
+        {
+            std::lock_guard lock(mutex_);
+            if (closed_) throw std::logic_error("Task pool closed");
+            if (!current_ && stats_.running < stats_.workers)
+                helpers = (std::min)(chunks - 1, stats_.workers - stats_.running);
+        }
+        const auto lanes = helpers + 1;
+        auto process = [&](std::size_t lane) {
+            for (auto chunk = lane; chunk < chunks;) {
+                const auto begin = chunk * grain;
+                std::invoke(fn, begin, begin + (std::min)(grain, count - begin));
+                if (chunks - chunk <= lanes) break;
+                chunk += lanes;
+            }
+        };
+        std::vector<std::future<void>> pending;
+        pending.reserve(helpers);
+        std::exception_ptr error;
+        try {
+            for (std::size_t i = 1; i < lanes; ++i)
+                pending.push_back(submit([&, i]{ process(i); }, priority));
+            process(0);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        for (auto& task : pending) {
+            try { task.get(); }
+            catch (...) { if (!error) error = std::current_exception(); }
+        }
+        if (error) std::rethrow_exception(error);
+    }
+
+    void close() {
+        std::lock_guard lock(mutex_);
+        closed_ = true;
+        ready_.notify_all();
+    }
+
+    void waitIdle() {
+        if (current_) throw std::logic_error("Cannot drain a pool from a task");
+        std::unique_lock lock(mutex_);
+        idle_.wait(lock, [this]{ return !stats_.queued && !stats_.running; });
+    }
+};
+
+// A small, allocation-free dependency graph. A resource bit names one
+// version, with exactly one writer (or one external input). Reads select
+// live producers by walking backwards from the requested outputs. This
+// makes pass removal safe even when some render features are disabled.
+template<class Pass, std::size_t Capacity = 16>
+class PassGraph {
+public:
+    using Mask = std::uint64_t;
+    struct Node { Pass pass; Mask reads, writes; };
+    struct Plan {
+        std::array<Pass,Capacity> order{};
+        std::size_t count{};
+        std::span<const Pass> passes() const { return {order.data(),count}; }
+    };
+    void add(Pass pass, Mask reads, Mask writes) {
+        if (!writes || (writes & produced_)) throw std::invalid_argument("Missing or duplicate graph output");
+        if (size_ == Capacity) throw std::length_error("Too many passes");
+        nodes_[size_++] = {pass,reads,writes};
+        produced_ |= writes;
+    }
+    Plan compile(Mask outputs, Mask external = 0) const {
+        if (external & produced_) throw std::invalid_argument("External graph input has a writer");
+        Mask need = outputs;
+        for (;;) {
+            const auto previous = need;
+            for (auto i=size_; i; --i) {
+                const auto& node=nodes_[i-1];
+                if (node.writes & need) need |= node.reads;
+            }
+            if (need == previous) break;
+        }
+        if (need & ~(external | produced_)) throw std::invalid_argument("Missing graph input");
+        Mask ready = external;
+        Plan result;
+        while (need & ~ready) {
+            const auto previous = ready;
+            for (std::size_t i=0;i<size_;++i) {
+                const auto& node=nodes_[i];
+                if (!(node.writes & need & ~ready) || (node.reads & ~ready)) continue;
+                result.order[result.count++] = node.pass;
+                ready |= node.writes;
+            }
+            if (previous == ready) throw std::logic_error("Cycle in pass graph");
+        }
+        return result;
+    }
+private:
+    std::array<Node,Capacity> nodes_{};
+    std::size_t size_{};
+    Mask produced_{};
+};
+
+inline TaskPool& taskPool() {
+    static TaskPool shared;
+    return shared;
+}
 
 struct Vec2 {
     float x = 0, y = 0;
@@ -51,6 +345,65 @@ struct Viewport {
     bool contains(Vec2 logical) const {
         return logical.x >= 0 && logical.x < width && logical.y >= 0 && logical.y < height;
     }
+};
+
+// Durations in milliseconds. Only strictly positive, finite frame intervals
+// are samples. A gap in the GPU query stream must not lower a percentile.
+struct FrameTimeStats {
+    std::size_t count{}, invalid{}, overBudget{}, hitches{};
+    double mean{}, p50{}, p95{}, p99{}, peak{};
+};
+
+// Sort a writable copy in place. The caller controls storage and can reuse a
+// fixed array per viewport. Quantiles use the nearest-rank definition.
+inline FrameTimeStats summarizeFrames(std::span<double> scratch, double budgetMs = 1000. / 60.,
+                                  double hitchMs = 50.) {
+    if (!(budgetMs > 0) || !std::isfinite(budgetMs) ||
+        !(hitchMs > 0) || !std::isfinite(hitchMs))
+        throw std::invalid_argument("Invalid frame timing thresholds");
+
+    FrameTimeStats stats;
+    for (double ms : scratch) {
+        if (!(ms > 0) || !std::isfinite(ms)) {
+            ++stats.invalid;
+            continue;
+        }
+        scratch[stats.count++] = ms;
+        stats.mean += (ms - stats.mean) / static_cast<double>(stats.count);
+        stats.overBudget += ms > budgetMs;
+        stats.hitches += ms >= hitchMs;
+    }
+    if (!stats.count) return stats;
+    auto valid = scratch.first(stats.count);
+    std::sort(valid.begin(), valid.end());
+    auto nearest = [&](std::size_t p) {
+        const auto rank = stats.count / 100 * p + (stats.count % 100 * p + 99) / 100;
+        return valid[rank - 1];
+    };
+    stats.p50 = nearest(50);
+    stats.p95 = nearest(95);
+    stats.p99 = nearest(99);
+    stats.peak = valid.back();
+    return stats;
+}
+
+// A bounded deduplication window for asynchronous results from one device.
+// Frame serials start at 1 and may arrive out of order. Reset on device change.
+template<std::size_t Capacity>
+class FrameSerials {
+    static_assert(Capacity > 0);
+    std::array<std::uint64_t, Capacity> seen_{};
+    std::uint64_t newest_{};
+public:
+    bool accept(std::uint64_t frame) noexcept {
+        if (!frame || (frame < newest_ && newest_ - frame >= Capacity)) return false;
+        auto& slot = seen_[frame % Capacity];
+        if (slot == frame) return false;
+        slot = frame;
+        newest_ = (std::max)(frame, newest_);
+        return true;
+    }
+    void reset() noexcept { newest_ = 0; seen_.fill(0); }
 };
 
 class FixedClock {
@@ -101,6 +454,58 @@ private:
     int maxSteps_;
     double remainder_ = 0;
     double dropped_ = 0;
+};
+
+// State belongs to the instance, never to its serialized definition. The
+// caller supplies the adapter and decides when a simulation step commits.
+enum class LifecycleEvent { Attach, Enable, Start, Disable, Destroy };
+class Lifecycle {
+    bool attached_{},enabled_{},started_{},retired_{};
+public:
+    bool enabled() const noexcept {return enabled_;}
+    bool started() const noexcept {return started_;}
+    bool retired() const noexcept {return retired_;}
+
+    template<class Dispatch>
+    bool sync(bool requested,Dispatch&& emit){
+        if(retired_)return false;
+        if(!requested){
+            if(!enabled_)return true;
+            enabled_=false;
+            return emit(LifecycleEvent::Disable);
+        }
+        if(!attached_){
+            attached_=true;
+            if(!emit(LifecycleEvent::Attach))return false;
+        }
+        if(!enabled_){
+            enabled_=true;
+            if(!emit(LifecycleEvent::Enable))return false;
+        }
+        if(!started_){
+            started_=true;
+            if(!emit(LifecycleEvent::Start))return false;
+        }
+        return true;
+    }
+    template<class Dispatch>
+    bool retire(Dispatch&& emit){
+        if(retired_)return true;
+        retired_=true;
+        const bool disable=enabled_;
+        enabled_=false;
+        bool ok=true;
+        std::exception_ptr failure;
+        auto cleanup=[&](LifecycleEvent e){
+            try{if(!emit(e))ok=false;}
+            catch(...){if(!failure)failure=std::current_exception();}
+        };
+        // Keep exactly-once teardown even when a native hook throws.
+        if(disable)cleanup(LifecycleEvent::Disable);
+        if(attached_)cleanup(LifecycleEvent::Destroy);
+        if(failure)std::rethrow_exception(failure);
+        return ok;
+    }
 };
 
 enum class Key { Left, Right, Up, Down, Action, Primary, Secondary, Count };

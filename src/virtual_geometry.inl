@@ -92,10 +92,16 @@ struct ClusterCache {
     void stage(ID3D11Device* device,ID3D11DeviceContext* gpu,const DrawList& list,const Camera& camera,
                UINT height,bool enabled){
         reset();
-        if(!enabled){
-            if(buffer){buffer.Reset();pool={};}
-            return;
+        // A different viewport can disable virtual geometry while another
+        // viewport still owns live cluster slots. Reclaim the backing buffers
+        // only after the last owner retires, and drop the matching index layout.
+        if(buffer&&std::none_of(pool.begin(),pool.end(),[](const Tile& tile){return !tile.owner.expired();})){
+            buffer.Reset();order.Reset();pool={};indexed=false;allocation=0;
+            std::vector<ClusterDraw>().swap(layout);
+            std::vector<ClusterDraw>().swap(batches);
+            std::vector<UINT>().swap(indices);
         }
+        if(!enabled)return;
         auto up=camera.upRay;
         const float focal=height*.5f/std::max(.03f,std::sqrt(up.x*up.x+up.y*up.y+up.z*up.z));
         for(auto* mesh:list.batches)if(mesh->clusters){

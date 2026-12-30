@@ -22,6 +22,7 @@ DetailMesh makeDetailMesh(const std::vector<GltfVertex>& source,const std::vecto
     struct Group {
         V3 pos{},normal{};
         float u{},v{},count{};
+        bool represented{};
     };
     std::vector<Group> groups;
     groups.reserve(std::min(indices.size(),source.size()/2));
@@ -41,6 +42,16 @@ DetailMesh makeDetailMesh(const std::vector<GltfVertex>& source,const std::vecto
         g.u/=g.count;g.v/=g.count;
         g.normal=g.normal*(1/std::max(1.e-9f,std::sqrt(dot3(g.normal,g.normal))));
     }
+    // Measure the actual collapse of each original corner, including
+    // triangles removed by the reduction. A grid-cell diagonal is a very
+    // loose error estimate for sparse, flat or densely sampled meshes.
+    float worstSquared=0;
+    for(size_t i=0;i<source.size();++i){
+        const auto diff=source[i].pos-groups[ids[i]].pos;
+        const float squared=dot3(diff,diff);
+        if(!std::isfinite(squared))return {};
+        worstSquared=std::max(worstSquared,squared);
+    }
     out.vertices.reserve(std::min(source.size(),groups.size()*6));
     auto reduce=[&](unsigned begin,unsigned count){
         auto first=unsigned(out.vertices.size());
@@ -51,14 +62,17 @@ DetailMesh makeDetailMesh(const std::vector<GltfVertex>& source,const std::vecto
             if(dot3(n,n)<1.e-22f)continue;
             for(unsigned j=i;j<i+3;++j){
                 auto v=source[j];auto& g=groups[ids[j]];
+                g.represented=true;
                 v.pos=g.pos;
                 if(dot3(v.normal,g.normal)>.94f)v.normal=g.normal;
                 if(std::abs(v.u-g.u)<.08f&&std::abs(v.v-g.v)<.08f){v.u=g.u;v.v=g.v;}
                 out.vertices.push_back(v);
             }
         }
-        if(first==out.vertices.size()&&count)
+        if(first==out.vertices.size()&&count){
             out.vertices.insert(out.vertices.end(),source.begin()+begin,source.begin()+begin+count);
+            for(unsigned i=begin;i<begin+count;++i)groups[ids[i]].represented=true;
+        }
         out.sections.emplace_back(first,unsigned(out.vertices.size())-first);
     };
     if(parts.empty())reduce(0,unsigned(source.size()));
@@ -71,5 +85,9 @@ DetailMesh makeDetailMesh(const std::vector<GltfVertex>& source,const std::vecto
         if(cursor!=source.size())return {};
     }
     if(out.vertices.size()*10>=source.size()*9)return {};
+    // Keep such a proxy for explicit artist-selected levels and shadows,
+    // but do not use it for automatic substitution if an island vanished.
+    if(std::all_of(groups.begin(),groups.end(),[](const Group& g){return g.represented;}))
+        out.maxDisplacement=std::sqrt(worstSquared)+width*1.e-6f;
     return out;
 }

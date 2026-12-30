@@ -9,7 +9,91 @@ namespace {
 void require(bool ok,const char* what){
     if(!ok)throw std::runtime_error(what);
 }
+void catalogContract(){
+    // These positions are the serialized v20 IDs. An addition may append, but
+    // changing an existing command's key or ID is a compatibility break.
+    constexpr std::string_view oldKinds[]{"script","body","drive","spin","logic","label","joint","collider","vehicle"};
+    constexpr std::string_view oldOps[]{"start","contact","leave","key","every","after","receive",
+        "score","ifscore","add","compare","send","hide","show","color","move","velocity",
+        "impulse","hint","sound","win","lose","scene","tag","set",
+        "entry","call","return","ifarg","ifresult","torque","angular","motor","release","gravity","point","winch","powertrain"};
+    require(componentCatalog().size()==size_t(ComponentKind::Count)&&logicCatalog().size()==size_t(LogicOp::Count),
+            "incomplete catalogs");
+    for(size_t i=0;i<std::size(oldKinds);++i)
+        require(findComponent(oldKinds[i])&&size_t(findComponent(oldKinds[i])->kind)==i,"legacy component ID");
+    for(size_t i=0;i<std::size(oldOps);++i)
+        require(findLogic(oldOps[i])&&size_t(findLogic(oldOps[i])->op)==i,"legacy command ID");
+    require(!describeComponent(ComponentKind(-1))&&!describeComponent(ComponentKind::Count)&&!findComponent("")&&
+            !findComponent("Body")&&!findLogic("unknown")&&!describeLogic(LogicOp(-1))&&!describeLogic(LogicOp::Count),
+            "invalid descriptor lookup");
+    std::string why;
+    for(auto& spec:logicCatalog()){
+        require(findLogic(spec.key)==&spec&&describeLogic(spec.op)==&spec&&*spec.label&&*spec.help&&
+                spec.group<LogicGroup::Count,"node lookup and metadata");
+        auto node=makeLogicNode(spec.op,1,0,0);
+        if(spec.op==LogicOp::Sound)node.text="sound.wav";
+        require(node.op==spec.op&&validateLogic(LogicGraph{{node}},why),"node factory does not validate");
+    }
+    using enum ComponentKind;
+    using enum ComponentSpace;
+    for(auto& spec:componentCatalog()){
+        require(findComponent(spec.key)==&spec&&describeComponent(spec.kind)==&spec&&*spec.label,
+                "component lookup and metadata");
+        require(!spec.supports(ComponentSpace(1)),"invalid space supported");
+        for(auto space:{Planar,Spatial}){
+            std::vector<Component> parts;
+            auto add=[&](){return attachComponent(parts,spec.kind,space,why,spec.kind==Script?"move.lua":"");};
+            const bool accepted=add();
+            require(accepted==spec.supports(space),"factory bypassed supported space");
+            if(!accepted){require(parts.empty()&&!why.empty(),"failed attachment mutated owner");continue;}
+            require(parts.size()==1+size_t(spec.needsBody)&&parts.back().kind==spec.kind&&
+                    (!spec.needsBody||parts.front().kind==Body)&&why.empty()&&
+                    validateComponents(parts,why,int(space)),"attachment or dependency invalid");
+            auto first=parts;
+            const auto* data=parts.data();
+            if(spec.singleton){
+                require(!add()&&parts.data()==data&&parts==first&&!why.empty(),"singleton rollback");
+                first.push_back(parts.back());first.back().enabled=false;
+                require(!validateComponents(first,why,int(space)),"disabled singleton duplication");
+            }else require(add()&&parts.size()==first.size()+1,"repeatable component rejected or second body added");
+        }
+    }
+    auto body=makeComponent(Body,true);
+    auto vehicle=makeComponent(Vehicle,true);
+    require(!vehicle.value("drivetrain")&&!validateComponents({vehicle},why,2),"legacy vehicle defaults");
+    std::vector<Component> rig;
+    require(attachComponent(rig,Vehicle,Spatial,why)&&rig[0].value("mass")==1200&&
+            rig[1].value("drivetrain")==1,"vehicle authoring defaults");
+    body.params["mass"]=44;
+    std::vector<Component> customBody{body};
+    require(attachComponent(customBody,Drive,Planar,why)&&customBody[0]==body&&
+            customBody[1].value("speed")==240,"user body or planar defaults overwritten");
+    std::vector<Component> full(maxComponents-1,makeComponent(Spin,true));
+    const auto original=full;
+    require(!attachComponent(full,Vehicle,Spatial,why)&&full==original,"body dependency exceeds capacity");
+    require(!attachComponent(full,Script,Spatial,why)&&full==original,"empty script path accepted");
+    require(!attachComponent(full,Count,Spatial,why)&&full==original,"unknown kind accepted");
+    require(attachComponent(full,Body,Spatial,why)&&full.size()==maxComponents,"last slot unavailable");
+}
+
 void smoke(){
+    {
+    LogicGraph links;
+    using enum LogicOp;
+    for(auto op:{OnTouch,IfScore,AddScore,Win,Lose})
+        links.nodes.push_back(makeLogicNode(op,int(links.nodes.size())+1,20,20));
+    std::string why;
+    require(connectLogic(links,1,false,2,why)&&connectLogic(links,2,true,3,why)&&
+            connectLogic(links,2,false,4,why)&&connectLogic(links,3,false,5,why),"connect flow");
+    require(!connectLogic(links,3,false,2,why)&&links.find(3)->next==5,"cycle changed flow");
+    require(!connectLogic(links,2,false,1,why)&&!connectLogic(links,4,false,3,why),"invalid sockets");
+    eraseLogicNode(links,3);
+    require(links.find(2)->other==0&&validateLogic(links,why),"dangling condition");
+    auto body=makeComponent(ComponentKind::Body,true);
+    require(!validateComponents({body,body},why),"duplicate body");
+    body.params["mass"]=0;
+    require(!validateComponents({body},why),"invalid mass");
+    }
     GraphState state;
     auto graph=gameGraph();
     std::string error;
@@ -108,8 +192,8 @@ void storage(){
 }
 int main(){
     try{
-        smoke();custom();storage();
-        std::cout<<"Graph tests passed: execution, edits, branches, cycles, persistence and malformed data\n";
+        catalogContract();smoke();custom();storage();
+        std::cout<<"Graph tests passed: catalogs, atomic attachment, execution, edits, branches, cycles, persistence and malformed data\n";
         return 0;
     }catch(const std::exception& ex){
         std::cerr<<ex.what()<<'\n';return 1;

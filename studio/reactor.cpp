@@ -160,6 +160,6 @@ bool Session::demolition(const fs::path& path) {
     std::string err;
     if(ec||!saveProject(p,path,err))return say(L"项目创建失败  "+wide(err),true);
     project=std::move(p);initDocument(path);selection=3;
-    return say(L"F5 试玩    拖住蓝球向左下方拉，松手发射    ·    F8 物理调试    ·    滚轮缩放，中键平移");
+    return say(L"已创建项目  "+path.stem().wstring());
 }
 } // namespace studio

@@ -2,6 +2,10 @@
 
 #include "fuya/core.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
 #include <cstdint>
 #include <memory>
 #include <functional>
@@ -12,24 +16,274 @@
 namespace fuya {
 namespace studio { struct Project; struct Space; }
 
+// Per-device cache snapshot after the latest 3D pass. Event counts accumulate
+// over the views in this frame. Payload bytes exclude driver alignment,
+// render targets and scratch buffers. Paged terrain has its own terrainBytes.
+struct RenderCacheStats {
+    // Budget uses full decoded chains (including virtual CPU mip levels).
+    std::uint64_t materialBytes{},materialBudgetBytes{};
+    // GPU texture chains, page tables and atlas; mesh/index; instance capacity.
+    std::uint64_t textureGpuBytes{},meshGpuBytes{},instanceGpuBytes{};
+    // Extra encoded payload retained for mutable sources, and 16-bit savings.
+    std::uint64_t sourceCopyBytes{},indexBytesSaved{};
+    unsigned textures{},models{},textureHits{},textureUploads{},modelHits{},modelUploads{};
+    unsigned evictions{},denied{}; // automatic retirements; failed budget admissions
+};
+
+// World-space half spaces, independent of DirectX matrix layout. A group
+// can pass its intersecting-plane mask to every enclosed child. Fully inside
+// planes need no more tests. Outside applies to this camera only.
+struct ClipVolume {
+    struct Plane {float x{},y{},z{},w{};};
+    std::array<Plane,6> planes{};
+    static constexpr unsigned all=63, outside=64;
+    template<class Box>
+    unsigned classify(const Box& b,unsigned active=all) const{
+        if(active==outside||!active)return active;
+        unsigned mask=0;
+        for(unsigned i=0;i<6;++i){
+            if(!(active&(1u<<i)))continue;
+            const auto& q=planes[i];
+            float farSide=q.w+q.x*(q.x<0?b.lo.x:b.hi.x)+q.y*(q.y<0?b.lo.y:b.hi.y)
+                             +q.z*(q.z<0?b.lo.z:b.hi.z);
+            if(farSide<-.0001f)return outside;
+            float nearSide=q.w+q.x*(q.x<0?b.hi.x:b.lo.x)+q.y*(q.y<0?b.hi.y:b.lo.y)
+                              +q.z*(q.z<0?b.hi.z:b.lo.z);
+            if(!(nearSide>=.0001f))mask|=1u<<i;
+        }
+        return mask;
+    }
+    template<class Box>
+    bool sees(const Box& b,unsigned active=all) const{
+        if(active==outside)return false;
+        for(unsigned i=0;i<6;++i)if(active&(1u<<i)){
+            const auto& q=planes[i];
+            float d=q.w+q.x*(q.x<0?b.lo.x:b.hi.x)+q.y*(q.y<0?b.lo.y:b.hi.y)+q.z*(q.z<0?b.lo.z:b.hi.z);
+            if(d<-.0001f)return false;
+        }
+        return true;
+    }
+};
+
+// A 4x4 max-depth atlas followed by 16x16 max-depth summaries. The two
+// levels share one dispatch, with complete coverage at texture boundaries.
+struct HiZPlan {
+    unsigned width{},rows{},columns16{},rows16{};
+    constexpr unsigned texels() const{return width*rows+columns16*rows16;}
+    constexpr unsigned height() const{return rows+rows16;}
+    static constexpr HiZPlan choose(unsigned w,unsigned h,unsigned instances){
+        // A small batch is cheaper to scan directly than reading the entire
+        // scene depth buffer. The maximum supported D3D11 texture is 16K.
+        if(!w||!h||w>16384||h>16384||instances<192||
+           std::uint64_t(w)*h>std::uint64_t(instances)*1024)return {};
+        return {(w+3)/4,(h+3)/4,(w+15)/16,(h+15)/16};
+    }
+};
+
+// Maximum projected displacement of a static proxy, in raster pixels.
+// The caller supplies bounds in camera space. For p' = p + d, the
+// perspective divide contributes both d.xy and -p.xy * d.z / p.z.
+// A near-plane crossing or invalid input must keep the original mesh.
+struct ScreenLod {
+    static float error(float focalPixels,float nearestZ,float radialExtent,float displacement){
+        constexpr float invalid=std::numeric_limits<float>::infinity();
+        if(!(focalPixels>0 && radialExtent>=0 && displacement>=0 &&
+             nearestZ>displacement && std::isfinite(nearestZ)))return invalid;
+        const float slope=radialExtent/nearestZ;
+        const float projected=focalPixels*(displacement/(nearestZ-displacement))*
+                              std::sqrt(1.f+slope*slope);
+        return std::isfinite(projected)?projected:invalid;
+    }
+    // Upper bound on the largest singular value via row sums of M^T M.
+    // Tight for rotation + independent axis scales, safe for shears.
+    template<class Transform>
+    static float stretch(const Transform& m){
+        const auto& a=m.x;
+        const auto& b=m.y;
+        const auto& c=m.z;
+        const float xy=std::abs(a.x*a.y+b.x*b.y+c.x*c.y);
+        const float xz=std::abs(a.x*a.z+b.x*b.z+c.x*c.z);
+        const float yz=std::abs(a.y*a.z+b.y*b.z+c.y*c.z);
+        return std::sqrt((std::max)({a.x*a.x+b.x*b.x+c.x*c.x+xy+xz,
+                                     a.y*a.y+b.y*b.y+c.y*c.y+xy+yz,
+                                     a.z*a.z+b.z*b.z+c.z*c.z+xz+yz}));
+    }
+    static constexpr float threshold(bool previous){return previous?.38f:.30f;}
+    // Invert error() once per instance. All available proxies can then
+    // share a local displacement budget without projecting them again.
+    static float budget(float focalPixels,float nearestZ,float radialExtent,float scale,bool previous){
+        if(!(focalPixels>0&&nearestZ>.075f&&radialExtent>=0&&scale>0&&
+             std::isfinite(nearestZ)))return 0;
+        const float slope=radialExtent/nearestZ;
+        const float limit=threshold(previous);
+        const float projected=limit*nearestZ/(limit+focalPixels*std::sqrt(1.f+slope*slope));
+        const float safe=(std::min)(projected,nearestZ-.075f)/scale;
+        return std::isfinite(safe)?safe:0.f;
+    }
+    // Hysteresis applies to the whole batch. A single close instance
+    // retains the full mesh; distant peers never add a draw or split it.
+    static bool reduce(float worstPixels,bool previouslyReduced){
+        return worstPixels>=0 && worstPixels<=threshold(previouslyReduced);
+    }
+};
+
+// Coalesce ranges only within one mesh, material, instance and render pass.
+// A compacted buffer can then gather non-adjacent runs without reordering.
+struct IndexRun {
+    unsigned offset{},count{};
+    bool operator==(const IndexRun&) const=default;
+};
+inline void appendIndexRun(std::vector<IndexRun>& runs,IndexRun span){
+    if(!span.count)return;
+    if(!runs.empty()&&std::uint64_t(runs.back().offset)+runs.back().count==span.offset&&
+       std::uint64_t(runs.back().count)+span.count<=std::numeric_limits<unsigned>::max())
+        runs.back().count+=span.count;
+    else runs.push_back(span);
+}
+inline void gatherIndices(std::span<const unsigned> indices,std::span<const IndexRun> runs,
+                          std::vector<unsigned>& output){
+    output.clear();
+    for(auto [offset,count]:runs){
+        if(offset>indices.size()||count>indices.size()-offset)throw std::out_of_range("Invalid index span");
+        auto part=indices.subspan(offset,count);
+        output.insert(output.end(),part.begin(),part.end());
+    }
+}
+struct RenderWork {
+    unsigned candidates{},rejected{},groups{},jobs{};
+    unsigned mergedDraws{},mergedShadows{},bindsSkipped{};
+    unsigned graphPasses{},commandLists{},workerLists{},indirectDraws{};
+    unsigned occlusionCandidates{},lodTests{},lodReduced{},lodTrianglesSaved{};
+    unsigned hiZLevels{},hiZTexels{};
+};
+
 // GPU queue intervals, in milliseconds. A negative duration denotes no
 // measurement, never a zero-duration draw. Results arrive asynchronously.
 enum class GpuStatus { Disabled, Pending, Valid, Disjoint, Busy, Unsupported, Software };
+// Submission history and the number of outstanding frames are independent.
+// Overlap CPU and GPU work even during sustained overload. Draining the entire
+// ring in response to a late frame would charge two frames to a single wait.
+// Fixed one-frame mode is reserved for explicit latency experiments.
+struct FrameAdmission {
+    unsigned limit{2},changes{},healthy{},cooldown{};
+    double intervalMs{};
+    static constexpr double budget=1000./60;
+    unsigned update(double elapsedMs,double waitedMs,unsigned depth,unsigned fixed=0){
+        const unsigned prior=limit;
+        if(fixed>=1&&fixed<=3){
+            limit=fixed;healthy=cooldown=0;intervalMs=0;
+        }else if(!(elapsedMs>0&&elapsedMs<1000)){
+            intervalMs=0;limit=2;healthy=cooldown=0;
+        }else{
+            const double sample=elapsedMs>100?100:elapsedMs;
+            intervalMs=intervalMs>0?intervalMs+(sample-intervalMs)*.125:sample;
+            if(cooldown)--cooldown;
+            if(limit==1)limit=2;
+            // Back off when late or when all three slots are busy. Keep the
+            // two-slot limit through a recovery period to avoid oscillation.
+            if(waitedMs>budget||elapsedMs>=2*budget||depth>=3){
+                limit=2;healthy=0;cooldown=60;
+            }else if(intervalMs>budget){
+                // Old pressure can outlive its sample in the moving average.
+                // Hold promotion without restarting the cooldown every tick.
+                limit=2;healthy=0;
+            }else if(limit==2&&!cooldown&&intervalMs<budget*.90&&waitedMs<budget*.3&&depth<2){
+                if(++healthy>=48){limit=3;healthy=0;}
+            }else healthy=0;
+        }
+        if(limit!=prior)++changes;
+        return limit;
+    }
+    // cursor is always the next physical slot. The fence from N frames
+    // ago also covers every earlier signal on the same direct queue.
+    unsigned barrierIndex(unsigned cursor) const {return (cursor+3-limit)%3;}
+};
+struct GpuHealth {
+    float busyPct{-1},clockMHz{-1},temperatureC{-1},localUsedMiB{-1},localBudgetMiB{-1};
+    float nonLocalUsedMiB{-1},nonLocalBudgetMiB{-1},ageMs{-1},processBusyPct{-1};
+    unsigned sample{},vendor{},device{};
+};
+// Timings measured on the submission thread, independent of delayed GPU timestamps.
+// Keep the central half at full resolution. A tile touching that region
+// is protected even if it straddles an edge or the viewport is very small.
+struct SkyRate {
+    static constexpr unsigned mode(unsigned tier,unsigned request,bool saturated){
+        if(!tier||!request||(request==3&&!saturated))return 0;
+        return tier>=2&&request>=2?2:1;
+    }
+    static constexpr bool coarse(unsigned x,unsigned y,unsigned tile,unsigned w,unsigned h){
+        return tile&&w&&h&&((x+1)*tile<=w/4||x*tile>=w-w/4||
+                             (y+1)*tile<=h/4||y*tile>=h-h/4);
+    }
+};
+
+struct FramePacing {
+    double fenceMs{},acquireMs{},allocatorMs{};
+    unsigned depth{},nativeDraws{},asyncDispatches{},psoHits{},psoMisses{};
+    unsigned limit{},after{},changes{},textureReuse{},textureImports{};
+    std::uint64_t nativeResidentBytes{};
+    int uma{-1},dedicatedMiB{-1};
+    unsigned prepassDraws{},prepassTriangles{},earlyDraws{},vrsTier{},vrsDraws{};
+    unsigned gpuMaterials{},materialTables{},tableReuse{},poolHits{};
+    std::uint64_t poolBytes{};
+};
 struct GpuTiming {
     std::uint64_t frame{};
+    GpuHealth health;
     float totalMs{-1}, viewMs{-1}, spatialMs{-1}, uiMs{-1};
+    float prepareMs{-1},shadowMs{-1},opaqueMs{-1},postMs{-1};
+    float solidMs{-1},occlusionMs{-1},foliageMs{-1},overlayMs{-1};
+    RenderCacheStats cache;
+    RenderWork work;
+    std::uint64_t viewTargetBytes{}; // Sum of active render plans, not total VRAM.
     unsigned triangles{},draws{},passes{};
     GpuStatus status{GpuStatus::Disabled};
     // Packed instance records submitted across all views. Shared geometry
     // submitted to both sun and eye is counted only once per view.
     unsigned instances{},cachedInstances{},instanceBytes{},postPasses{};
     unsigned terrainPages{},pageUploads{},pageReleases{},terrainBytes{},pageDraws{};
-    unsigned temporalViews{},historyFrames{};
+    unsigned temporalViews{},historyFrames{},reconstructedEdge{},ambientSamples{};
     unsigned giBounces{},traceRays{},traceTriangles{},traceNodes{};
     unsigned shadowCascades{},shadowDraws{},probeCount{},fogSteps{};
     // Geometry transfer bytes this frame; texture payload bytes resident.
     unsigned clusterVisible{},clusterCulled{},clusterResident{},clusterUploads{},clusterFallbacks{},clusterBytes{};
     unsigned virtualPages{},virtualUploads{},virtualMisses{},virtualBytes{};
+};
+
+// Use only completed single-view samples. Queue waits or a slow simulation
+// alone do not justify trading pixel quality or moving work to another queue.
+struct RenderLoad {
+    bool saturated{},costlyVisibility{},heavyOpaque{};
+    unsigned expensive{},visibility{},opaque{},missing{};
+    std::uint64_t accepted{};
+    void update(std::span<const GpuTiming> results){
+        const GpuTiming* sample=nullptr;
+        for(const auto& s:results)if(s.frame>accepted&&s.status==GpuStatus::Valid&&s.passes==1&&
+            s.totalMs>0&&s.totalMs<250&&s.solidMs>=0&&s.occlusionMs>=0&&
+            (!sample||sample->frame<s.frame))sample=&s;
+        if(!sample){
+            if(++missing>=12){
+                const auto prior=accepted;
+                *this=RenderLoad{};accepted=prior;
+            }
+            return;
+        }
+        const auto& s=*sample;
+        accepted=s.frame;missing=0;
+        auto vote=[](unsigned& level,bool& active,bool high,bool low){
+            if(high&&level<12)++level;
+            else if(low&&level)--level;
+            if(level>=10)active=true;
+            if(level<=2)active=false;
+        };
+        vote(expensive,saturated,s.totalMs>17.f,s.totalMs<15.5f);
+        vote(visibility,costlyVisibility,s.occlusionMs>.55f,s.occlusionMs<.30f);
+        vote(opaque,heavyOpaque,s.solidMs>s.totalMs*.38f,s.solidMs<s.totalMs*.30f);
+    }
+    unsigned asyncThreshold(bool unified)const{
+        const unsigned base=unified?2048u:1024u;
+        return saturated&&costlyVisibility?base*3/4:base;
+    }
 };
 
 struct Color {
@@ -49,6 +303,193 @@ struct ImageView {
     std::string_view data;
     unsigned width{}, height{};
 };
+
+// Shared by the player's automatic preset and the opt-in editor Game preview.
+// GPU timestamps arrive late and may be out of order. A frame belongs to the
+// resolution at which it was submitted, never the one on screen at readback.
+struct ResolutionController {
+    enum State : unsigned { Off, Learning, Balanced, OverBudget, Headroom, AtFloor, NoPixelPressure };
+    static constexpr double target=1000./60.;
+    unsigned minimum{960},width{1056},changes{},pressure{};
+    double predictedMs{-1};
+
+    void reset(unsigned floorEdge=960){
+        *this=ResolutionController{};
+        minimum=std::clamp(floorEdge,640u,2048u);
+        width=std::max(width,minimum);
+    }
+    void suspend(){
+        pressure=Off;predictedMs=-1;count_=quiet_=misses_=0;
+        last_=accepted_=holdUntil_=0;
+    }
+    unsigned update(std::uint64_t serial,std::span<const GpuTiming> completed,
+                    double frameMs,unsigned viewportEdge){
+        if(!serial||!viewportEdge||!std::isfinite(frameMs)||frameMs<=0||frameMs>250){
+            suspend();return width;
+        }
+        if(!last_||last_+1!=serial||viewportEdge!=viewport_){
+            suspend();accepted_=serial;viewport_=viewportEdge;pressure=Learning;
+        }
+        last_=serial;
+        const GpuTiming* recent=nullptr;
+        for(const auto& s:completed){
+            if(s.frame<accepted_||s.frame>=serial||s.status!=GpuStatus::Valid||s.passes!=1||
+               !std::isfinite(s.totalMs)||s.totalMs<=0||!std::isfinite(s.spatialMs)||s.spatialMs<=0)continue;
+            if(!recent||s.frame>recent->frame)recent=&s;
+        }
+        if(!recent){
+            // On unsupported devices or mixed editor passes, retain detail.
+            // A blocked CPU or a vsync wait alone cannot justify downscaling.
+            if(++misses_>=12){
+                count_=quiet_=0;pressure=NoPixelPressure;predictedMs=-1;
+            }
+            return width;
+        }
+        misses_=0;
+        accepted_=recent->frame+1;
+        const double total=std::min(double(recent->totalMs),100.);
+        // Draws in the internal view scale with its area. Present, simulation,
+        // shadows and output-resolution reconstruction are not priced as pixels.
+        const double pixels=recent->opaqueMs>=0&&std::isfinite(recent->opaqueMs)?
+            std::min(double(recent->opaqueMs),total):std::min(recent->spatialMs*.55,total);
+        if(count_==window){
+            std::move(costs_.begin()+1,costs_.end(),costs_.begin());
+            std::move(pixelCosts_.begin()+1,pixelCosts_.end(),pixelCosts_.begin());
+            --count_;
+        }
+        costs_[count_]=total;pixelCosts_[count_]=pixels;++count_;
+        if(count_<window)return width;
+        auto middle=[](const auto& data,int start){
+            std::array<double,5> chunk{};
+            std::copy_n(data.begin()+start,5,chunk.begin());
+            std::sort(chunk.begin(),chunk.end());return chunk[2];
+        };
+        const double old=middle(costs_,0),current=middle(costs_,5);
+        // Five-frame medians reject isolated spikes. Bound the trend term so
+        // prediction cannot jump a whole tier due to one transient slowdown.
+        predictedMs=current+std::clamp((current-old)*.25,-current*.10,current*.10);
+        const double scalable=middle(pixelCosts_,5);
+        const unsigned edge=std::min(width,viewportEdge);
+        auto cost=[&](unsigned next){
+            const double ratio=double(std::min(next,viewportEdge))/edge;
+            return predictedMs+scalable*(ratio*ratio-1.);
+        };
+        const unsigned ceiling=std::max(1152u,minimum);
+        unsigned choice=width;
+        const auto late=std::count_if(costs_.begin(),costs_.end(),[](double t){return t>target;});
+        const bool cpuLate=frameMs>target*1.35&&predictedMs<target*.90;
+        if(serial<holdUntil_){quiet_=0;pressure=Balanced;return width;}
+        if(scalable<predictedMs*.20||cpuLate){pressure=NoPixelPressure;quiet_=0;}
+        else if(predictedMs>target*1.015&&late>=7){
+            quiet_=0;
+            pressure=AtFloor;
+            if(edge>minimum){
+                pressure=OverBudget;
+                // Find the most detailed affordable 32 px tier. Limit changes
+                // to 96 pixels at a time and never supersample a small viewport.
+                choice=std::min(width,((edge-1)/32+1)*32);
+                for(unsigned i=0;i<3&&choice>minimum;++i){
+                    choice=std::max(minimum,choice-32);
+                    if(cost(choice)<=target*.97)break;
+                }
+            }
+        }else if(width<ceiling&&width<viewportEdge&&late==0&&
+                 cost(std::min(ceiling,width+32))<target*.92){
+            pressure=Headroom;
+            if(++quiet_>=48){
+                for(unsigned i=0;i<3&&choice<ceiling&&choice<viewportEdge;++i){
+                    auto next=std::min(ceiling,choice+32);
+                    if(cost(next)>=target*.92)break;
+                    choice=next;
+                }
+            }
+        }else{pressure=Balanced;quiet_=0;}
+        if(choice!=width){
+            width=choice;++changes;quiet_=count_=0;
+            // Do not let outstanding old-size timestamps or the first allocation
+            // at the new size trigger a second transition.
+            accepted_=serial+2;holdUntil_=serial+30;
+        }
+        return width;
+    }
+private:
+    static constexpr unsigned window=10;
+    std::array<double,window> costs_{},pixelCosts_{};
+    unsigned count_{},quiet_{},misses_{},viewport_{};
+    std::uint64_t accepted_{},last_{},holdUntil_{};
+};
+
+// Per-player overrides. Scene defaults remain in force unless specified.
+struct SpatialOptions {
+    enum class AA { Scene, Off, FXAA, TAA };
+    enum class Upscale { Scene, Off, On };
+    enum class AO { Scene, Off, Medium, High };
+    unsigned shadowEdge{};
+    AA aa{};
+    Upscale upscale{};
+    AO ao{};
+    bool matchViewport{};
+    unsigned materialBudgetMiB{}; // 0 = 384 MiB. Applies on next spatial pass.
+    bool operator==(const SpatialOptions&) const=default;
+};
+
+// A render view is planned before creating GPU resources. The input names
+// device capabilities separately from the authored preset and user overrides.
+struct ViewRequest {
+    unsigned width{},height{};
+    float scale{1};
+    unsigned sampleSupport{1}, edgeLimit{};
+    bool software{},economy{},adventure{},temporal{},post{},bloom{},occlusion{};
+};
+struct RenderPlan {
+    unsigned width{},height{},outputWidth{},outputHeight{},samples{};
+    bool taa{},resolve{},post{},ao{},glow{};
+    // Active target payload only. No swap chain, shadows, driver padding,
+    // borrowed layer handles, mesh/texture caches or deferred releases.
+    std::uint64_t targetBytes() const {
+        const std::uint64_t pixels=std::uint64_t(width)*height;
+        const std::uint64_t output=std::uint64_t(outputWidth)*outputHeight;
+        return pixels*4*(samples==1?2:1+2*samples)
+             + (resolve?output*16:0) + (ao?std::uint64_t(width/2)*(height/2)*4:0)
+             + (post?output*4:0) + (glow?std::uint64_t(outputWidth/4)*(outputHeight/4)*8:0);
+    }
+};
+
+inline RenderPlan planView(const ViewRequest& v,const SpatialOptions& opt={}){
+    if(!v.width||!v.height||!std::isfinite(v.scale)||v.scale<0)
+        throw std::invalid_argument("Invalid render view");
+    using AA=SpatialOptions::AA;
+    using AO=SpatialOptions::AO;
+    using Upscale=SpatialOptions::Upscale;
+    RenderPlan result;
+    result.taa=opt.aa==AA::Scene?v.temporal:opt.aa==AA::TAA;
+    const bool requestAO=opt.ao==AO::Medium||opt.ao==AO::High;
+    result.resolve=result.taa||requestAO;
+    result.ao=requestAO||(result.taa&&opt.ao==AO::Scene&&v.occlusion);
+    const bool upscale=result.taa&&!v.software&&(opt.upscale==Upscale::On||
+        (opt.upscale==Upscale::Scene&&v.economy&&v.post));
+    result.post=v.post||opt.aa==AA::FXAA||upscale;
+    result.glow=result.post&&v.post&&v.bloom;
+    result.samples=v.economy||result.resolve||opt.aa!=AA::Scene?1u:std::clamp(v.sampleSupport,1u,32u);
+    const float preset=v.software?768.f:v.economy?864.f:v.adventure?1440.f:2048.f;
+    const float ceiling=v.edgeLimit&&!v.software?float(std::clamp(v.edgeLimit,640u,2048u)):preset;
+    const float longest=float(std::max(v.width,v.height)), limit=ceiling/longest;
+    const bool direct=opt.matchViewport&&!v.software;
+    const float scale=direct?std::min(v.scale,limit):std::clamp(v.scale*(v.adventure?1.f:1.075f),.225f*limit,limit);
+    auto pixels=[&](float x){
+        return direct?std::max(8u,unsigned(std::round(x))):std::max(32u,(unsigned(x)+31u)&~31u);
+    };
+    result.outputWidth=result.width=pixels(float(v.width)*scale);
+    result.outputHeight=result.height=pixels(float(v.height)*scale);
+    if(upscale){
+        const auto edge=std::max(result.width,result.height);
+        const float cap=(direct?2048.f:std::min(1.42f*edge,1440.f))/longest;
+        const float out=std::min(cap,v.scale);
+        result.outputWidth=std::max(result.width,pixels(float(v.width)*out));
+        result.outputHeight=std::max(result.height,pixels(float(v.height)*out));
+    }
+    return result;
+}
 
 // Single-threaded canvas. Dimensions passed to open/resize are client pixels.
 // Each successful begin() starts in pixel coordinates and requires one end().
@@ -70,7 +511,21 @@ public:
     bool computeRays() const;  // Hits from the D3D12 compute traversal.
     bool rayReuse() const;     // At least one viewport reused all its hits.
     void profileGpu(bool enable);
+    // A zero ceiling restores the scene preset. This does not resize UI or the window.
+    void spatialBudget(unsigned longEdge);
+    void spatialOptions(SpatialOptions options);
+    // Between frames: drop scene assets, instance pages and viewport history.
+    // Shaders and the graphics device survive. The next 3D draw repopulates.
+    void trimSpatialCache();
+    // Between frames: release sprites, text layouts and path realisations.
+    // User layers, the device and all 3D resources stay live.
+    void trimDrawingCache();
+    std::uint64_t spriteCacheBytes() const; // decoded RGBA payload only
+    unsigned spriteCount() const;
+    unsigned spatialResolution() const;
+    unsigned reconstructedResolution() const;
     GpuTiming gpuTiming() const;
+    FramePacing framePacing() const;
     std::span<const GpuTiming> resolvedTimings() const;
     unsigned skinnedInstances() const;
     unsigned texturedDraws() const;

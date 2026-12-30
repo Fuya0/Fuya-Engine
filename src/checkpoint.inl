@@ -30,6 +30,106 @@ unsigned levelStamp(const Project& p,const Scene& s){
 }
 constexpr size_t slotLimit=1024*1024;
 
+
+// Keep the same format policy for opening and replacing progress. The
+// envelope is checked without starting the saved scene or running Lua.
+enum class SlotFormat { Missing, Scripts, Adventure1, Adventure2, Adventure3 };
+struct SlotEnvelope {
+    SlotFormat format{SlotFormat::Missing};
+    std::string bytes;
+    size_t payload{};
+};
+
+bool inspectSlot(const fs::path& path,SlotEnvelope& slot,std::string& error,bool allowMissing=false){
+    auto attrs=GetFileAttributesW(path.c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES){
+        auto status=GetLastError();
+        if(status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND){
+            if(allowMissing)return true;
+            error="未找到该存档";
+        }else error="无法访问存档";
+        return false;
+    }
+    error="存档损坏或与工程版本不符";
+    if(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    struct File {
+        HANDLE value;
+        ~File(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+    } input{CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    LARGE_INTEGER size{};
+    if(input.value==INVALID_HANDLE_VALUE||!GetFileSizeEx(input.value,&size)||
+       size.QuadPart<=0||size.QuadPart>static_cast<LONGLONG>(slotLimit))return false;
+    slot.bytes.resize(size_t(size.QuadPart));
+    DWORD got{};
+    if(!ReadFile(input.value,slot.bytes.data(),DWORD(slot.bytes.size()),&got,nullptr)||got!=slot.bytes.size())return false;
+    std::string_view data=slot.bytes;
+    const auto split=data.find('\n');
+    if(split==data.npos||split>64||split+1==data.size())return false;
+    const auto header=data.substr(0,split);
+    const auto space=header.find(' ');
+    if(space==header.npos)return false;
+    auto type=header.substr(0,space);
+    if(type=="FUYA-LUA-1")slot.format=SlotFormat::Scripts;
+    else if(type=="FUYA-SAVE-1")slot.format=SlotFormat::Adventure1;
+    else if(type=="FUYA-SAVE-2")slot.format=SlotFormat::Adventure2;
+    else if(type=="FUYA-SAVE-3")slot.format=SlotFormat::Adventure3;
+    else{
+        if(type.starts_with("FUYA-LUA-")||type.starts_with("FUYA-SAVE-"))
+            error="不支持此存档版本，请使用匹配的 Fuya Engine";
+        return false;
+    }
+    slot.payload=split+1;
+    return header.substr(space+1)==std::to_string(fingerprint(data.substr(slot.payload)));
+}
+
+// Acquire the staging name with CREATE_NEW. A leftover from an interrupted
+// save, a coincidental filename or a second writer can never be truncated.
+bool publishSlot(const fs::path& file,std::string_view bytes,const SlotEnvelope& prior,std::string& error){
+    static std::atomic<unsigned> sequence{};
+    auto pending=file.parent_path()/(L".fuya-save-"+std::to_wstring(GetCurrentProcessId())+L"-"+
+        std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(sequence.fetch_add(1,std::memory_order_relaxed))+L".tmp");
+    auto out=CreateFileW(pending.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(out==INVALID_HANDLE_VALUE){error="无法创建临时存档";return false;}
+    struct Cleanup {
+        const fs::path& path;
+        bool owned{true};
+        ~Cleanup(){if(owned)DeleteFileW(path.c_str());}
+    } cleanup{pending};
+    DWORD sent{};
+    const bool wrote=WriteFile(out,bytes.data(),DWORD(bytes.size()),&sent,nullptr)&&sent==bytes.size()&&FlushFileBuffers(out);
+    if(!CloseHandle(out)||!wrote){error="存档写入失败，已保留旧进度";return false;}
+    DWORD flags=MOVEFILE_WRITE_THROUGH;
+    if(prior.format!=SlotFormat::Missing){
+        SlotEnvelope current;
+        if(!inspectSlot(file,current,error)||prior.bytes!=current.bytes){
+            error="保存期间存档已发生变化，请重新读取";return false;
+        }
+        flags|=MOVEFILE_REPLACE_EXISTING;
+    }
+    if(!MoveFileExW(pending.c_str(),file.c_str(),flags)){error="无法写入存档，请检查目录权限";return false;}
+    cleanup.owned=false;
+    return true;
+}
+
+bool retainOldSlot(const fs::path& file,const SlotEnvelope& old,std::string& error){
+    auto directory=file.parent_path();
+    for(const auto* leaf:{L".codex",L"migrations",L"save-v1"}){
+        directory/=leaf;
+        fs::create_directory(directory);
+        auto attrs=GetFileAttributesW(directory.c_str());
+        if(attrs==INVALID_FILE_ATTRIBUTES||!(attrs&FILE_ATTRIBUTE_DIRECTORY)||(attrs&FILE_ATTRIBUTE_REPARSE_POINT)){
+            error="无法创建旧版存档备份目录";return false;
+        }
+    }
+    const auto backup=directory/file.filename();
+    SlotEnvelope prior;
+    if(!inspectSlot(backup,prior,error,true))return false;
+    if(prior.format==SlotFormat::Missing)return publishSlot(backup,old.bytes,prior,error);
+    if(prior.bytes==old.bytes)return true;
+    error="同名的旧版存档备份内容不同，请另存进度";return false;
+}
+
 bool adventureProject(const Project& p) {
     auto adventure=[](const Scene& s){return s.space.enabled&&s.space.adventure;};
     return adventure(p)||std::any_of(p.scenes.begin(),p.scenes.end(),adventure);
@@ -48,15 +148,15 @@ bool readScripts(std::istream& in,const Project& project,ScriptBank& bank,std::s
         if(!(in>>scene>>id>>asset>>bytes)||in.get()!='\n'||bytes<2||bytes>script_state::maxBlob)return false;
         total+=bytes;
         if(total>script_state::maxBytes)return false;
-        auto* e=script_state::owner(project,scene,id);
-        if(!e||asset!=fingerprint(e->script))return false;
+        auto key=resolveOwner(project,scene,id,[&](const auto& name){return asset==fingerprint(name);});
+        if(key.empty())return false;
         std::string blob(bytes,'\0');
         if(!in.read(blob.data(),bytes)||in.get()!='\n')return false;
         Context isolated;
         Script check(isolated);
         std::string reason;
-        if(!check.validate(blob,reason)){error=e->script+": "+reason;return false;}
-        if(!bank.emplace(ScriptKey{scene,id,e->script},std::move(blob)).second)return false;
+        if(!check.validate(blob,reason)){error=key+": "+reason;return false;}
+        if(!bank.emplace(ScriptKey{scene,id,key},std::move(blob)).second)return false;
     }
     return true;
 }
@@ -65,6 +165,7 @@ bool stored(Role3D r){
 }
 }
 bool Game::saveSlot(const fs::path& file,std::string& error) const{
+    if(impl_->runbook.active){error="请先执行完当前逻辑再存读档";return false;}
     auto& w=world();auto& f=w.expedition;auto& j=w.journal;
     if(!impl_->active||w.finishClock||w.phase!=Phase::Playing){
         error="请在游戏进行中存档";return false;
@@ -101,34 +202,28 @@ bool Game::saveSlot(const fs::path& file,std::string& error) const{
         auto text=out.str();
         if(!out||text.size()+32>slotLimit){error="存档过大，未替换旧进度";return false;}
         if(!file.parent_path().empty())fs::create_directories(file.parent_path());
-        fs::path pending=file;pending+=L".pending."+std::to_wstring(GetCurrentProcessId());
-        std::ofstream stream(pending,std::ios::binary|std::ios::trunc);stream.imbue(std::locale::classic());
-        stream<<(scriptsOnly?"FUYA-LUA-1 ":w.space.coordinates.enabled?"FUYA-SAVE-3 ":"FUYA-SAVE-2 ")<<fingerprint(text)<<'\n'<<text;stream.close();
-        if(!stream||!MoveFileExW(pending.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
-            std::error_code ignored;
-            fs::remove(pending,ignored);
-            error="无法写入存档，请检查目录权限";return false;
+        SlotEnvelope prior;
+        if(!inspectSlot(file,prior,error,true))return false;
+        if(prior.format!=SlotFormat::Missing&&scriptsOnly!=(prior.format==SlotFormat::Scripts)){
+            error="存档类型不同，请另存进度";return false;
         }
+        if(prior.format==SlotFormat::Adventure1&&!retainOldSlot(file,prior,error))return false;
+        std::string data=scriptsOnly?"FUYA-LUA-1 ":w.space.coordinates.enabled?"FUYA-SAVE-3 ":"FUYA-SAVE-2 ";
+        data+=std::to_string(fingerprint(text));data+='\n';data+=text;
+        if(!publishSlot(file,data,prior,error))return false;
         error.clear();return true;
     }catch(const std::exception&){error="存档写入失败";return false;}
 }
 bool Game::loadSlot(const fs::path& file,std::string& error){
+    if(impl_->runbook.active){error="请先执行完当前逻辑再存读档";return false;}
     error="存档损坏或与工程版本不符";
     try{
-        std::error_code ec;
-        auto size=fs::file_size(file,ec);
-        if(ec){error="未找到该存档";return false;}
-        if(size>slotLimit||!impl_->active)return false;
-        std::ifstream stream(file,std::ios::binary);
-        std::string data(size_t(size),'\0');
-        if(!stream.read(data.data(),data.size()))return false;
-        auto split=data.find('\n');if(split==std::string::npos)return false;
-        auto body=data.substr(split+1);
-        auto checksum=std::to_string(fingerprint(body));
-        bool legacy=data.substr(0,split)=="FUYA-SAVE-1 "+checksum;
-        bool scriptsOnly=data.substr(0,split)=="FUYA-LUA-1 "+checksum;
-        bool floating=data.substr(0,split)=="FUYA-SAVE-3 "+checksum;
-        if(!legacy&&!scriptsOnly&&!floating&&data.substr(0,split)!="FUYA-SAVE-2 "+checksum)return false;
+        SlotEnvelope saved;
+        if(!impl_->active||!inspectSlot(file,saved,error))return false;
+        const bool legacy=saved.format==SlotFormat::Adventure1;
+        const bool scriptsOnly=saved.format==SlotFormat::Scripts;
+        const bool floating=saved.format==SlotFormat::Adventure3;
+        auto body=saved.bytes.substr(saved.payload);
         std::istringstream in(body);in.imbue(std::locale::classic());
         auto p=impl_->ctx.project;
         int scene{};unsigned stamp{};
@@ -144,7 +239,7 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
             if(!candidate->prepare(p,*s,nullptr,nullptr,reason,&bank)){error=reason;return false;}
             auto& notice=candidate->ctx.world.journal;
             notice.notice="脚本状态已恢复";notice.noticeTime=2;
-            impl_=std::move(candidate);error.clear();return true;
+            impl_->shutdown();impl_=std::move(candidate);error.clear();return true;
         }
         if(!s->space.adventure||s->space.coordinates.enabled!=floating)return false;
         if(!candidate->prepare(p,*s,nullptr,nullptr,reason,nullptr,true))return false;
@@ -206,7 +301,7 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
         // Execute project chunks only after validating all records and restoring
         // player, quest and camp globals. Commit by a single swap on success.
         if(!candidate->attachScripts(reason,&bank)){error=reason;return false;}
-        impl_=std::move(candidate);error.clear();return true;
+        impl_->shutdown();impl_=std::move(candidate);error.clear();return true;
     }catch(const std::exception&){return false;}
 }
 void Game::saveFolder(fs::path directory){

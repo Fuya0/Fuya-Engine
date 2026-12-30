@@ -2,13 +2,13 @@
 // is sampled on world directions so the horizon stays continuous at 360°.
 R"sh(
 float3 vapor(){
-    return palette(float3(.665,.833,.92),float3(1.,.672,.504),float3(.101,.214,.427));
+    return palette(float3(.665,.833,.92),float3(.957,.784,.648),float3(.101,.214,.427));
 }
 float3 keyDirection(){
     float3 axis=float3(SUN.x,0,SUN.z);
     if(dot(axis,axis)<1.e-4)axis=float3(-.4,0,.8);
     axis=normalize(axis);
-    return normalize(axis+float3(0,lerp(.286,.166,saturate(THEME)),0));
+    return normalize(axis+float3(0,lerp(.335,.232,saturate(THEME)),0));
 }
 )sh"
 #include "atmosphere.inl"
@@ -17,7 +17,7 @@ float3 frontierSky(float3 d,bool mirror) {
     float3 light=keyDirection();
     float sun=saturate(dot(d,light)),nearSun=sun*sun;
     nearSun*=nearSun;nearSun*=nearSun;nearSun*=nearSun;
-    float3 top=palette(float3(.051,.41,.768),float3(.174,.121,.446),float3(.008,.021,.116));
+    float3 top=palette(float3(.051,.41,.768),float3(.185,.342,.553),float3(.008,.021,.116));
     float3 tint=palette(float3(1,.922,.675),float3(1,.681,.389),float3(.567,.825,1));
     float3 mist=vapor();
     float3 sky=lerp(top,mist,exp2(-max(0.,d.y)*6.15));
@@ -54,19 +54,34 @@ float3 frontierSky(float3 d,bool mirror) {
         float rays=.37+.57*noise(dir*134.+phase)+.19*noise(dir*370.-phase);
         sky+=night*lerp(float3(.021,.684,.512),float3(.216,.145,.668),saturate(band*7+.16))*fade*rays;
     }
-    float starDisc=ATMOSPHERE?smoothstep(.99922,.99935,sun):smoothstep(.9983,.99858,sun);
-    if(ATMOSPHERE)sky+=tint*(.056*nearSun+.194*pow(nearSun,9)+.94*starDisc)*(1.-.984*body);
-    else sky+=tint*(.155*nearSun+.396*pow(nearSun,9)+.87*starDisc)*(1.-.61*body);
+    if(ATMOSPHERE){
+        // Narrow sun disc surrounded by an extended, softer Mie halo.
+        // Evaluate chord distance instead of acos for stability at noon.
+        float3 chord=d-light;
+        float r2=dot(chord,chord);
+        float disc=1.-smoothstep(.000212,.000342,r2);
+        float halo=.067*nearSun+.181*exp2(-29.*r2)+.322*exp2(-436.*r2);
+        sky+=(halo*tint+disc*lerp(float3(1.13,1.07,.98),tint,night))*(1.-.989*body);
+    }else{
+        float starDisc=smoothstep(.9983,.99858,sun);
+        sky+=tint*(.155*nearSun+.396*pow(nearSun,9)+.87*starDisc)*(1.-.61*body);
+    }
+    // Skip the mountain texture lookups when the ray is entirely above
+    // their maximum possible silhouette. Clouds cover most of these rays.
+    [branch] if(d.y<(FRONTIER ? .30 : .052)){
     // Low, layered fog. A second domain at a shifted longitude approximates
     // a signed ridge slope, separating sunlit faces from blue rock shadows.
     float3 ice=palette(float3(.934,.987,1),float3(1,.702,.55),float3(.317,.472,.724));
-    float3 rock=palette(float3(.104,.296,.412),float3(.288,.18,.381),float3(.018,.042,.133));
+    float3 rock=palette(float3(.104,.296,.412),float3(.204,.247,.337),float3(.018,.042,.133));
     [unroll]for(int j=0;j<3;++j){
         float2 seed=dir*(5.2+j*3.13)+4.91*j+14.;
         float ridge=1.-abs(noise(seed)-.52)*1.81;
         float folds=noise(seed*4.43);
         float flecks=noise(seed*16.29);
         float height=.021-.055*j+(.195-.044*j)*ridge*ridge+.062*folds+.019*flecks;
+        // A bounded level supplies its own horizon geometry. Keep distant
+        // silhouettes low enough that authored landmarks remain visible.
+        if(!FRONTIER)height=height*.32-.045;
         float delta=height-d.y;
         float fade=smoothstep(-.002,.001,delta);
         float side=noise(seed+dir.yx*.143)-noise(seed);
@@ -80,7 +95,8 @@ float3 frontierSky(float3 d,bool mirror) {
         }
         sky=lerp(sky,lerp(relief,mist,haze),fade);
     }
-    sky+=tint*nearSun*(.07+.16*exp2(-19*abs(d.y-.064)));
+    }
+    sky+=tint*nearSun*(.043+.115*exp2(-19*abs(d.y-.064)))*(1.-.76*body);
     return lerp(sky,mist,smoothstep(.026,.216,-d.y));
 }
 

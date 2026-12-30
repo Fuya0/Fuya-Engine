@@ -8,7 +8,7 @@ if(options.album){
     auto key=[&](int vk,int expected){
         SendMessageW(window.handle,WM_KEYDOWN,vk,0);
         SendMessageW(window.handle,WM_KEYUP,vk,0);
-        lens.input(window);
+        lens.input(window,project);
         if(lens.index!=expected)throw std::runtime_error("Gallery key not handled");
     };
     if(auto ime=ImmGetContext(window.handle)){

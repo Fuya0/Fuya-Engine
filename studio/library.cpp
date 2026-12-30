@@ -48,7 +48,7 @@ struct Command {
         if(scene)app.go(Op::SceneSelect,scene);
         if(scene&&app.s.project.sceneId!=scene)return;
         if(spatialPrefab){app.prefabFocus=spatialPrefab;app.openPrefab3D=true;return;}
-        if(object)app.select3D(object);
+        if(object){app.select3D(object);app.revealPanel(Properties);}
         if(graphNode){focusGraphNode(graphNode);app.revealPanel(GraphView);}
         if(operation)app.go(*operation,arg);
     }
@@ -59,6 +59,10 @@ bool matches(std::string_view name,const std::string& pattern) {
         [&](char a,char b){return lower(a)==lower(b);})!=name.end();
 }
 
+void openTileEditor(App& app){
+    app.library.focusTiles=true;
+    app.revealPanel(Materials);
+}
 #include "material_studio.inl"
 
 // The importer has validated chunk lengths and the PCM format. Skip ancillary
@@ -107,6 +111,9 @@ struct MeshPreview {
     static constexpr int side=56;
     struct Span {int first,last,y;ImU32 tint;};
     std::vector<Span> pixels;
+    unsigned joints{},parts{},textures{};
+    V3 extent{1,1,1};
+    std::vector<GltfClip> clips;
     int faces{};
     bool ready{};
 
@@ -118,32 +125,46 @@ struct MeshPreview {
             GltfModel model;
             if(file.parsedGltf)model=*file.parsedGltf;
             else if(!parseGltf(file.data,model,error))return;
+            joints=model.joints;parts=unsigned(model.parts.size());textures=unsigned(model.images.size());
+            clips=model.clips;extent=model.extent;
             sampleGltf(model,"idle",.05f,vertices);
-            const float extent=std::max({model.extent.x,model.extent.y,model.extent.z,.01f});
-            float k=model.extent.y/extent;
-            for(auto& v:vertices)v.pos=v.pos*k;
         }else if(file.parsedObj)vertices=*file.parsedObj;
         else if(!parseObj(file.data,vertices,error))return;
         faces=int(vertices.size()/3);
         std::array<ImU32,side*side> colors{};
         std::array<float,side*side> depth;
-        depth.fill(-100);
-        auto project=[](V3 p){
-            const float x=.8f*p.x+.6f*p.z;
-            const float z=.6f*p.x-.8f*p.z;
-            return V3{(.5f+.62f*x)*side,(.5f+.62f*(.4f*z-.9165f*p.y))*side,.9165f*z+.4f*p.y};
-        };
+        depth.fill(-1.e30f);
+        // Fit the sampled pose, including the actual shape of a tilted building.
+        float left=1.e30f,top=1.e30f,right=-1.e30f,bottom=-1.e30f;
+        for(auto& vertex:vertices){
+            auto p=vertex.pos;
+            const float x=.866025f*p.x+.5f*p.z;
+            const float z=.5f*p.x-.866025f*p.z;
+            const float y=.28f*z-.96f*p.y;
+            if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z))return;
+            vertex.pos={x,y,.96f*z+.28f*p.y};
+            left=std::min(left,x);right=std::max(right,x);
+            top=std::min(top,y);bottom=std::max(bottom,y);
+        }
+        const float k=(side-5)/std::max({right-left,bottom-top,1.e-6f});
+        for(auto& vertex:vertices){
+            auto& p=vertex.pos;
+            p.x=(p.x-(left+right)*.5f)*k+side*.5f;
+            p.y=(p.y-(top+bottom)*.5f)*k+side*.5f;
+        }
         auto cross=[](V3 a,V3 b){return a.x*b.y-a.y*b.x;};
-        // Bound the offline work even for thousands of overlapping faces.
-        int stride=std::max(1,(faces+8191)/8192);
-        for(int i=0;i<faces;i+=stride){
+        // Visit every triangle on dense scans. Bound projected coverage rather
+        // than skipping faces; most triangles here cover less than one pixel.
+        int budget=24*1024*1024;
+        for(int i=0;i<faces&&budget>0;++i){
             const auto* triangle=vertices.data()+3*i;
-            auto a=project(triangle[0].pos),b=project(triangle[1].pos),c=project(triangle[2].pos);
+            auto a=triangle[0].pos,b=triangle[1].pos,c=triangle[2].pos;
             V3 u=b-a,v=c-a,n=triangle->normal;
             const float area=cross(u,v);
             if(std::abs(area)<1e-6f)continue;
             const int l=std::max(0,int(std::min({a.x,b.x,c.x}))),t=std::max(0,int(std::min({a.y,b.y,c.y})));
             const int r=std::min(side-1,int(std::max({a.x,b.x,c.x}))),h=std::min(side-1,int(std::max({a.y,b.y,c.y})));
+            budget-=(r-l+1)*(h-t+1);
             const float light=std::clamp(.5f+.5f*(.82f*n.y-.47f*n.x-.31f*n.z),0.f,1.f);
             const int level=int(std::round(10*light));
             const auto tint=IM_COL32(45+14*level,91+14*level,127+12*level,255);
@@ -193,6 +214,7 @@ void sync(App& app) {
         for(size_t i=0;i<assets.size();++i)
             if(assets[i].kind==Kind::Audio)st.waves[i]=waveform(assets[i].data);
         st.revision=app.s.assetRevision;
+        std::erase_if(st.selection,[&](const auto& name){return !app.s.project.asset(name);});
         if(fileType(st.type))st.index=-1;
         st.lastAsset=-1;
     }
@@ -322,7 +344,20 @@ void preview(App& app,const Entry& item,ImDrawList* draw,ImVec2 c,ImVec2 area) {
 
 void locate(App& app,const Entry& entry,Command& command) {
     if(!ui::BeginMenu("查找引用"))return;
+    if(ui::IsWindowAppearing())updateReferences(app.tools.catalog,app.s);
     int count{};
+    auto locateComponents=[&](const auto& owner,const std::string& label,Command destination){
+        if(entry.type!=Scripts&&entry.type!=Sounds)return;
+        visitComponentAssets(owner.behaviors,[&](const auto& key,std::size_t slot,int node,std::string_view function){
+            if(key!=entry.name)return;
+            ui::PushID(++count);
+            const auto text=label+componentUsage(slot,node,function);
+            if(destination.scene){
+                if(ui::MenuItem(text.c_str(),nullptr,false,!app.s.running))command=destination;
+            }else ui::TextDisabled("%s",text.c_str());
+            ui::PopID();
+        });
+    };
     for(const auto* sc:app.s.orderedScenes()){
         if(entry.type==Images&&(sc->space.terrain.grass==entry.name||sc->space.terrain.rock==entry.name)){
             ui::PushID(++count);
@@ -358,6 +393,8 @@ void locate(App& app,const Entry& entry,Command& command) {
                 command={std::nullopt,0,sc->sceneId,object.id};
             ui::PopID();
         }
+        if(entry.type==Scripts||entry.type==Sounds)for(const auto& o:sc->space.objects)
+            locateComponents(o,sc->sceneName+"  /  "+o.name,{std::nullopt,0,sc->sceneId,o.id});
         if(entry.type==Meshes||entry.type==Images)for(const auto& o:sc->space.objects){
             if(o.mesh!=entry.name&&o.body.source!=entry.name&&o.albedoMap!=entry.name&&o.normalMap!=entry.name&&o.aoMap!=entry.name&&
                o.metalRoughMap!=entry.name&&o.emissiveMap!=entry.name)continue;
@@ -376,6 +413,7 @@ void locate(App& app,const Entry& entry,Command& command) {
             ui::PopID();
         }
         for(const auto& e:sc->entities){
+            locateComponents(e,sc->sceneName+"  /  "+e.name,{Op::Select,e.id,sc->sceneId});
             if(!bound(&e,entry))continue;
             ui::PushID(++count);
             const auto text=sc->sceneName+"  /  "+e.name;
@@ -384,11 +422,23 @@ void locate(App& app,const Entry& entry,Command& command) {
             ui::PopID();
         }
     }
-    for(auto& e:app.s.project.prefabs)if(bound(&e,entry)){
-        ++count;ui::TextDisabled("预制体  /  %s",e.name.c_str());
+    for(auto& e:app.s.project.prefabs){
+        locateComponents(e,"预制体  /  "+e.name,{});
+        if(bound(&e,entry)){
+            ++count;ui::TextDisabled("预制体  /  %s",e.name.c_str());
+        }
     }
     if(!count)ui::TextDisabled("暂无引用");
     ui::EndMenu();
+}
+
+Object3D* behaviorTarget(App& app){
+    auto& space=app.s.project.space;
+    return space.enabled&&!space.adventure&&app.object3D?space.find(app.object3D):nullptr;
+}
+const char* bindLabel(int type,const Entity* e){
+    if(type==Images)return e?"绑定图片":"创建精灵";
+    return type==Sounds?"绑定音效":"绑定脚本";
 }
 
 void context(App& app,const Entry& entry,Command& command) {
@@ -399,40 +449,49 @@ void context(App& app,const Entry& entry,Command& command) {
         if(ui::MenuItem("应用到选中对象",nullptr,false,free&&e))command={Op::Paint,entry.id};
     }else if(entry.type==Templates){
         if(ui::MenuItem("放置实例",nullptr,false,free))command={Op::PlacePrefab,entry.id};
-        if(ui::MenuItem("同步至全部实例",nullptr,false,free&&linked))command={Op::SyncPrefab};
+        if(ui::MenuItem("同步到全部实例",nullptr,false,free&&linked))command={Op::SyncPrefab};
         if(ui::MenuItem("还原选中实例",nullptr,false,free&&linked))command={Op::RevertPrefab};
         if(ui::MenuItem("解除实例关联",nullptr,false,free&&linked))command={Op::Detach};
     }else{
+        if(ui::MenuItem("预览","Space")){app.library.inspect=entry.name;app.library.openPreview=true;}
+        if(entry.type!=Scripts){
+            if(ui::MenuItem("替换文件…",nullptr,false,free)){app.library.replace=entry.name;app.library.restoreLast=false;}
+            if(ui::MenuItem("恢复上一版本…",nullptr,false,free)){app.library.replace=entry.name;app.library.restoreLast=true;}
+            ui::Separator();
+        }
         if(entry.type==Scripts&&ui::MenuItem("编辑脚本"))command={Op::EditScript,entry.id};
         if(entry.type==Sounds){
             if(ui::MenuItem("试听"))command={Op::PickAsset,entry.id};
             if(ui::MenuItem("停止试听",nullptr,false,free))app.stage.stop();
         }
-        if(entry.type==Images&&app.s.project.space.adventure){
+        if(entry.type==Images&&(app.s.project.space.adventure||app.s.project.space.scripted)){
             if(ui::BeginMenu("绑定到 3D 材质",free&&paintTarget(app))){
                 for(int i=0;i<5;++i)if(ui::MenuItem(mapTitles[i]))assignTexture(app,i,entry.name);
                 ui::EndMenu();
             }
-            if(ui::MenuItem("制作贴图"))app.revealPanel(Materials);
+            if(ui::MenuItem("打开贴图制作",nullptr,false,free))openTileEditor(app);
         }
         if(entry.type==Meshes){
-            if(ui::MenuItem("实例化模型",nullptr,false,free&&app.s.project.space.enabled))command={Op::Bind,entry.id};
+            if(ui::MenuItem("添加到场景",nullptr,false,free&&app.s.project.space.enabled))command={Op::Bind,entry.id};
+        }else if(entry.type==Scripts&&behaviorTarget(app)){
+            if(ui::MenuItem("添加脚本组件",nullptr,false,free&&behaviorTarget(app)->behaviors.size()<16))command={Op::Bind,entry.id};
+            ui::SetItemTooltip("将场景切换到自由脚本模式");
         }else{
-            if(ui::MenuItem("绑定资源",nullptr,false,free&&(e||entry.type==Images)))command={Op::Bind,entry.id};
+            if(ui::MenuItem(bindLabel(entry.type,e),nullptr,false,free&&(e||entry.type==Images)))command={Op::Bind,entry.id};
             if(ui::MenuItem("解除绑定",nullptr,false,free&&linked))command={Op::Unbind,entry.type-1};
         }
         if(ui::MenuItem("复制资源名"))ui::SetClipboardText(entry.name.c_str());
-        if(ui::MenuItem("打开工程目录"))command={Op::Folder};
+        if(ui::MenuItem("打开项目目录"))command={Op::Folder};
     }
     locate(app,entry,command);
     if(entry.type!=Surfaces){
         ui::Separator();
-        if(ui::BeginMenu("从工程移除",free)){
+        if(ui::BeginMenu("从项目移除",free)){
             if(entry.type==Templates){
                 ui::TextDisabled("保留实例并解除关联");
                 if(ui::MenuItem("移除预制体"))command={Op::RemovePrefab,entry.id};
             }else{
-                ui::TextDisabled("保留磁盘文件，清空撤销历史");
+                ui::TextDisabled("保留磁盘文件，可按 Ctrl+Z 撤销");
                 if(ui::MenuItem("移除资源"))command={Op::RemoveAsset};
             }
             ui::EndMenu();
@@ -440,10 +499,13 @@ void context(App& app,const Entry& entry,Command& command) {
     }
 }
 
-void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
+void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command,const std::vector<Entry>& visible) {
     auto& st=app.library;
     auto* e=app.s.selected();
-    const bool attached=bound(e,item);
+    const bool componentAsset=item.type==Scripts||item.type==Sounds;
+    auto* target=componentAsset?behaviorTarget(app):nullptr;
+    const bool attached=target?usesComponentAsset(target->behaviors,item.name):
+        bound(e,item)||(componentAsset&&e&&usesComponentAsset(e->behaviors,item.name));
     ui::PushID(item.type);
     ui::PushID(item.id);
     auto* draw=ui::GetWindowDrawList();
@@ -451,12 +513,38 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
     const bool activate=ui::InvisibleButton("##tile",size,ImGuiButtonFlags_EnableNav);
     const bool hovered=ui::IsItemHovered();
     const bool doubleClick=hovered&&ui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-    if(activate||doubleClick||ui::IsItemClicked()||ui::IsItemClicked(ImGuiMouseButton_Right)){
+    const auto& io=ui::GetIO();
+    const bool multi=fileType(item.type)&&(io.KeyCtrl||io.KeyShift);
+    const bool right=ui::IsItemClicked(ImGuiMouseButton_Right);
+    // Process the press only once. InvisibleButton also activates on release.
+    if(ui::IsItemClicked()||right||(activate&&ui::IsItemFocused()&&!hovered)){
         st.type=item.type;st.index=item.id;
-        if(fileType(item.type))st.lastAsset=app.assetIndex=item.id;
+        if(fileType(item.type)){
+            st.lastAsset=app.assetIndex=item.id;
+            if(!right||!st.selection.contains(item.name)){
+                if(io.KeyShift&&!right&&!st.anchor.empty()){
+                    auto a=std::find_if(visible.begin(),visible.end(),[&](const Entry& e){return fileType(e.type)&&e.name==st.anchor;});
+                    auto b=visible.begin()+(&item-visible.data());
+                    if(!io.KeyCtrl)st.selection.clear();
+                    if(a==visible.end())a=b;
+                    if(b<a)std::swap(a,b);
+                    for(;a<=b;++a)if(fileType(a->type))st.selection.insert(a->name);
+                }else{
+                    if(right||!io.KeyCtrl)st.selection.clear();
+                    if(!st.selection.erase(item.name))st.selection.insert(item.name);
+                    else{
+                        st.index=st.lastAsset=app.assetIndex=-1;
+                        for(auto& other:visible)if(fileType(other.type)&&st.selection.contains(other.name)){
+                            st.type=other.type;st.index=st.lastAsset=app.assetIndex=other.id;break;
+                        }
+                    }
+                    st.anchor=item.name;
+                }
+            }
+        }else{st.selection.clear();st.anchor.clear();}
     }
     if(ui::IsItemVisible()){
-        const bool selected=st.type==item.type&&st.index==item.id;
+        const bool selected=fileType(item.type)?st.selection.contains(item.name):st.type==item.type&&st.index==item.id;
         const auto accent=accents[item.type];
         const ImU32 bg=selected?IM_COL32(37,67,104,255):hovered?IM_COL32(45,56,72,255):IM_COL32(32,39,50,255);
         draw->AddRectFilled(p,end,bg,4);
@@ -483,6 +571,12 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
             if(attached)draw->AddCircleFilled({end.x-9,p.y+9},3,mint);
             label(draw,{p.x+4,bottom+4},item.name,size.x-8,ink,true);
         }
+        if(selected&&st.selection.size()>1&&fileType(item.type)){
+            const float x=p.x+(row?9.f:13.f),y=p.y+(row?size.y*.5f:13.f);
+            draw->AddCircleFilled({x,y},7,blue);
+            draw->AddLine({x-3,y},{x-1,y+2},IM_COL32_WHITE,1.6f);
+            draw->AddLine({x-1,y+2},{x+3,y-2},IM_COL32_WHITE,1.6f);
+        }
         if(!row||selected||hovered)draw->AddRect(p,end,selected?blue:hovered?muted:line,4,0,selected?1.6f:1.f);
         if(hovered)ui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
@@ -494,12 +588,12 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
     }
     if(item.type==Surfaces){
         if(activate&&!app.s.running&&e)command={Op::Paint,item.id};
-    }else if(doubleClick){
+    }else if(doubleClick&&!multi){
         if(item.type==Scripts)command={Op::EditScript,item.id};
         if(!app.s.running&&item.type==Images&&paintTarget(app))assignTexture(app,0,item.name);
         else if(!app.s.running&&(item.type==Images||(item.type==Meshes&&app.s.project.space.enabled)))command={Op::Bind,item.id};
         if(item.type==Templates&&!app.s.running)command={Op::PlacePrefab,item.id};
-    }else if(activate&&item.type==Sounds)command={Op::PickAsset,item.id};
+    }else if(activate&&!multi&&item.type==Sounds)command={Op::PickAsset,item.id};
 
     if(hovered&&ui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)&&ui::BeginTooltip()){
         ui::TextUnformatted(item.name.c_str());
@@ -510,16 +604,23 @@ void card(App& app,const Entry& item,ImVec2 size,bool row,Command& command) {
             if(auto srv=app.thumbnail(item.id))
                 ui::Image(ImTextureRef(reinterpret_cast<ImTextureID>(srv)),{dimensionsPx.x*k,dimensionsPx.y*k});
         }
-        constexpr const char* tips[]{"","双击绑定图片","点击试听","双击编辑脚本","点击应用材质","双击放置实例","双击实例化模型"};
-        static_assert(std::size(tips)==CategoryCount);
         if(item.type==Meshes){
             auto p0=ui::GetCursorScreenPos();
             ui::Dummy({136,136});
             thumbnail(app,item.id).draw(ui::GetWindowDrawList(),{p0.x+68,p0.y+68},136);
         }
-        if(item.type==Meshes&&!app.s.project.space.enabled)ui::TextDisabled("请先切换到 3D 场景");
-        else if(!app.s.running)ui::TextDisabled("%s   ·   可拖入场景",tips[item.type]);
-        if(attached)ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"已应用到 %s",e->name.c_str());
+        if(item.type==Sounds)ui::TextDisabled("单击试听");
+        else if(item.type==Scripts)ui::TextDisabled("%s",app.s.project.space.enabled&&!app.s.project.space.adventure?
+            "双击编辑，拖到 3D 对象上挂载":"双击编辑脚本");
+        else if(!app.s.running){
+            if(item.type==Images)ui::TextDisabled("双击%s",paintTarget(app)?"设为基色贴图":bindLabel(item.type,e));
+            if(item.type==Meshes)ui::TextDisabled("%s",app.s.project.space.enabled?"双击添加到场景":"切换到 3D 场景后可添加模型");
+            if(item.type==Templates)ui::TextDisabled("双击放置实例");
+            if(item.type==Surfaces)ui::TextDisabled("%s",e?"单击应用材质":"选择方块或圆球后应用材质");
+        }
+        if(fileType(item.type))ui::TextDisabled("空格预览   Ctrl / Shift 多选");
+        ui::TextDisabled("右键查找引用");
+        if(attached)ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"已应用到 %s",target?target->name.c_str():e->name.c_str());
         ui::EndTooltip();
     }
     if(ui::BeginPopupContextItem("##menu")){
@@ -547,7 +648,7 @@ void grid(App& app,const std::vector<Entry>& items,bool rows,Command& command,fl
             int index=row*columns+col;
             if(index>=int(items.size()))break;
             if(col)ui::SameLine();
-            card(app,items[index],{width,height},rows,command);
+            card(app,items[index],{width,height},rows,command,items);
         }
     }
     ui::PopStyleVar();
@@ -604,39 +705,50 @@ void toolbar(App& app,Command& command,bool sidebar,int groupCount) {
     auto& st=app.library;
     const float width=ui::GetContentRegionAvail().x;
     ui::BeginDisabled(app.s.running);
-    if(ui::Button("+ 导入"))importMany(app);
-    ui::SetItemTooltip("Ctrl 或 Shift 多选    /    PNG、PCM WAV、Lua、OBJ 或自包含 glTF/GLB");
-    if(width>401&&app.s.project.space.adventure){
+    if(ui::Button("导入资源"))importProjectFiles(app,pickFiles(app,L"导入资源"));
+    ui::SetItemTooltip("图片   PNG / JPEG / BMP / TIFF\n音频   WAV / MP3\n模型   OBJ / FBX（静态）/ glTF / GLB\n脚本   Lua\nCtrl 或 Shift 可多选");
+    ui::SameLine();
+    if(ui::Button("批量"))st.openBatch=true;
+    ui::SetItemTooltip("Ctrl / Shift 多选，Ctrl+A 全选筛选结果");
+    ui::EndDisabled();
+    if(!st.imports.empty()&&width>450){
         ui::SameLine();
-        if(ui::Button("制作贴图"))app.revealPanel(Materials);
+        if(ui::Button(st.replacementReport?"替换记录":"导入记录"))st.openReport=true;
+    }
+    ui::BeginDisabled(app.s.running);
+    if(width>525&&app.s.project.space.adventure){
+        ui::SameLine();
+        if(ui::Button("制作贴图"))openTileEditor(app);
         ui::SetItemTooltip("生成可平铺的基色、法线和遮蔽 / 粗糙度 / 金属度贴图");
-    }else if(width>515){
+    }else if(width>565){
         ui::SameLine();
-        ui::BeginDisabled(!app.s.selected());
-        if(ui::Button("+ Lua"))command={Op::NewScript};
+        auto* target=behaviorTarget(app);
+        ui::BeginDisabled(target?target->behaviors.size()>=16:!app.s.selected());
+        if(ui::Button("新建脚本"))command={Op::NewScript};
         ui::EndDisabled();
-        ui::SetItemTooltip("为选中的对象创建脚本");
+        ui::SetItemTooltip("为选中对象创建并绑定 Lua 脚本");
     }
     ui::EndDisabled();
-    if(!sidebar&&width>270){
+    if(!sidebar&&width>310){
         ui::SameLine();
         ui::SetNextItemWidth(111);
         ui::Combo("##group",&st.folder,groups,groupCount);
     }
-    if(width>640){
+    if(width>770){
         ui::SameLine();
-        if(ui::Button("工程目录"))command={Op::Folder};
+        if(ui::Button("打开项目目录"))command={Op::Folder};
     }
-    if(width>420){
+    if(width>(sidebar?500:690)){
         ui::SameLine();
         ui::SetNextItemWidth(100);
         ui::Combo("##sort",&st.sort,"默认排序\0名称排序\0类型排序\0");
     }
-    if(width>168)ui::SameLine();
+    const float room=ui::GetCursorScreenPos().x+width-ui::GetItemRectMax().x;
+    if(room>=5*ui::GetFontSize()+ui::GetFrameHeight()+2*ui::GetStyle().ItemSpacing.x)ui::SameLine();
     search(st.filter,ui::GetContentRegionAvail().x-ui::GetFrameHeight()-ui::GetStyle().ItemSpacing.x);
     ui::SameLine();
     modeSwitch(st.rows);
-    if(width<=270){
+    if(width<=310){
         ui::SetNextItemWidth(-1);
         ui::Combo("##compact",&st.folder,groups,groupCount);
     }
@@ -646,21 +758,36 @@ void details(App& app,const std::vector<Entry>& all,Command& command) {
     auto& st=app.library;
     const auto it=std::find_if(all.begin(),all.end(),[&](const auto& t){return st.type==t.type&&st.index==t.id;});
     ui::AlignTextToFramePadding();
+    if(st.selection.size()>1){
+        size_t bytes{};
+        for(auto& asset:app.s.project.assets)if(st.selection.contains(asset.name))bytes+=asset.data.size();
+        if(ui::Button("批量管理"))st.openBatch=true;
+        ui::SameLine();
+        if(ui::Button("清除选择")){st.selection.clear();st.index=app.assetIndex=st.lastAsset=-1;}
+        ui::SameLine();ui::TextDisabled("选中 %zu 项    /    %s",st.selection.size(),bytesLabel(bytes).c_str());
+        return;
+    }
     if(it==all.end()){
         ui::TextDisabled("%s    /    %d 项",groups[st.folder],int(all.size()));
-        if(ui::GetContentRegionAvail().x>475){
-            ui::SameLine(0,19);
-            ui::TextDisabled("拖入场景应用    ·    右键查找引用");
-        }
         return;
     }
     const auto& item=*it;
     auto* e=app.s.selected();
+    if(fileType(item.type)){
+        if(ui::Button("预览")){st.inspect=item.name;st.openPreview=true;}
+        ui::SetItemTooltip("空格预览，左右键切换资源");
+        if(!app.s.running&&item.type!=Scripts){
+            ui::SameLine();
+            if(ui::Button("替换…")){st.replace=item.name;st.restoreLast=false;}
+            ui::SetItemTooltip("保留文件名与引用，右键可恢复上一版本");
+        }
+        ui::SameLine();
+    }
     if(item.type==Sounds){
         if(ui::Button("试听"))command={Op::PickAsset,item.id};
         ui::SameLine();
         if(!app.s.running){
-            if(ui::Button("停止"))app.stage.stop();
+            if(ui::Button("停止试听"))app.stage.stop();
             ui::SameLine();
         }
     }
@@ -677,20 +804,335 @@ void details(App& app,const std::vector<Entry>& all,Command& command) {
             ui::EndDisabled();
         }else if(item.type==Meshes){
             ui::BeginDisabled(!app.s.project.space.enabled);
-            if(ui::Button("实例化模型"))command={Op::Bind,item.id};
+            if(ui::Button("添加到场景"))command={Op::Bind,item.id};
             ui::EndDisabled();
         }else if(item.type==Images&&paintTarget(app)){
-            if(ui::Button("应用基色"))assignTexture(app,0,item.name);
+            if(ui::Button("设为基色贴图"))assignTexture(app,0,item.name);
+        }else if(item.type==Scripts&&behaviorTarget(app)){
+            ui::BeginDisabled(behaviorTarget(app)->behaviors.size()>=16);
+            if(ui::Button("添加脚本组件"))command={Op::Bind,item.id};
+            ui::SetItemTooltip("将场景切换到自由脚本模式");
+            ui::EndDisabled();
         }else if(bound(e,item)){
             if(ui::Button("解除绑定"))command={Op::Unbind,item.type-1};
         }else{
             ui::BeginDisabled(!e&&item.type!=Images);
-            if(ui::Button("绑定"))command={Op::Bind,item.id};
+            if(ui::Button(bindLabel(item.type,e)))command={Op::Bind,item.id};
             ui::EndDisabled();
         }
         ui::SameLine();
     }
     ui::TextDisabled("%s    /    %s",item.name.c_str(),describe(app,item).c_str());
+}
+
+void selectVisible(App& app,const std::vector<Entry>& shown,bool unused){
+    auto& st=app.library;st.selection.clear();st.anchor.clear();st.index=st.lastAsset=app.assetIndex=-1;
+    for(auto& item:shown)if(fileType(item.type)){
+        if(unused){
+            auto* entry=app.tools.catalog.find(item.name);
+            if(!entry||!entry->links.empty())continue;
+        }
+        if(st.index<0){st.type=item.type;st.index=st.lastAsset=app.assetIndex=item.id;st.anchor=item.name;}
+        st.selection.insert(item.name);
+    }
+}
+
+void batchPopup(App& app,const std::vector<Entry>& shown){
+    auto& st=app.library;auto& cat=app.tools.catalog;
+    if(st.openBatch){
+        st.openBatch=false;
+        if(!scanCatalog(cat,app.s)){app.s.say(L"资源库扫描失败  "+wide(cat.error),true);return;}
+        ui::OpenPopup("##batch");
+    }
+    if(!ui::BeginPopup("##batch"))return;
+    ui::TextDisabled("选择项目文件");
+    if(ui::Button("全选筛选结果"))selectVisible(app,shown,false);
+    ui::SetItemTooltip("Ctrl+A");
+    ui::SameLine();
+    if(ui::Button("只选未引用"))selectVisible(app,shown,true);
+    ui::SameLine();
+    if(ui::Button("取消选择"))selectVisible(app,{},false);
+    std::vector<std::string> ids;
+    std::vector<int> unused;
+    std::vector<std::string> media;
+    size_t bytes{};
+    for(auto& item:shown)if(fileType(item.type)&&st.selection.contains(item.name)){
+        if(auto* entry=cat.find(item.name);entry&&entry->index==item.id){
+            ids.push_back(entry->id);bytes+=entry->bytes;
+            if(entry->kind!=Kind::Lua)media.push_back(entry->name);
+            if(entry->links.empty()&&entry->state==AssetHealth::Ready)unused.push_back(item.id);
+        }
+    }
+    ui::Separator();
+    ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"当前筛选中选中 %zu 项   ·   %s",ids.size(),bytesLabel(bytes).c_str());
+    ui::BeginDisabled(ids.empty()||app.s.running);
+    ui::SetNextItemWidth(200*app.scale);
+    ui::InputTextWithHint("##name","集合名",&st.group);
+    ui::SameLine();
+    ui::BeginDisabled(st.group.empty()||st.group.size()>96);
+    if(ui::Button("归入集合")){
+        if(organizeAssets(cat,ids,st.group)){
+            app.s.say(L"已归入集合  "+wide(st.group));ui::CloseCurrentPopup();
+        }else app.s.say(wide(cat.error),true);
+    }
+    ui::EndDisabled();
+    if(ui::Button("从集合移出")){
+        if(organizeAssets(cat,ids,{})){app.s.say(L"已从集合移出");ui::CloseCurrentPopup();}
+        else app.s.say(wide(cat.error),true);
+    }
+    ui::SameLine();
+    ui::BeginDisabled(unused.empty());
+    if(ui::Button(std::format("移除未引用 ({})…",unused.size()).c_str())){
+        auto prompt=L"从项目中移除 "+std::to_wstring(unused.size())+
+            L" 个未引用的文件？\n\n保留 assets 目录中的文件。脚本按名称动态加载的资源，请先确认是否仍需保留。";
+        if(MessageBoxW(app.window,prompt.c_str(),L"Fuya Engine  ·  移除未引用资源",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK&&
+           app.closeScript()&&scanCatalog(cat,app.s,true)){
+            std::sort(unused.rbegin(),unused.rend());
+            int removed{};
+            // Only remove saved, unchanged files. Session does a second check
+            // of scene, prefab, graph and material references for each one.
+            for(int i:unused){
+                if(i>=int(app.s.project.assets.size()))continue;
+                const auto& name=app.s.project.assets[i].name;
+                auto* current=cat.find(name);
+                if(current&&st.selection.contains(name)&&current->state==AssetHealth::Ready&&
+                   current->links.empty()&&app.s.removeResource(i))++removed;
+            }
+            app.assetIndex=-1;app.refresh();sync(app);
+            scanCatalog(cat,app.s);
+            app.s.say(L"已移除 "+std::to_wstring(removed)+L" 项，磁盘文件保留");
+            ui::CloseCurrentPopup();
+        }
+    }
+    ui::EndDisabled();
+    ui::TextDisabled("只移除已保存且无引用的文件，保留磁盘副本");
+    ui::Separator();
+    ui::BeginDisabled(media.empty());
+    if(ui::Button("按文件名批量替换…",{-1,0})){
+        auto paths=pickFiles(app,L"选择与项目中同名的媒体文件");
+        const auto prompt=L"在选中的 "+std::to_wstring(media.size())+L" 项中匹配 "+
+            std::to_wstring(paths.size())+L" 个来源，按转换后的文件名替换？\n\n"
+            L"成功的文件将即时生效，原版本备份到 .codex\\asset-history。\n"
+            L"不匹配、重复和校验失败的文件会跳过。";
+        if(!paths.empty()&&MessageBoxW(app.window,prompt.c_str(),L"Fuya Engine  ·  批量替换",
+                MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK){
+            auto report=replaceByName(cat,app.s,media,paths);
+            if(!report.empty()){
+                st.imports.clear();size_t changed{};
+                for(auto& row:report){
+                    if(row.changed)++changed;
+                    st.imports.push_back({utf8(row.file.filename().wstring()),std::move(row.message),row.changed});
+                }
+                st.replacementReport=st.openReport=true;
+                if(changed)app.refresh();
+                app.s.say(L"已替换 "+std::to_wstring(changed)+L" / "+std::to_wstring(paths.size())+L" 项");
+                ui::CloseCurrentPopup();
+            }else app.s.say(L"批量替换失败，请检查资源库",true);
+        }
+    }
+    ui::SetItemTooltip("保留 ID 和引用，JPG 匹配同名 PNG，MP3 匹配 WAV，FBX 匹配 OBJ");
+    ui::EndDisabled();ui::EndDisabled();
+    ui::EndPopup();
+}
+
+void reportModal(App& app){
+    auto& st=app.library;
+    const char* title=st.replacementReport?"替换记录###import-log":"导入记录###import-log";
+    // revealPanel requests focus on two consecutive frames. Opening during
+    // that transition lets the second SetNextWindowFocus close the modal.
+    if(st.openReport&&app.focusFrames==0&&!(app.guideFocus>0&&app.openPanel[Guide])){
+        st.openReport=false;ui::OpenPopup(title);
+    }
+    if(!ui::IsPopupOpen(title))return;
+    auto* vp=ui::GetMainViewport();
+    ui::SetNextWindowPos(vp->GetCenter(),ImGuiCond_Appearing,{.5f,.5f});
+    ui::SetNextWindowSize({std::min(695*app.scale,.90f*vp->Size.x),std::min(405*app.scale,.80f*vp->Size.y)},ImGuiCond_Appearing);
+    bool open=true;
+    if(!ui::BeginPopupModal(title,&open,ImGuiWindowFlags_NoDocking))return;
+    auto count=std::count_if(st.imports.begin(),st.imports.end(),[](auto& r){return r.success;});
+    ui::Text("%s %d 项    跳过 %d 项",st.replacementReport?"替换":"导入",int(count),int(st.imports.size()-count));
+    const auto height=std::max(80.f,ui::GetContentRegionAvail().y-ui::GetFrameHeightWithSpacing());
+    if(ui::BeginTable("##results",3,ImGuiTableFlags_RowBg|ImGuiTableFlags_ScrollY|ImGuiTableFlags_Resizable,{0,height})){
+        ui::TableSetupColumn("来源",ImGuiTableColumnFlags_WidthStretch,.35f);
+        ui::TableSetupColumn("状态",ImGuiTableColumnFlags_WidthFixed,ui::GetFontSize()*3);
+        ui::TableSetupColumn("项目文件 / 跳过原因",ImGuiTableColumnFlags_WidthStretch,.65f);
+        ui::TableSetupScrollFreeze(0,1);ui::TableHeadersRow();
+        for(const auto& row:st.imports){
+            ui::TableNextRow();ui::TableNextColumn();ui::TextWrapped("%s",row.source.c_str());
+            ui::TableNextColumn();ui::TextColored(ui::ColorConvertU32ToFloat4(row.success?mint:IM_COL32(250,167,102,255)),
+                "%s",row.success?(st.replacementReport?"替换":row.source==row.result?"导入":"转换"):"跳过");
+            ui::TableNextColumn();ui::TextWrapped("%s",row.result.c_str());
+        }
+        ui::EndTable();
+    }
+    if(ui::Button("关闭")||ui::IsKeyPressed(ImGuiKey_Escape))ui::CloseCurrentPopup();
+    ui::EndPopup();
+}
+
+struct Inspection {
+    std::string name;
+    unsigned revision{};
+    float yaw{-156},pitch{8},zoom{1},x{},y{},time{};
+    int clip{},theme{};
+    bool playing{true},turn{};
+};
+
+void inspectCanvas(App& app,const Entry& item,Inspection& v,ImVec2 area){
+    const auto& p=app.s.project;
+    const auto& file=p.assets[item.id];
+    if(item.type==Scripts){
+        if(ui::BeginChild("##source",area,ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar))
+            ui::TextUnformatted(file.data.data(),file.data.data()+file.data.size());
+        ui::EndChild();return;
+    }
+    auto at=ui::GetCursorScreenPos();
+    auto* draw=ui::GetWindowDrawList();
+    auto end=ImVec2{at.x+area.x,at.y+area.y};
+    ui::InvisibleButton("##media",area);
+    if(item.type==Sounds){
+        draw->AddRectFilled(at,end,canvas,5);
+        preview(app,item,draw,{at.x+.5f*area.x,at.y+.5f*area.y},{area.x-28,area.y*.75f});
+        return;
+    }
+    auto& io=ui::GetIO();
+    if(ui::IsItemHovered()){
+        ui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if(io.MouseWheel)v.zoom=std::clamp(v.zoom*std::pow(1.14f,io.MouseWheel),.25f,6.f);
+    }
+    if(ui::IsItemActive()&&ui::IsMouseDragging(0)){
+        if(item.type==Meshes){
+            v.turn=false;v.yaw=std::remainder(v.yaw-io.MouseDelta.x*.44f,360.f);
+            v.pitch=std::clamp(v.pitch+io.MouseDelta.y*.42f,-84.f,84.f);
+        }else{
+            v.x=std::clamp(v.x+io.MouseDelta.x,-area.x*v.zoom*.5f,area.x*v.zoom*.5f);
+            v.y=std::clamp(v.y+io.MouseDelta.y,-area.y*v.zoom*.5f,area.y*v.zoom*.5f);
+        }
+    }
+    auto w=unsigned(std::clamp(area.x,1.f,2048.f)),h=unsigned(std::clamp(area.y,1.f,1400.f));
+    auto* texture=app.c.renderLayer(6015,w,h,{.090f,.108f,.14f,1},[&]{
+        if(item.type==Images){
+            for(unsigned y=0;y<h;y+=24)for(unsigned x=(y/24%2)*24;x<w;x+=48)
+                app.c.rect(float(x),float(y),24,24,{.135f,.16f,.20f,1});
+            const auto px=dimensions(file);
+            float scale=std::min(w/px.x,h/px.y)*v.zoom;
+            app.c.sprite(fuya::ImageView{0xf600000000000000ULL+(std::uint64_t(app.s.assetRevision)<<12)+item.id,file.data},
+                (w-px.x*scale)*.5f+v.x,(h-px.y*scale)*.5f+v.y,px.x*scale,px.y*scale);
+            return;
+        }
+        // Present the actual mesh through the scene renderer, in an isolated
+        // viewport. No temporary entities enter the user's project or history.
+        Space view;view.enabled=true;view.adventure=true;view.studioBackdrop=true;view.theme=v.theme;
+        view.sun={.62f,.72f,.67f};view.light=1.62f;
+        auto& camera=view.camera;
+        if(v.turn)v.yaw=std::remainder(v.yaw+io.DeltaTime*22,360.f);
+        auto scale=std::max(float(w)/p.width,float(h)/p.height);
+        camera.target={};camera.yaw=v.yaw;camera.pitch=v.pitch;camera.follow=false;
+        camera.fov=42;camera.distance=3.57f*(p.height*scale/std::min(w,h))/v.zoom;
+        const auto& meta=thumbnail(app,item.id);
+        auto& obj=view.objects.emplace_back();
+        obj.id=1;obj.shape=Mesh3D::Model;obj.mesh=item.name;
+        float height=2.f/std::max({1.f,meta.extent.x,meta.extent.z});
+        obj.size={height,height,height};obj.color=gltfName(item.name)?0xffffff:0x8caabc;
+        if(!meta.clips.empty()){
+            auto& clip=meta.clips[v.clip];obj.clip=clip.name;
+            if(v.playing)v.time=std::fmod(v.time+io.DeltaTime,std::max(.001f,clip.duration));
+            obj.animTime=v.time;
+        }
+        if(camera.pitch>=0){
+            auto& floor=view.objects.emplace_back();
+            floor.id=2;floor.shape=Mesh3D::Cylinder;
+            floor.pos={0,-height*.5f-.085f,0};floor.size={3,.16f,3};floor.color=0x475974;
+        }
+        app.c.transform(scale,(w-p.width*scale)*.5f,(h-p.height*scale)*.5f);
+        app.c.spatial(p,view,0);
+    });
+    draw->AddImage(ImTextureRef(reinterpret_cast<ImTextureID>(texture)),at,end);
+}
+
+void inspectModal(App& app,const std::vector<Entry>& shown){
+    auto& st=app.library;
+    const char* title="资源预览###media-preview";
+    if(st.openPreview&&app.focusFrames==0&&!(app.guideFocus>0&&app.openPanel[Guide])){
+        st.openPreview=false;ui::OpenPopup(title);
+    }
+    if(!ui::IsPopupOpen(title))return;
+    auto* vp=ui::GetMainViewport();
+    ui::SetNextWindowPos(vp->GetCenter(),ImGuiCond_Appearing,{.5f,.5f});
+    ui::SetNextWindowSize({std::min(912*app.scale,.92f*vp->Size.x),std::min(670*app.scale,.90f*vp->Size.y)},ImGuiCond_Appearing);
+    bool open=true;
+    if(!ui::BeginPopupModal(title,&open,ImGuiWindowFlags_NoDocking|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoScrollWithMouse))return;
+    std::vector<Entry> files;
+    for(auto& i:shown)if(fileType(i.type))files.push_back(i);
+    if(std::none_of(files.begin(),files.end(),[&](auto& i){return i.name==st.inspect;})){
+        files.clear();
+        for(auto& i:collect(app))if(fileType(i.type))files.push_back(i);
+    }
+    auto it=std::find_if(files.begin(),files.end(),[&](auto& i){return i.name==st.inspect;});
+    if(it==files.end()){ui::CloseCurrentPopup();ui::EndPopup();return;}
+    const bool nav=ui::IsWindowFocused()&&!ui::GetIO().WantTextInput;
+    int index=int(it-files.begin()),count=int(files.size());
+    ui::BeginDisabled(count<=1);
+    if(ui::Button("上一项")||(nav&&ui::IsKeyPressed(ImGuiKey_LeftArrow)))index=(index+count-1)%count;
+    ui::SameLine();ui::TextDisabled("%d / %d",index+1,count);ui::SameLine();
+    if(ui::Button("下一项")||(nav&&ui::IsKeyPressed(ImGuiKey_RightArrow)))index=(index+1)%count;
+    ui::EndDisabled();
+    const auto& item=files[index];
+    if(st.inspect!=item.name&&!app.s.running)app.stage.stop();
+    st.inspect=item.name;
+    static Inspection v;
+    if(v.name!=st.inspect||v.revision!=app.s.assetRevision||ui::IsWindowAppearing()){
+        v={};v.name=item.name;v.revision=app.s.assetRevision;
+    }
+    ui::SameLine();ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"%s",item.name.c_str());
+    auto metadata=describe(app,item);
+    const bool mesh=item.type==Meshes;
+    const MeshPreview* info=mesh?&thumbnail(app,item.id):nullptr;
+    if(info&&gltfName(item.name))metadata+=std::format("    /    {} 材质段    {} 贴图    {} 关节    {} 动作",
+        info->parts,info->textures,info->joints,info->clips.size());
+    ui::TextDisabled("%s",metadata.c_str());
+    const bool motion=info&&!info->clips.empty();
+    const auto size=ui::GetContentRegionAvail();
+    inspectCanvas(app,item,v,{std::max(20.f,size.x),std::max(75.f,size.y-ui::GetFrameHeightWithSpacing()*(motion?3:2)-18*app.scale)});
+    if(motion){
+        if(ui::Button(v.playing?"暂停":"播放"))v.playing=!v.playing;
+        ui::SameLine();ui::SetNextItemWidth(std::min(260.f*app.scale,size.x*.37f));
+        if(ui::BeginCombo("##clip",info->clips[v.clip].name.c_str())){
+            for(int i=0;i<int(info->clips.size());++i){
+                ui::PushID(i);
+                if(ui::Selectable(info->clips[i].name.c_str(),v.clip==i)){v.clip=i;v.time=0;v.playing=true;}
+                ui::PopID();
+            }
+            ui::EndCombo();
+        }
+        ui::SameLine();ui::SetNextItemWidth(-1);
+        if(ui::SliderFloat("##playhead",&v.time,0.f,std::max(.001f,info->clips[v.clip].duration),"%.2f s",ImGuiSliderFlags_AlwaysClamp))
+            v.playing=false;
+    }
+    if(mesh||item.type==Images){
+        if(ui::Button("复位")){v.zoom=1;v.x=v.y=0;v.yaw=-156;v.pitch=8;v.turn=false;}
+        if(mesh){
+            ui::SameLine();ui::Checkbox("自动旋转",&v.turn);
+            ui::SameLine();ui::SetNextItemWidth(104*app.scale);
+            ui::Combo("##light",&v.theme,"日光\0黄昏\0夜间\0");
+        }
+        ui::SameLine();ui::TextDisabled("%.0f%%    %s",100.f*v.zoom,mesh?"拖动旋转，滚轮缩放":"拖动平移，滚轮缩放");
+    }else if(item.type==Sounds){
+        if(ui::Button("试听"))app.go(Op::PickAsset,item.id);
+        ui::SameLine();if(ui::Button("停止试听"))app.stage.stop();
+    }else ui::TextDisabled("Lua  /  只读预览");
+    ui::Separator();
+    if(item.type!=Scripts&&!app.s.running){
+        if(ui::Button("替换文件…")){st.replace=item.name;st.restoreLast=false;}
+        ui::SameLine();
+        if(ui::Button("恢复上一版本…")){st.replace=item.name;st.restoreLast=true;}
+        ui::SameLine();
+    }
+    if(ui::Button("关闭")||ui::IsKeyPressed(ImGuiKey_Escape,false))open=false;
+    if(!open){
+        if(!app.s.running&&item.type==Sounds)app.stage.stop();
+        ui::CloseCurrentPopup();
+    }
+    ui::EndPopup();
 }
 
 void shader(App& app) {
@@ -712,11 +1154,15 @@ void shader(App& app) {
     ui::SetNextItemWidth(-1);
     bool commit=ui::InputText("##expression",&st.expression,ImGuiInputTextFlags_EnterReturnsTrue);
     ui::SetItemTooltip("RGB 表达式，最多 192 字节\ncolor   tint   uv   time   roughness   emission");
-    if(ui::Button("编译")||commit)app.applyShader(st.expression);
-    ui::SameLine();
-    if(ui::Button("脉冲示例"))app.go(Op::Program,2);
-    ui::SameLine();
-    if(ui::Button("还原")){
+    if(ui::Button("编译并应用")||commit)app.applyShader(st.expression);
+    const auto nextAction=[](const char* text){
+        const float right=ui::GetCursorScreenPos().x+ui::GetContentRegionAvail().x;
+        if(ui::GetItemRectMax().x+ui::GetStyle().ItemSpacing.x+ui::CalcTextSize(text).x+2*ui::GetStyle().FramePadding.x<=right)
+            ui::SameLine();
+        return ui::Button(text);
+    };
+    if(nextAction("应用脉冲"))app.go(Op::Program,2);
+    if(nextAction("恢复默认")){
         app.go(Op::Program,1);
         st.expression="color";
     }
@@ -725,9 +1171,95 @@ void shader(App& app) {
         ui::PushStyleColor(ImGuiCol_Text,app.shaderError?IM_COL32(255,128,119,255):mint);
         ui::TextWrapped("%s",utf8(app.feedback).c_str());
         ui::PopStyleColor();
-    }else ui::TextDisabled("HLSL   /   %zu / 192 B",st.expression.size());
+    }else ui::TextDisabled("%zu / 192 B",st.expression.size());
 }
 } // namespace
+
+void importProjectFiles(App& app,const std::vector<std::filesystem::path>& paths){
+    if(paths.empty()||app.s.document.empty())return;
+    if(app.s.running){app.s.say(L"停止试玩后再导入资源",true);return;}
+    sync(app);
+    auto& st=app.library;
+    st.imports.clear();st.selection.clear();st.anchor.clear();
+    size_t count{};
+    for(const auto& path:paths){
+        auto name=utf8(path.filename().wstring());
+        if(app.s.addResource(path)){
+            ++count;
+            auto& asset=app.s.project.assets.back();
+            st.imports.push_back({name,asset.name,true});
+            st.selection.insert(asset.name);st.anchor=asset.name;
+        }else st.imports.push_back({name,utf8(app.s.message),false});
+    }
+    if(count){
+        app.assetIndex=int(app.s.project.assets.size())-1;
+        st.folder=All;st.filter.clear();
+        app.refresh();sync(app);
+    }
+    const bool partial=count!=paths.size();
+    st.replacementReport=false;st.openReport=partial;
+    if(paths.size()>1)app.s.say(L"已导入 "+std::to_wstring(count)+L" / "+std::to_wstring(paths.size())+L" 项",partial);
+    else if(count&&st.imports.back().source!=st.imports.back().result)
+        app.s.say(L"已转换并导入  "+wide(st.imports.back().result));
+    app.revealPanel(Resources);
+}
+
+void previewProjectAsset(App& app,int index){
+    if(index<0||size_t(index)>=app.s.project.assets.size())return;
+    sync(app);
+    auto& st=app.library;
+    st.inspect=app.s.project.assets[index].name;
+    st.openPreview=true;
+    app.revealPanel(Resources);
+}
+
+void replaceProjectAsset(App& app,int index,bool previous){
+    if(app.s.running||index<0||size_t(index)>=app.s.project.assets.size())return;
+    auto& cat=app.tools.catalog;
+    if(!scanCatalog(cat,app.s)){app.s.say(L"资源库扫描失败  "+wide(cat.error),true);return;}
+    auto* entry=cat.find(app.s.project.assets[index].name);
+    if(!entry||entry->kind==Kind::Lua)return;
+    const auto selected=*entry;
+    fs::path source;
+    if(previous){
+        source=previousAsset(cat,selected);
+        if(source.empty()){app.s.say(L"此资源还没有历史版本");return;}
+    }else{
+        std::vector<wchar_t> path(32768);
+        OPENFILENAMEW dlg{};
+        dlg.lStructSize=sizeof(dlg);dlg.hwndOwner=app.window;dlg.lpstrTitle=L"替换项目资源";
+        dlg.lpstrFile=path.data();dlg.nMaxFile=DWORD(path.size());
+        dlg.lpstrFilter=selected.kind==Kind::Image?L"图片\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0\0":
+            selected.kind==Kind::Audio?L"音频\0*.wav;*.mp3\0\0":
+            gltfName(selected.name)?L"glTF 模型\0*.glb;*.gltf\0\0":L"静态模型\0*.obj;*.fbx\0\0";
+        dlg.Flags=OFN_EXPLORER|OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+        if(!GetOpenFileNameW(&dlg))return;
+        source=path.data();
+    }
+    const auto prompt=(previous?L"恢复上一版本  "+wide(selected.name):
+        L"将 "+wide(selected.name)+L" 替换为 "+source.filename().wstring())+
+        L"？\n\n项目内的 "+std::to_wstring(selected.links.size())+
+        L" 处引用会同步更新。\n原文件名保持不变，旧版本将备份到 .codex\\asset-history。";
+    if(MessageBoxW(app.window,prompt.c_str(),L"Fuya Engine  ·  替换资源",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDOK)return;
+    if(!replaceAsset(cat,app.s,selected,source)){
+        MessageBoxW(app.window,app.s.message.c_str(),L"无法替换资源",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    app.assetIndex=index;app.refresh();
+}
+
+void showProjectAsset(App& app,int index){
+    if(index<0||index>=int(app.s.project.assets.size()))return;
+    app.go(Op::PickAsset,index);
+    app.library.lastAsset=-1;
+    sync(app);
+    // A previous category or search must not hide the newly selected asset.
+    app.library.folder=All;
+    app.library.filter=app.s.project.assets[index].name;
+    app.library.selection={app.library.filter};
+    app.library.anchor=app.library.filter;
+    app.revealPanel(Resources);
+}
 
 void drawLibrary(App& app) {
     sync(app);
@@ -742,6 +1274,9 @@ void drawLibrary(App& app) {
     if(st.folder>=groupCount)st.folder=All;
     const bool sidebar=size.x>=590&&size.y>=groupCount*(font+4)+ui::GetFrameHeight()+10;
     toolbar(app,command,sidebar,groupCount);
+    // A file dialog can add resources in this frame. Build thumbnail slots
+    // before the first card asks for its texture, waveform or mesh.
+    if(st.revision!=app.s.assetRevision)sync(app);
     auto all=collect(app);
     if(sidebar){
         std::array<int,CategoryCount> counts{};
@@ -764,6 +1299,13 @@ void drawLibrary(App& app) {
         if(st.sort==2&&a.type!=b.type)return a.type<b.type;
         return a.name<b.name;
     });
+    st.focused=ui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
+    if(st.focused&&!ui::GetIO().WantTextInput&&!app.s.running&&!ui::IsPopupOpen("",ImGuiPopupFlags_AnyPopup)){
+        if(ui::GetIO().KeyCtrl&&ui::IsKeyPressed(ImGuiKey_A,false))selectVisible(app,all,false);
+        if(ui::IsKeyPressed(ImGuiKey_Space,false)&&fileType(st.type)&&st.index>=0&&st.index<int(assets.size())){
+            st.inspect=assets[st.index].name;st.openPreview=true;
+        }
+    }
     if(ui::BeginChild("##browser")){
         const auto remaining=ui::GetContentRegionAvail();
         const bool footer=remaining.y>ui::GetFrameHeightWithSpacing()+81&&remaining.x>340;
@@ -774,6 +1316,14 @@ void drawLibrary(App& app) {
     }
     ui::EndChild();
     ui::PopStyleVar();
+    inspectModal(app,all);
+    reportModal(app);
+    batchPopup(app,all);
+    if(!st.replace.empty()){
+        auto it=std::find_if(assets.begin(),assets.end(),[&](const auto& file){return file.name==st.replace;});
+        if(it!=assets.end())replaceProjectAsset(app,int(it-assets.begin()),st.restoreLast);
+        st.replace.clear();
+    }
     const int old=int(app.s.project.assets.size());
     command.run(app);
     if(int(app.s.project.assets.size())>old){
@@ -786,8 +1336,10 @@ void drawPrefabs(App& app) {
     auto& space=app.s.project.space;
     if(space.enabled){
         ui::BeginDisabled(app.s.running);
-        if(ui::Button("打开三维预制体工坊"))app.openPrefab3D=true;
-        ui::SameLine();ui::TextDisabled("母版部件  %zu / 1024",space.prototypes.size());
+        if(ui::Button("打开 3D 预制体工坊"))app.openPrefab3D=true;
+        ui::SetItemTooltip("按住 Ctrl 多选对象，在工坊中提取母版");
+        if(ui::GetContentRegionAvail().x>22*ui::GetFontSize())ui::SameLine();
+        ui::TextDisabled("母版部件  %zu / 1024",space.prototypes.size());
         ui::Separator();
         for(auto& root:space.prototypes)if(root.id==root.prefab.model){
             ui::PushID(root.id);
@@ -798,7 +1350,6 @@ void drawPrefabs(App& app) {
             }
             ui::PopID();
         }
-        if(space.prototypes.empty())ui::TextDisabled("Ctrl 选择多个三维对象，在工坊中提取母版");
         ui::EndDisabled();
         if(!app.s.selected()&&app.s.project.prefabs.empty())return;
         ui::SeparatorText("二维预制体");
@@ -808,11 +1359,11 @@ void drawPrefabs(App& app) {
     const float width=ui::GetContentRegionAvail().x;
     Command command;
     ui::BeginDisabled(app.s.running||!selected);
-    if(ui::Button("+ 保存预制体"))command={Op::MakePrefab};
+    if(ui::Button("保存为预制体"))command={Op::MakePrefab};
     ui::BeginDisabled(!selected||!selected->prefab);
     ui::SameLine();
     if(width>=540){
-        if(ui::Button("同步到全部"))command={Op::SyncPrefab};
+        if(ui::Button("同步到全部实例"))command={Op::SyncPrefab};
         ui::SameLine();
         if(ui::Button("还原实例"))command={Op::RevertPrefab};
         ui::SameLine();
@@ -820,7 +1371,7 @@ void drawPrefabs(App& app) {
     }else{
         if(ui::Button("实例操作"))ui::OpenPopup("##actions");
         if(ui::BeginPopup("##actions")){
-            if(ui::MenuItem("同步到全部"))command={Op::SyncPrefab};
+            if(ui::MenuItem("同步到全部实例"))command={Op::SyncPrefab};
             if(ui::MenuItem("还原实例"))command={Op::RevertPrefab};
             if(ui::MenuItem("解除关联"))command={Op::Detach};
             ui::EndPopup();
@@ -828,13 +1379,13 @@ void drawPrefabs(App& app) {
     }
     ui::EndDisabled();
     ui::EndDisabled();
-    if(width>350)ui::SameLine();
+    if(ui::GetCursorScreenPos().x+width-ui::GetItemRectMax().x>6*ui::GetFontSize())ui::SameLine();
     search(st.prefabFilter,ui::GetContentRegionAvail().x);
     std::vector<Entry> models;
     for(auto& e:app.s.project.prefabs)
         if(matches(e.name,st.prefabFilter))models.push_back({Templates,e.id,e.name});
     if(ui::BeginChild("##models")){
-        if(app.s.project.prefabs.empty())ui::TextDisabled("选中一个场景对象，点击保存预制体");
+        if(app.s.project.prefabs.empty())ui::TextDisabled("选择对象后可保存为预制体");
         else grid(app,models,false,command,111);
     }
     ui::EndChild();
@@ -856,7 +1407,7 @@ void drawMaterials(App& app) {
     ui::EndChild();
     if(horizontal)ui::SameLine();
     if(ui::BeginChild("##program")){
-        ui::TextColored(ui::ColorConvertU32ToFloat4(blue),"像素着色器    /    HLSL");
+        ui::TextColored(ui::ColorConvertU32ToFloat4(blue),"HLSL 像素着色器");
         shader(app);
     }
     ui::EndChild();

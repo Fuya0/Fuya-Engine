@@ -124,7 +124,7 @@ void footingControls(App& a,Object3D& o,const GltfModel& model,const FootReport&
             }
             ui::PopID();
         }
-        if(ui::Button("全部自动识别",{-1,0})){s.mark();config.joints.fill(-1);}
+        if(ui::Button("恢复自动映射",{-1,0})){s.mark();config.joints.fill(-1);}
     }else{
         auto slider=[&](const char* label,float& value,float lo,float hi,const char* fmt){
             field(label);float v=value;
@@ -142,7 +142,6 @@ void footingControls(App& a,Object3D& o,const GltfModel& model,const FootReport&
         slider("骨盆限幅",config.pelvis,0,1,"%.2f m");
         slider("鞋底补偿",config.offset,-.3f,.3f,"%+.3f m");
         slider("倾角上限",config.tilt,0,75,"%.1f°");
-        ui::TextColored(report.mapped?mint:muted,"%s",report.mapped?"双腿绑定有效":"需检查关节映射");
     }
 }
 void footPanel(App& a,Object3D& o,const GltfModel& model){
@@ -157,8 +156,8 @@ void footPanel(App& a,Object3D& o,const GltfModel& model){
         else ui::SliderFloat("##slope",&feet.slope,-37,37,"坡面 %.1f°",ImGuiSliderFlags_AlwaysClamp);
     }
     if(total>27*fs)ui::SameLine();
-    ui::Checkbox("原动作对照",&feet.bypass);
-    ui::SetItemTooltip("临时在场景视图中停用 IK，不会改变角色的保存设置");
+    ui::Checkbox("预览原动作",&feet.bypass);
+    ui::SetItemTooltip("仅在场景预览中停用贴地 IK");
     Object3D test=o;test.footing.enabled=true;
     test.motion=Motion3D::Idle;test.animTime=rig.clock;test.clip=stateName(o,0);test.animationSpeed=1;
     Space dummy;
@@ -176,10 +175,9 @@ void footPanel(App& a,Object3D& o,const GltfModel& model){
             auto& legs=report.legs;
             if(!legs[0].found||!legs[1].found)ui::TextColored(muted,"脚下未命中地面，检查探测范围");
             else ui::TextColored(muted,"误差 mm    骨盆 %+.1f mm    %s",report.pelvisShift*1000.f,
-                feet.mode?"临时测试台":"实际场景");
+                feet.mode?"测试地面":"实际场景");
         }else{
-            ui::TextWrapped("模型缺少有效的双腿关节链。请在「关节映射」选择每条腿的大腿、膝盖和脚踝。");
-            ui::TextWrapped("缺少独立踝关节的旧模型可继续播放原有动作。");
+            ui::TextWrapped("在「关节映射」中绑定双腿的大腿、膝盖和脚踝。");
         }
     }
     ui::EndChild();

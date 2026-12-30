@@ -9,7 +9,7 @@ inline std::string lowerAscii(std::string text){
     return text;
 }
 inline int copyModel(Project& dest,const Project& source,const Space& origin,int model,
-                     std::string label,std::string& error){
+                     std::string label,std::string& error,bool sameProject=false){
     auto fail=[&](std::string msg){error=std::move(msg);return 0;};
     auto& target=dest.space;
     if(!target.enabled||!validPrefabs(origin)||!master(origin,model))return fail("无法读取母版");
@@ -58,10 +58,12 @@ inline int copyModel(Project& dest,const Project& source,const Space& origin,int
         return true;
     };
     int id=first;
+    std::map<int,int> partIds;
     for(auto& item:origin.prototypes)if(item.prefab.model==model){
         if(parts.size()+target.prototypes.size()>=1024)return fail("目标场景超过 1024 个母版部件");
         auto& p=parts.emplace_back(item);
         p.id=item.id==model?first:++id;
+        partIds.emplace(item.id,p.id);
         p.prefab.model=first;p.prefab.part=p.id;
         p.prefab.label=p.id==first?label:std::string{};
         if(p.liveSurface){
@@ -82,7 +84,23 @@ inline int copyModel(Project& dest,const Project& source,const Space& origin,int
             if(!dependency(*name,Kind::Image))return fail("贴图丢失或超出容量");
         for(auto& track:p.tracks)for(auto& event:track.events)if(event.kind==3&&!dependency(event.sound,Kind::Audio))
             return fail("事件声音丢失或超出容量");
+        for(auto& behavior:p.behaviors){
+            if(behavior.kind==ComponentKind::Script&&
+               (behavior.script.empty()||!dependency(behavior.script,Kind::Lua)))
+                return fail("脚本组件缺少 Lua 资源或超出容量");
+            auto transferGraph=[&](LogicGraph& graph){
+                for(auto& node:graph.nodes){
+                    if(node.op==LogicOp::Sound&&!dependency(node.text,Kind::Audio))return false;
+                    if(!sameProject && &source!=&dest && node.op==LogicOp::SwitchScene)node.value=0;
+                }
+                return true;
+            };
+            if(!transferGraph(behavior.logic))return fail("逻辑节点音效丢失或超出容量");
+            for(auto& fn:behavior.functions)
+                if(!transferGraph(fn.graph))return fail("子图音效丢失或超出容量 "+fn.name);
+        }
     }
+    for(auto& part:parts)remapTargets(part,partIds);
     if(!validSurfaces(graphs))return fail("引用的材质图无效");
     target.prototypes.insert(target.prototypes.end(),parts.begin(),parts.end());
     target.surfaces=std::move(graphs);
@@ -95,6 +113,7 @@ inline bool exportModel(const Project& source,int model,const fs::path& path,std
     Project out;
     out.title=out.sceneName=root->prefab.label;
     out.space.enabled=true;out.space.adventure=source.space.adventure;out.space.camera.follow=false;
+    out.space.scripted=source.space.scripted;
     int id=copyModel(out,source,source.space,model,out.title,error);
     if(!id)return false;
     if(!place(out.space,id,{0,0,0})){error="母版变换超出范围";return false;}

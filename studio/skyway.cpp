@@ -138,10 +138,14 @@ struct Course{
     }
 };
 }
-bool Session::skyway(const fs::path& path,bool blank){
+bool Session::skyway(const fs::path& path,bool blank,bool scripted){
     if(fs::exists(path))return say(L"项目已存在，请选择其他名称",true);
     Project p;p.title=blank?utf8(path.stem().wstring()):"云端回路";p.space.enabled=true;
     p.sceneName=blank?"主场景":"出发大厅";
+    if(blank&&scripted){
+        p.width=1280;p.height=720;p.hud=false;p.goal=0;
+        p.space.scripted=true;p.space.camera={{0,.5f,0},-25,22,6.4f,48,false};
+    }
     if(!blank){
         int k=0;
         for(auto name:{"jump.wav","crystal.wav","portal.wav","fall.wav"})p.assets.push_back({name,Kind::Audio,effect(k++)});
@@ -164,6 +168,6 @@ bool Session::skyway(const fs::path& path,bool blank){
     std::string err;
     if(ec||!saveProject(p,path,err))return say(L"无法创建 3D 项目  "+wide(err),true);
     project=std::move(p);initDocument(path);selection=0;
-    return say(L"右键环绕   中键平移   滚轮缩放    ·    F5 从入口运行    F6 试玩当前关");
+    return say(L"已创建项目  "+path.stem().wstring());
 }
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include "fuya/graph.hpp"
 #include "fuya/choreography.hpp"
 #include "fuya/footing.hpp"
 #include "fuya/body_rig.hpp"
@@ -67,6 +68,12 @@ struct Terrain {
     double gridZ(float z)const{return (offsetZ+z+span*.5)/step();}
     float localX(int i)const{return float(double(i)*step()-span*.5-offsetX);}
     float localZ(int i)const{return float(double(i)*step()-span*.5-offsetZ);}
+    // Authored soil is independent of the trail and vegetation layers. Deformation
+    // belongs to the living world only. A positive rut lowers the rendered height.
+    bool deformable{};
+    std::vector<unsigned char> mud;
+    float softness{1},maxRut{.34f},flow{.14f};
+    std::vector<float> rut,wet;
     bool operator==(const Terrain&) const=default;
     bool valid() const{return n>=2&&n<=257&&span>=16&&span<=2048&&heights.size()==size_t(n*n)&&paint.size()==heights.size();}
     float step() const{return n>1?span/(n-1):0;}
@@ -111,6 +118,24 @@ inline std::vector<Branch3D> sentryTree(){
     return {{C::InReach,T::Attack},{C::Sees,T::Pursue},{C::Alerted,T::Investigate},
         {C::FarHome,T::Return},{C::Always,T::Patrol}};
 }
+
+// Transient suspension telemetry in chassis space. LF, RF, LR, RR.
+struct Wheel3D {
+    V3 local{};
+    int support{};
+    float compression{},steer{},spin{},load{},slip{};
+    V3 point{},normal{},sidePoint{},sideNormal{}; // World-space tread and side contacts.
+    int surface{},sideHit{};
+    float longitudinalSlip{},lateralSlip{},grip{},drag{},sideLoad{},rpm{};
+    float sink{},mud{};
+    bool operator==(const Wheel3D&) const=default;
+};
+struct Drive3D {
+    bool low{},locked{},initialized{};
+    int gear{};
+    float rpm{},torque{},engine{},suspension{},steering{},impact{},heat{};
+    bool operator==(const Drive3D&) const=default;
+};
 struct Object3D {
     int id{};
     std::string name;
@@ -150,6 +175,9 @@ struct Object3D {
     Motion3D motion{Motion3D::Idle};
     // Per-instance playback and feedback. Excluded from serialized scenes.
     float animTime{-1},flash{},swing{};
+    std::vector<Behavior3D> behaviors;
+    std::array<Wheel3D,4> wheels{};
+    Drive3D drive{};
     bool operator==(const Object3D&) const=default;
 };
 struct Camera3D {
@@ -193,6 +221,14 @@ struct ViewMark {
     Camera3D camera;
     bool operator==(const ViewMark&) const=default;
 };
+// Transient solver output for the scene renderer and the physics debugger.
+struct Cable3D {
+    int owner{},slot{};
+    std::vector<V3> points;
+    float length{},distance{},tension{};
+    bool winch{},attached{},wrapped{};
+    bool operator==(const Cable3D&) const=default;
+};
 struct Space {
     bool enabled{};
     bool adventure{};
@@ -204,6 +240,7 @@ struct Space {
     Terrain terrain;
     std::vector<Object3D> objects;
     std::vector<Object3D> prototypes;
+    std::vector<Cable3D> cables;
     Frontier frontier;
     PostFX post;
     Weather3D weather;
@@ -233,6 +270,8 @@ struct Space {
     mutable std::shared_ptr<const std::vector<Object3D>> scenery;
     std::vector<Spark3D> sparks;
     bool unlocked{};
+    bool studioBackdrop{}; // isolated material/model inspector, outside game scenes
+    bool scripted{};
     bool operator==(const Space&) const=default;
     Object3D* find(int id){for(auto& o:objects)if(o.id==id)return &o;return nullptr;}
     const Object3D* find(int id) const{for(auto& o:objects)if(o.id==id)return &o;return nullptr;}

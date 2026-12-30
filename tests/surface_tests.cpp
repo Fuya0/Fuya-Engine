@@ -1,4 +1,5 @@
 #include "fuya/surface_bake.hpp"
+#include "fuya/canvas.hpp"
 #include <bit>
 #include <iostream>
 #include <limits>
@@ -27,6 +28,211 @@ void check(bool ok,const std::source_location& location=std::source_location::cu
 }
 }
 int main()try{
+    {
+        {
+            fuya::RenderLoad load;
+            fuya::GpuTiming g{};
+            g.status=fuya::GpuStatus::Valid;g.passes=1;
+            g.totalMs=18;g.occlusionMs=.65f;g.solidMs=9;
+            for(unsigned i=1;i<=9;++i){g.frame=i;load.update({&g,1});}
+            load.update({&g,1});
+            check(!load.saturated&&load.asyncThreshold(false)==1024);
+            g.frame=10;load.update({&g,1});
+            check(load.saturated&&load.heavyOpaque&&load.asyncThreshold(false)==768);
+            g.totalMs=13;g.occlusionMs=.1f;g.solidMs=2;
+            for(unsigned i=11;i<=20;++i){g.frame=i;load.update({&g,1});}
+            check(!load.saturated&&!load.heavyOpaque&&load.asyncThreshold(true)==2048);
+            for(unsigned i=21;i<=32;++i){g.frame=i;g.totalMs=25;load.update({&g,1});}
+            check(load.saturated);
+            for(int i=0;i<12;++i)load.update({});
+            check(!load.saturated);
+        }
+        using Rate=fuya::SkyRate;
+        check(!Rate::mode(0,2,true)&&!Rate::mode(2,0,true)&&!Rate::mode(2,3,false));
+        check(Rate::mode(1,2,true)==1&&Rate::mode(2,3,true)==2&&Rate::mode(2,1,false)==1);
+        check(!Rate::coarse(0,0,16,7,8)&&!Rate::coarse(15,8,16,961,541));
+        check(Rate::coarse(14,8,16,961,541)&&Rate::coarse(60,33,16,961,541));
+        check(!Rate::coarse(45,20,16,961,541)&&Rate::coarse(46,20,16,961,541));
+        fuya::FrameAdmission q;
+        for(int i=0;i<48;++i)q.update(12,2,1);
+        check(q.limit==3&&q.changes==1);
+        check(q.update(24,13,3)==2);
+        check(q.update(80,40,2)==2);
+        check(q.update(85,55,2)==2);
+        check(q.update(85,55,1)==2);
+        // Replay the sustained backlog and verify that it never requests
+        // a drain and never grows into a third queued frame.
+        for(int i=0;i<1000;++i)check(q.update(39,34,2)==2&&q.changes==2);
+        for(int i=0;i<60;++i)check(q.update(9,1,1)==2);
+        for(int i=0;i<48;++i)q.update(9,1,1);
+        check(q.limit==3&&q.update(9,2,3)==2);
+        check(q.update(1000,0,0)==2&&q.intervalMs==0);
+        for(int i=0;i<12;++i)check(q.update(92,1,0)==2);
+        for(unsigned limit=1;limit<=3;++limit){
+            for(unsigned head=0;head<3;++head){
+                check(q.update(9,0,0,limit)==limit);
+                check((q.barrierIndex(head)+limit)%3==head);
+            }
+        }
+        fuya::GpuTiming sample;
+        check(!sample.health.sample&&sample.health.busyPct<0&&sample.health.clockMHz<0);
+    }
+    {
+        // The same plan drives the real renderer on Windows and portable CI.
+        using Controller=fuya::ResolutionController;
+        Controller g;
+        std::uint64_t serial=0;
+        auto feed=[&](double ms,double opaque,double cpu=16.,unsigned viewport=1440,unsigned passes=1){
+            fuya::GpuTiming sample;
+            sample.frame=serial;sample.status=fuya::GpuStatus::Valid;
+            sample.passes=passes;sample.totalMs=float(ms);sample.spatialMs=float(ms*.9);
+            sample.opaqueMs=float(opaque);
+            return g.update(++serial,{&sample,1},cpu,viewport);
+        };
+        for(int i=0;i<96;++i)check(feed(i%20==7?112.:15.,9.)==1056);
+        check(g.changes==0&&g.predictedMs==15.);
+        for(int i=0;i<18;++i)feed(26.,14.);
+        check(g.changes==1&&g.width==960);
+        for(int i=0;i<36;++i)check(feed(24.,14.)==960);
+        check(g.pressure==Controller::AtFloor);
+        for(int i=0;i<40;++i)check(feed(10.,6.)==960);
+        for(int i=0;i<24;++i)feed(10.,6.);
+        check(g.width>960&&g.width<=1056&&g.changes==2);
+        g.reset(864);
+        for(int i=0;i<90;++i)feed(27.,16.);
+        check(g.width==864&&g.changes==2);
+        g.reset(1280);
+        for(int i=0;i<120;++i)check(feed(26.,17.)==1280);
+        g.reset();
+        for(int i=0;i<90;++i)check(feed(12.,7.,39.)==1056);
+        for(int i=0;i<90;++i)check(feed(29.,2.)==1056);
+        for(int i=0;i<90;++i)check(feed(29.,20.,16.,720)==1056);
+        g.suspend();
+        for(int i=0;i<24;++i)check(feed(29.,19.,16.,1440,2)==1056);
+        check(g.predictedMs<0&&g.pressure==Controller::NoPixelPressure);
+        for(int i=0;i<24;++i)check(g.update(++serial,{},40.,1440)==1056);
+        check(g.update(++serial,{},500.,1440)==1056&&g.pressure==Controller::Off);
+        for(int i=0;i<12;++i)check(feed(i==5?std::numeric_limits<double>::infinity():15.,7.)==1056);
+        check(g.predictedMs==15.);
+        fuya::GpuTiming stale;
+        stale.status=fuya::GpuStatus::Valid;stale.passes=1;
+        stale.frame=serial-1;stale.totalMs=65;stale.spatialMs=50;stale.opaqueMs=38;
+        for(int i=0;i<18;++i)check(g.update(++serial,{&stale,1},60.,1440)==1056);
+        check(g.predictedMs<0);
+    }
+    {
+        using Options=fuya::SpatialOptions;
+        fuya::ViewRequest v{1440,810,1,4,0,false,true,true,true,true,true,true};
+        auto court=fuya::planView(v);
+        check(court.width==864&&court.height==512&&court.outputWidth==1248&&court.outputHeight==704);
+        check(court.samples==1&&court.taa&&court.resolve&&court.post&&court.ao&&court.glow);
+        check(court.targetBytes()==864ull*512*9+1248ull*704*20+312ull*176*8);
+        Options opt;opt.matchViewport=true;opt.aa=Options::AA::Off;
+        auto raw=fuya::planView(v,opt);
+        check(raw.height==486&&!raw.resolve&&!raw.ao&&raw.outputWidth==raw.width);
+        opt.ao=Options::AO::High;
+        auto ao=fuya::planView(v,opt);
+        check(ao.resolve&&!ao.taa&&ao.ao&&ao.samples==1&&ao.outputWidth==864);
+        v.software=true;v.edgeLimit=2048;
+        check(fuya::planView(v).outputWidth==768);
+        v={800,600,1,4};
+        auto msaa=fuya::planView(v);
+        check(msaa.samples==4&&!msaa.resolve&&!msaa.post&&msaa.targetBytes()==msaa.width*msaa.height*36u);
+        v={1,100000,1,1};check(fuya::planView(v).width==32);
+        v.scale=std::numeric_limits<float>::infinity();
+        bool rejected=false;
+        try{(void)fuya::planView(v);}catch(const std::invalid_argument&){rejected=true;}
+        check(rejected);
+    }
+    {
+        using fuya::HiZPlan;
+        constexpr auto odd=HiZPlan::choose(129,97,293);
+        static_assert(odd.width==33&&odd.rows==25&&odd.columns16==9&&odd.rows16==7);
+        static_assert(odd.height()==32&&odd.texels()==888);
+        static_assert(!HiZPlan::choose(129,97,191).texels()); // sparse
+        static_assert(!HiZPlan::choose(2048,2048,640).texels()); // fill bound
+        static_assert(!HiZPlan::choose(0,100,256).texels());
+        static_assert(!HiZPlan::choose(16385,1,256).texels());
+        constexpr auto wide=HiZPlan::choose(864,486,640);
+        static_assert(wide.width==216&&wide.rows==122&&wide.columns16==54&&wide.rows16==31);
+        using fuya::ScreenLod;
+        struct Row{float x,y,z;};
+        struct Matrix{Row x,y,z;};
+        const Matrix rotated{{0,-3,0},{2,0,0},{0,0,1}};
+        check(ScreenLod::stretch(rotated)==3);
+        const Matrix shear{{1,2,0},{0,1,0},{0,0,1}};
+        const float bound=ScreenLod::stretch(shear);
+        check(bound>=1+std::sqrt(2.f));
+        const float far=ScreenLod::error(520,32,2,.015f);
+        check(ScreenLod::reduce(far,false));
+        check(!ScreenLod::reduce(ScreenLod::error(520,12,2,.015f),true));
+        check(!ScreenLod::reduce(ScreenLod::error(1040,32,2,.015f),true));
+        check(!ScreenLod::reduce(ScreenLod::error(520,32,60,.015f),true));
+        check(!ScreenLod::reduce(.34f,false)&&ScreenLod::reduce(.34f,true));
+        check(!ScreenLod::reduce(ScreenLod::error(520,.01f,1,.01f),true));
+        check(!ScreenLod::reduce(ScreenLod::error(520,-1,2,.02f),true));
+        check(!ScreenLod::reduce(ScreenLod::error(520,2,1,std::numeric_limits<float>::quiet_NaN()),true));
+        check(!ScreenLod::budget(520,.06f,1,1,true));
+        check(!ScreenLod::budget(520,16,1,0,true));
+        check(!ScreenLod::budget(520,16,1,std::numeric_limits<float>::quiet_NaN(),true));
+        check(!ScreenLod::budget(520,std::numeric_limits<float>::infinity(),0,1,true));
+        for(float z:{1.f,12.f,40.f})for(float radial:{0.f,1.f,24.f})
+            for(float scale:{.125f,1.f,3.f})for(bool previous:{false,true}){
+                float allowed=ScreenLod::budget(520,z,radial,scale,previous);
+                check(allowed>0);
+                check(ScreenLod::reduce(ScreenLod::error(520,z,radial,allowed*.999f*scale),previous));
+                check(!ScreenLod::reduce(ScreenLod::error(520,z,radial,allowed*1.001f*scale),previous));
+            }
+        // Compare the bound against actual projected point motion including
+        // changes along the view axis and a strongly off-axis silhouette.
+        for(float depth:{1.f,8.f,32.f})for(float radius:{0.f,2.f,6.f}){
+            float limit=ScreenLod::error(520,depth,radius,.06f);
+            for(int k=0;k<256;++k){
+                const float a=.025f*k;
+                const float x=radius+.06f*std::cos(a),z=depth+.06f*std::sin(a);
+                check(520*std::abs(x/z-radius/depth)<=limit+.001f);
+            }
+        }
+    }
+    {
+        using namespace fuya;
+        struct Point{ float x,y,z; };
+        struct Box{ Point lo,hi; };
+        ClipVolume eye;
+        eye.planes={{{1,0,0,1},{-1,0,0,1},{0,1,0,1},{0,-1,0,1},{0,0,1,0},{0,0,-1,1}}};
+        check(eye.classify(Box{{-.5f,-.5f,.2f},{.5f,.5f,.7f}})==0);
+        check(eye.classify(Box{{-2,0,0},{-1.1f,0,0}})==ClipVolume::outside);
+        check(eye.sees(Box{{-1,0,0},{-1,0,0}}));
+        ClipVolume sun=eye;sun.planes[1].w=4;
+        Box caster{{2,0,0},{3,0,.3f}};
+        check(!eye.sees(caster)&&sun.sees(caster));
+        // Spatial blocks may arrive in any order. Hierarchical and scalar
+        // visibility must agree, including near-plane and grazing contacts.
+        TaskPool workers(3,8);
+        std::vector<unsigned> masks(8192);
+        workers.parallelFor(masks.size(),32,[&](size_t begin,size_t end){
+            float x=float(begin%151)/21.f-3,y=float(begin%17)*.11f-1;
+            Box group{{x,y,-.1f},{x+1,y+.35f,1.5f}};
+            auto active=eye.classify(group);
+            for(auto i=begin;i<end;++i){
+                float z=float(i-begin)*.04f-.1f;
+                Box child{{x+.2f,y+.1f,z},{x+.51f,y+.2f,z+.02f}};
+                masks[i]=eye.sees(child,active)==eye.sees(child)?1u:0u;
+            }
+        });
+        check(std::all_of(masks.begin(),masks.end(),[](unsigned v){return v==1;}));
+        std::vector<IndexRun> runs;
+        for(auto r:{IndexRun{0,3},{3,3},{7,0},{9,3}})appendIndexRun(runs,r);
+        check(runs.size()==2&&runs[0].count==6);
+        const unsigned source[]={0,2,1,1,2,3,4,5,6,9,8,7};
+        std::vector<unsigned> compact;
+        gatherIndices(source,runs,compact);
+        check(compact==std::vector<unsigned>({0,2,1,1,2,3,9,8,7}));
+        bool bad=false;
+        try{runs.push_back({11,3});gatherIndices(source,runs,compact);}
+        catch(const std::out_of_range&){bad=true;}
+        check(bad);
+    }
     std::vector<SurfaceGraph> graphs;
     for(int i=0;i<3;++i){
         auto& g=graphs.emplace_back(surfacePreset(i));check(validSurface(g));

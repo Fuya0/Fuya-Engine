@@ -1511,6 +1511,11 @@ void Stage::load(const Project& project) {
     }
 }
 
+bool Stage::beginLoad(const Project& project,int sceneId) {
+    const auto* scene=project.scene(sceneId);
+    return scene&&impl_->stream.beginLoad(project,*scene);
+}
+
 StreamProfile Stage::streaming() const { return impl_->stream.profile(); }
 
 #include "expedition_hud.inl"
@@ -1566,7 +1571,7 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     }
     if(cinematic) fx.alert(canvas,float(p.width),float(p.height));
     if(scene.hud&&scene.space.enabled&&scene.space.adventure)expeditionHud(canvas,p,scene,world,debug);
-    else if(scene.hud&&scene.space.enabled){
+    else if(scene.hud&&scene.space.enabled&&!scene.space.scripted){
         auto& c=canvas;
         float k=std::min(p.width/960.f,p.height/540.f);
         Local frame(c,0,0,0,k,k);
@@ -1587,9 +1592,15 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
         c.rect(width*.5f-166,height-55,332,36,ink,18);
         c.text(tip,width*.5f-158,height-55,316,36,15,hint?accent:rgb(0xf0fbff),Align::Center,true);
     }else if(scene.hud&&scene.industrial)rangeHud(canvas,p,scene,world);
-    else if(world&&scene.hud)hud(canvas,p,scene,*world);
+    else if(world&&scene.hud&&!scene.space.scripted)hud(canvas,p,scene,*world);
     if(!world||!world->atlas)drawLayer(true);
     if(!world) return;
+    for(const auto& item:world->overlay) if(item.visible){
+        const auto ink=rgb(item.color,item.alpha);
+        if(item.panel)canvas.rect(item.x,item.y,item.w,item.h,ink,item.radius);
+        else canvas.text(wide(item.text),item.x,item.y,item.w,item.h,item.size,ink,
+            item.align==1?Align::Center:item.align==2?Align::Right:Align::Left,item.bold);
+    }
     if(!world->expedition.player&&world->journal.available&&scene.sceneId==p.entry){
         canvas.rect(p.width-232.f,p.height-58.f,209,37,rgb(0x0b1927,.92f),8);
         canvas.text(L"C    继续上次旅程",p.width-229.f,p.height-58.f,203,37,15,rgb(0x7eecd3),Align::Center,true);
@@ -1597,6 +1608,12 @@ void Stage::draw(Canvas& canvas, const Project& p, const World* world, float tim
     if(!world->expedition.player&&world->journal.noticeTime>0){
         canvas.rect(p.width-265.f,18,246,37,rgb(0x0b1927,.92f),8);
         canvas.text(wide(world->journal.notice),p.width-262.f,18,240,37,14,rgb(0xffcf78),Align::Center,true);
+    }
+    if((!world->space.enabled||world->space.scripted)&&world->messageClock>0&&!world->hint.empty()){
+        float width=std::min(600.f,float(p.width)-40.f);
+        float left=(p.width-width)*.5f;
+        canvas.rect(left,p.height-105.f,width,48,rgb(0x0c1b30,.91f),10);
+        canvas.text(wide(world->hint),left+10,p.height-105.f,width-20,48,20,rgb(0xffdd7c),Align::Center,true);
     }
     if(world->phase!=Phase::Playing) result(canvas,p,world->phase);
     else if(!p.scenes.empty() && time<.25f) {

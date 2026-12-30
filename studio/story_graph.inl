@@ -90,9 +90,10 @@ void questFields(StoryView& d,const Scene& scene){
         if(q.trigger==T::Reach)q.count=0;
         else if(had==T::Reach)q.count=1;
     }
-    gui::TextDisabled("%s",instructions[kind]);
+    if(q.trigger==T::Talk||q.trigger==T::Reach)gui::TextDisabled("%s",instructions[kind]);
     if(q.trigger==T::Collect||q.trigger==T::Defeat||q.trigger==T::Cast){
-        if(gui::InputInt("所需数量",&q.count))q.count=std::clamp(q.count,0,1000000);
+        const char* countLabel=q.trigger==T::Collect?"目标得分":q.trigger==T::Defeat?"击杀数量":"施放次数";
+        if(gui::InputInt(countLabel,&q.count))q.count=std::clamp(q.count,0,1000000);
     }
     if(q.trigger==T::Reach||q.trigger==T::Boss){
         bool boss=q.trigger==T::Boss;
@@ -109,11 +110,11 @@ void questFields(StoryView& d,const Scene& scene){
             }
             gui::EndCombo();
         }
-        if(boss)gui::TextDisabled("全部首领战任务共享本关首领");
+        if(boss)gui::TextDisabled("本关所有首领战共用此目标");
     }
     gui::InputText("说话人",&q.speaker);
     gui::InputTextMultiline("内容",&q.text,{gui::CalcItemWidth(),gui::GetTextLineHeightWithSpacing()*3.f});
-    gui::TextDisabled("说话人 %zu / 64    内容 %zu / 360 字节",q.speaker.size(),q.text.size());
+    if(q.speaker.size()>=48||q.text.size()>=300)gui::TextDisabled("说话人 %zu / 64    内容 %zu / 360 字节",q.speaker.size(),q.text.size());
     if(gui::Combo("完成奖励",&prize,rewards,int(std::size(rewards))))q.prize=Prize(prize);
     auto target=[&](const char* title,int& link){
         auto* n=graph.find(link);
@@ -191,24 +192,24 @@ void storyPanel(App& app,const Scene& scene){
     gui::PushStyleVar(ImGuiStyleVar_FramePadding,{7*scale,3*scale});
     bool add=false;
     if(!s.running){
-        if(gui::Button("+ 任务"))add=true;
+        if(gui::Button("添加任务"))add=true;
         if(available>305*scale){
             gui::SameLine();gui::BeginDisabled(!d.selection);
             if(gui::Button("编辑"))edit();
             gui::EndDisabled();
         }
-        gui::SameLine();
+        graphNext("检查");
         if(gui::Button("检查")){d.result=checkStory(scene);gui::OpenPopup("report");}
         if(gui::BeginPopup("report")){
             gui::TextUnformatted(d.result.c_str());finishPopup();
         }
     }else gui::TextColored({.33f,.87f,.72f,1},active?"执行中  #%d":"无待办",active);
-    gui::SameLine();
-    if(gui::Button("适配")||(keys&&gui::IsKeyPressed(ImGuiKey_F,false)))view.fit=true;
-    gui::SetItemTooltip("F  适配画布     滚轮缩放     拖空白处平移\n右键添加     双击编辑     Ctrl+D 复制     Delete 删除\n从右侧端口拖至下一任务    Alt + 单击端口断开");
+    graphNext("适配画布");
+    if(gui::Button("适配画布")||(keys&&gui::IsKeyPressed(ImGuiKey_F,false)))view.fit=true;
+    gui::SetItemTooltip("显示全部任务 (F)    滚轮缩放    拖动空白处平移\n右键添加任务    双击编辑    Ctrl+D 复制    Delete 删除\n拖动输出端口连线    Alt + 单击断开");
     if(available>417*scale){
-        gui::SameLine();gui::TextDisabled("%zu / 64    %d%%",story.nodes.size(),int(view.zoom/scale*100+.5f));
-        if(available>723*scale){gui::SameLine(0,16);gui::TextDisabled("双击编辑    拖动端口连线    Alt + 点击断开");}
+        gui::SameLine();gui::TextDisabled("%d%%    %zu 个任务",int(view.zoom/scale*100+.5f),story.nodes.size());
+        gui::SetItemTooltip("每关最多 64 个任务");
     }
     gui::PopStyleVar();
     auto size=gui::GetContentRegionAvail();
@@ -359,7 +360,7 @@ void storyPanel(App& app,const Scene& scene){
             text(12,40,16,ink,q.text.empty()?instructions[int(q.trigger)]:q.text,171);
             const float right=choice?150.f:q.next?172.f:132.f;
             if(q.prize!=Prize::None)text(12,69,15,amber,"+ "+std::string(rewards[int(q.prize)]),right);
-            else text(12,69,15,muted,q.speaker.empty()?instructions[int(q.trigger)]:q.speaker,right);
+            else if(!q.speaker.empty()||(!q.text.empty()&&q.text!=instructions[int(q.trigger)]))text(12,69,15,muted,q.speaker.empty()?instructions[int(q.trigger)]:q.speaker,right);
             if(!choice&&!q.next)text(138,69,14,mint,"结束");
             if(choice){text(162,12,16,mint,"F");text(162,62,16,amber,"G");}
         }
@@ -368,7 +369,7 @@ void storyPanel(App& app,const Scene& scene){
         if(choice)p.port(out(q,true),amber,q.alt!=0,hit==q.id&&pin==2);
     }
     if(story.nodes.empty()){
-        const char* hint=s.running?"此关卡暂无剧情":"右键添加首个任务    /    第一项自动设为入口";
+        const char* hint=s.running?"此关卡暂无剧情":"右键添加首个任务";
         auto sz=gui::CalcTextSize(hint);
         dl->AddText({top.x+(size.x-sz.x)*.5f,top.y+(size.y-sz.y)*.5f},muted,hint);
     }
@@ -377,15 +378,15 @@ void storyPanel(App& app,const Scene& scene){
         gui::SameLine();
         bool openEdit=false;
         if(gui::BeginChild("##questDetail",{0,size.y},ImGuiChildFlags_Borders)){
-            gui::TextDisabled("任务详情     /     %s",s.running?"运行":"编辑");
+            gui::TextDisabled("任务详情");
             gui::Separator();
             if(auto* n=story.find(d.selection)){
                 gui::TextColored(gui::ColorConvertU32ToFloat4(questColors[int(n->trigger)]),"#%d   %s",n->id,questLabel(*n).c_str());
-                gui::TextDisabled("%s",instructions[int(n->trigger)]);
+                if(n->text!=instructions[int(n->trigger)])gui::TextDisabled("%s",instructions[int(n->trigger)]);
                 if(!n->speaker.empty())gui::TextWrapped("%s",n->speaker.c_str());
                 gui::TextWrapped("%s",n->text.c_str());
                 gui::Spacing();gui::Separator();
-                gui::Text("完成    %s",rewards[int(n->prize)]);
+                gui::Text("奖励    %s",rewards[int(n->prize)]);
                 auto linkLabel=[](int id){return id?"#"+std::to_string(id):std::string("结束");};
                 gui::Text("%s    %s",n->trigger==T::Choice?"F 路线":"后续",linkLabel(n->next).c_str());
                 if(n->trigger==T::Choice)gui::Text("G 路线    %s",linkLabel(n->alt).c_str());
@@ -437,7 +438,7 @@ void storyPanel(App& app,const Scene& scene){
             if(gui::Button("复制")){duplicate();gui::CloseCurrentPopup();}
             gui::SameLine();
             if(gui::Button("删除")){erase();gui::CloseCurrentPopup();}
-            if(invalid)gui::TextColored({1,.5f,.46f,1},"文本超过字节限制，请缩短");
+            if(invalid)gui::TextColored({1,.5f,.46f,1},"请缩短超出限制的文本");
         }
         finishPopup();
     }

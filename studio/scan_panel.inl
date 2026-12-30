@@ -25,7 +25,7 @@ struct ScanJob {
                 struct Scope {~Scope(){CoUninitialize();}} scope;
                 return scan::bake(in);
             });
-            status="正在后台合成，请稍候";
+            status="正在生成贴图…";
         }catch(const std::exception& e){status=e.what();}
     }
     void poll(App& app){
@@ -72,8 +72,8 @@ struct ScanJob {
             ++s.assetRevision;s.dirty=true;
             app.library.folder=Images;app.library.filter=id;
             app.refresh();
-            status=id+(target?" 已应用，Ctrl+Z 可撤销绑定":" 已生成");
-            s.say(wide(status)+L"   /   Ctrl+S 保存图片和项目");
+            status=id+(target?" 已应用":" 已生成");
+            s.say(wide(status)+(target?L"，撤销绑定会保留贴图":L"")+L"。请保存项目");
         }catch(const std::exception& e){status=e.what();app.s.say(L"通道合成失败   "+wide(status),true);}
     }
 };
@@ -87,8 +87,8 @@ void scanPanel(App& app){
     float scale=app.scale,width=ui::GetContentRegionAvail().x;
     bool split=width>650*scale;
     ui::BeginDisabled(job.task.valid());
-    if(ui::BeginChild("##scans",{split?width*.48f:0,split?0:215*scale})){
-        ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"输入   /   项目 PNG");
+    if(ui::BeginChild("##scans",{split?width*.48f:0,split?0:ui::GetTextLineHeightWithSpacing()+5*ui::GetFrameHeightWithSpacing()})){
+        ui::TextColored(ui::ColorConvertU32ToFloat4(mint),"输入贴图");
         const char* labels[]{"基色","高度","遮蔽","粗糙度","金属度"};
         const char* defaults[]{"沿用当前","沿用法线","白色","常数","常数"};
         for(int i=0;i<5;++i){
@@ -99,6 +99,7 @@ void scanPanel(App& app){
                     if(a.kind==Kind::Image&&ui::Selectable(a.name.c_str(),a.name==names[i]))names[i]=a.name;
                 ui::EndCombo();
             }
+            ui::SetItemTooltip("%s",i==0?"选用现有基色贴图 (sRGB)":i==1?"读取线性 R 通道，支持 16 位高度图":"读取线性 R 通道");
             if(ui::BeginDragDropTarget()){
                 if(auto* payload=ui::AcceptDragDropPayload("FUYA_ASSET")){
                     int iFile=*static_cast<const int*>(payload->Data);auto& assets=app.s.project.assets;
@@ -108,15 +109,15 @@ void scanPanel(App& app){
             }
             ui::PopID();
         }
-        ui::TextWrapped("基色按 sRGB 读取。其余图像取线性 R 通道，拉伸到正方形，支持 16 位高度。");
     }
     ui::EndChild();
     if(split)ui::SameLine();
     if(ui::BeginChild("##scanOutputs",{0,0})){
-        ui::TextColored(ui::ColorConvertU32ToFloat4(blue),"法线与 ORM    /    GPU 自动生成 Mip");
+        ui::TextColored(ui::ColorConvertU32ToFloat4(blue),"输出设置");
         ui::PushItemWidth(-91*scale);
         int res=config.edge==512?0:config.edge==1024?1:config.edge==2048?2:3;
         if(ui::Combo("分辨率",&res,"512 × 512\0" "1024 × 1024\0" "2048 × 2048\0" "4096 × 4096\0"))config.edge=512u<<res;
+        ui::SetItemTooltip("合成时将输入图像拉伸至所选尺寸");
         if(!names[1].empty()){
             ui::SliderFloat("高度 mm",&config.millimetres,0,100,"%.2f",ImGuiSliderFlags_AlwaysClamp);
             ui::SetItemTooltip("对应每米表面的高度范围");
@@ -127,10 +128,14 @@ void scanPanel(App& app){
         if(names[4].empty())ui::SliderFloat("金属度",&config.metallic,0,1,"%.2f",ImGuiSliderFlags_AlwaysClamp);
         ui::PopItemWidth();
         if(ui::Button("生成贴图"))job.start(app,config,names,false);
-        ui::SameLine();ui::BeginDisabled(!paintTarget(app));
-        if(ui::Button("合成并应用"))job.start(app,config,names,true);
+        ui::SetItemTooltip("生成 ORM 贴图，提供高度图时同时生成法线贴图");
+        materialNext("生成并应用");
+        ui::BeginDisabled(!paintTarget(app));
+        if(ui::Button("生成并应用"))job.start(app,config,names,true);
         ui::EndDisabled();
-        if(auto* o=paintTarget(app))ui::TextDisabled("目标  ·  %s",o->name.c_str());
+        if(ui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ui::SetTooltip("%s",paintTarget(app)?"应用生成的贴图并解除实时绑定":"请先选择可应用贴图的 3D 对象");
+        if(auto* o=paintTarget(app))ui::TextWrapped("目标    %s",o->name.c_str());
         if(!job.status.empty())ui::TextWrapped("%s",job.status.c_str());
     }
     ui::EndChild();ui::EndDisabled();

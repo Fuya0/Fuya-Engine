@@ -169,6 +169,181 @@ struct Valley {
 #include "summit.inl"
 }
 
+
+// Both sides are ordinary editable scenes. Object IDs, physics, lights and
+// camera bookmarks match so a single toggle can keep the current lens.
+bool Session::gallery(const fs::path& path){
+    if(fs::exists(path))return say(L"项目已存在，请选择其他名称",true);
+    std::wstring exe(32768,L'\0');
+    const auto n=GetModuleFileNameW(nullptr,exe.data(),DWORD(exe.size()));
+    if(!n||n>=exe.size())return say(L"未找到引擎素材目录",true);
+    exe.resize(n);
+    const auto assets=fs::path(exe).parent_path()/L"assets";
+    Project p;
+    p.title="暮光石庭";p.width=1440;p.height=810;
+    std::string error;
+    for(auto* file:{"wanderer.glb","fort.glb","arch.glb","arch-base.glb","statue.glb","pine.glb","blossom.glb","fern_02.glb",
+                    "ground.png","paving.png","stone_Diffuse.png","stone_nor_gl.png","stone_arm.png"}){
+        if(!importAsset(p,assets/"gallery"/file,error))
+            return say(L"请检查 assets/gallery 素材包   "+wide(error),true);
+    }
+    for(auto* file:{"boulder_01.glb","rock_moss_set_01.glb"})
+        if(!importAsset(p,assets/"scan"/file,error))return say(wide(error),true);
+    for(int i=1;i<=5;++i){
+        auto image=assets/"gallery"/("reference_"+std::to_string(i)+".png");
+        if(fs::is_regular_file(image)&&!importAsset(p,image,error))return say(wide(error),true);
+    }
+    p.assets.push_back({"pilot.glb",Kind::Mesh,sentinelGlb20()});
+    p.assets.push_back({"fir.obj",Kind::Mesh,mountainMesh(true)});
+    p.assets.push_back({"stone.obj",Kind::Mesh,mountainMesh(false)});
+    p.assets.push_back({"old-field.png",Kind::Image,tile(0)});
+    p.assets.push_back({"old-road.png",Kind::Image,tile(1)});
+    int sample=0;
+    for(auto* sound:{"slash.wav","impact.wav","hurt.wav","dash.wav","shatter.wav","crystal.wav","portal.wav","jump.wav"})
+        p.assets.push_back({sound,Kind::Audio,foley(sample++)});
+    p.scenes.emplace_back().sceneId=2;
+    auto compose=[&](Scene& level,bool detailed){
+        Valley v{level};v.initialize();
+        level.sceneName=detailed?"石庭  /  外部素材":"石庭  /  内置素材";
+        level.goal=3;
+        level.graph.nodes={{1,GraphOp::Enter,0,0,0,"",2},
+            {2,GraphOp::Message,225,0,0,"沿石路收集三枚风印，穿过星门    ·    F3 帧率    F7 画面对照"}};
+        auto& m=level.space;
+        m.camera={{.78f,.54f,.5f},0,3,5.93f,52,true};
+        m.sun={-.51f,.53f,1.f};m.light=1.98f;m.speed=4.5f;m.theme=1;
+        m.weather.enabled=true;m.weather.turbidity=2.45f;m.weather.cloudCover=.37f;m.weather.mist=.58f;
+        m.lighting=lightingPreset(1);m.lighting.extinction=3.8f;m.lighting.indirect=.84f;
+        m.lighting.reach=46;m.lighting.bounces=2;m.lighting.scatter=.22f;
+        m.lighting.cascades=2;m.lighting.samples=5;m.lighting.occlusion=.95f;
+        m.post={true,.10f,-.19f,1.045f,.91f,.18f,.42f};
+        m.temporal=true;
+        auto& t=m.terrain;t.n=97;t.span=96;
+        m.frontier.canopy=detailed?"pine.glb":"fir.obj";
+        t.grass=detailed?"ground.png":"old-field.png";
+        t.rock=detailed?"paving.png":"old-road.png";
+        for(int j=0;j<t.n;++j)for(int i=0;i<t.n;++i){
+            float x=float(i-48),z=float(j-48),side=std::abs(x);
+            float relief=std::clamp((side-3.f)*.17f,0.f,1.f);
+            float y=relief*(.74f+.31f*std::sin(.5f*x+.4f*z)+.29f*std::cos(.64f*x-.23f*z));
+            y+=std::max(0.f,side-9)*(.185f+.059f*std::sin(.28f*z+.4f*x));
+            t.heights.push_back(y);
+            t.paint.push_back((unsigned char)std::clamp(255.f*(2.28f-std::abs(x-.31f*std::sin(.76f*z))),0.f,255.f));
+        }
+        auto model=[&](std::string label,const char* file,V3 pos,float h,float yaw){
+            auto& o=v.add(R::Decor,M::Model,label,pos,{h,h,h},0xffffff);
+            o.mesh=file;o.rotation.y=yaw;o.authoredMaterial=true;
+            if(std::string_view(file)=="fort.glb"){
+                // Keep the full survey on the ridge, simplify its distant silhouette in the courtyard.
+                o.detail.nearRatio=1.08f;o.detail.farRatio=1.62f;
+                o.color=0xc6c3bf;
+            }else if(std::string_view(file)=="rock_moss_set_01.glb"||std::string_view(file)=="boulder_01.glb"){
+                o.detail.nearRatio=2.1f;o.detail.farRatio=5.45f;
+            }else if(std::string_view(file)=="statue.glb"){
+                o.detail.nearRatio=5.8f;o.detail.farRatio=9.f;
+            }else if(std::string_view(file)=="fern_02.glb"||std::string_view(file)=="blossom.glb"){
+                o.detail.nearRatio=3.6f;o.detail.farRatio=7.2f;
+            }
+        };
+        auto proxy=[&](float x,float z,float width,float depth,float height){
+            auto& wall=v.add(R::Wall,M::Box,"碰撞边界",{x,height*.5f,z},{width,height,depth},0x93816a);
+            wall.lightMarker=false;
+        };
+        auto stone=[&](float x,float z,float w,float depth,float h){
+            auto& o=v.add(R::Wall,M::Box,"砂岩矮墙",{x,h*.5f,z},{w,h,depth},detailed?0xdbd5c1:0xbba489);
+            if(detailed){
+                o.albedoMap="stone_Diffuse.png";o.normalMap="stone_nor_gl.png";
+                o.metalRoughMap="stone_arm.png";o.aoMap=o.metalRoughMap;o.uvScale=1.45f;
+                o.roughness=1.f;o.metallic=0;
+            }
+        };
+        auto& hero=v.add(R::Player,M::Model,"游侠",{0,.93f,0},{.81f,1.84f,.81f},0xffffff);
+        hero.mesh=detailed?"wanderer.glb":"pilot.glb";
+        hero.clip="idle";hero.pace=4.5f;hero.health=125;hero.mass=72;
+        if(detailed){
+            hero.states[1].name="run";hero.states[5].name="sprint";hero.states[7].name="roll";
+            hero.states[2].name="attack";
+        }
+        if(detailed)model("阿尔阿马城堡  /  实景扫描","fort.glb",{-25,5,56},29,154);
+        else{
+            auto& base=v.add(R::Decor,M::Model,"旧版山岩",{-25,1.7f,56},{53,28,54},0x8f887b);
+            base.mesh="stone.obj";
+            for(int k=-2;k<=2;++k){
+                float h=k==0?7.2f:4.f;
+                v.add(R::Decor,M::Box,"山城塔楼",{-25.f+4*k,13+h*.5f,53.f+std::abs(k)},{4.4f,h,6},0xb4a486);
+            }
+        }
+        auto& fill=v.add(R::Light,M::Sphere,"石阶反光",{1.24f,2.65f,-1.92f},{.12f,.12f,.12f},0xffe3bd);
+        fill.lightMarker=false;fill.intensity=1.37f;fill.radius=5.5f;
+        for(int j=0;j<2;++j){
+            float z=12.f+14.9f*j;
+            model("拱廊  /  拱券",detailed?"arch.glb":"arch-base.glb",{0,3.38f,z},6.98f,0);
+            for(float side:{-1.f,1.f}){
+                proxy(2.72f*side,z,1.34f,1.3f,4);
+                auto& sconce=v.add(R::Light,M::Sphere,"琥珀灯",{side*2.39f,2.08f,z-.85f},{.17f,.17f,.17f},0xffa338);
+                sconce.intensity=1.14f;sconce.radius=2.7f;sconce.pulse=.28f;
+            }
+        }
+        for(float sign:{-1.f,1.f}){
+            for(int i=0;i<10;++i){
+                float z=-3.8f+3.79f*i;
+                stone(4.37f*sign,z,1.12f,3.75f,.94f+.36f*std::cos(z*.48f+sign));
+                float x=(6.79f+.87f*std::cos(i*3.f+sign))*sign;
+                float h=4.88f+1.66f*std::sin(i*4.f+sign)+.42f*(i%3);
+                if(sign<0&&i>=3&&i<=6)h*=.58f;
+                auto& tree=v.add(R::Decor,M::Model,"山松",{x,h*.49f+t.height(x,z),z},
+                      detailed?V3{h,h,h}:V3{.63f*h,h,.63f*h},detailed?0xffffff:0x497954);
+                tree.mesh=detailed?"pine.glb":"fir.obj";tree.rotation.y=100.f*i*sign;
+                tree.authoredMaterial=detailed;tree.detail.enabled=!detailed;
+                tree.detail.nearRatio=2.6f;tree.detail.farRatio=5.8f;
+            }
+            for(int i=0;i<15;++i){
+                float z=-2.2f+2.08f*i+sign*.25f;
+                float x=sign*(3.06f+.42f*std::sin(2.6f*i+sign));
+                float h=.82f+.28f*std::cos(i*.73f);
+                if(i%3==1)model("风蚀岩",detailed?"rock_moss_set_01.glb":"stone.obj",{x,.29f*h,z},h*1.24f,66.f*i);
+                if(detailed){
+                    model("羽蕨","fern_02.glb",{x,h*.44f,z+.17f},h,45.f*i);
+                    model("长春花","blossom.glb",{x*.82f,.235f,z-.46f},.62f,98.f*i);
+                    model("花径","blossom.glb",{x*.88f,.20f,z-.27f},.51f,172.f*i+sign*37);
+                    if(i<8)model("蕨丛","fern_02.glb",{x*1.12f,.32f,z-.53f},.72f,69.f*i);
+                }else{
+                    v.add(R::Decor,M::Pyramid,"草簇",{x,h*.43f,z+.17f},{h,h,h},0x619454);
+                    v.add(R::Decor,M::Sphere,"花丛",{x*.82f,.2f,z-.46f},{.39f,.4f,.43f},0x568341);
+                }
+            }
+            for(int k=0;k<2;++k){
+                float z=4.84f+13.7f*k+.69f*sign;
+                float x=3.16f*sign;
+                stone(x,z,1.59f,1.73f,.89f);
+                if(detailed)model("石雕","statue.glb",{x,1.87f,z},2.02f,sign*33);
+                else v.add(R::Decor,M::Cylinder,"方尖碑",{x,1.87f,z},{1,2,1},0xbcb5ab);
+            }
+            for(int i=0;i<5;++i){
+                float x=sign*(9.8f+float(i%3)),z=i*7.9f-5;
+                float h=2.42f+1.19f*std::sin(i*1.6f+sign);
+                model("崖石",detailed?(i==1?"boulder_01.glb":"rock_moss_set_01.glb"):"stone.obj",{x,t.height(x,z)-.13f,z},h,i*46.f);
+            }
+        }
+        proxy(0,31,10,.7f,4);proxy(0,-6,10,.8f,4);
+        for(float z:{6.8f,15.f,22.f}){
+            auto& gem=v.add(R::Pickup,M::Crystal,"风印",{z==15?-.83f:.83f,.92f,z},{.32f,.61f,.32f},0xffb545,.27f);
+            gem.metallic=.54f;
+        }
+        v.add(R::Exit,M::Ring,"星门",{0,1.66f,27.f},{3.18f,3.18f,.65f},0xf6b752,.23f);
+        m.marks={
+            {"石庭远眺",{{.78f,1.47f,.50f},0,3,5.93f,52,false}},
+            {"游侠",{{0,1.47f,0},-151,3,1.83f,34,false}},
+            {"城堡山脊",{{-22,14.5f,56},-20,9,35,38,false}},
+            {"石雕与拱券",{{-3.16f,1.68f,4.15f},-29,3,3.51f,46,false}},
+            {"林下长春花",{{2.45f,.34f,1.75f},26,14,1.6f,39,false}}
+        };
+    };
+    compose(p,true);compose(p.scenes.front(),false);
+    if(!saveProject(p,path,error))return say(L"石庭创建失败  "+wide(error),true);
+    project=std::move(p);initDocument(path);selection=0;
+    return say(L"已创建暮光石庭   F5 试玩   ·   导出后按 F7 对比素材");
+}
+
 bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn,bool frontier,bool horizon,bool tides,bool wilds,bool frost,bool summit){
     frost=frost||summit;
     wilds=wilds||frost;
@@ -219,6 +394,6 @@ bool Session::ruins(const fs::path& path,bool blank,bool highlands,bool dawn,boo
     if(summit&&!summitPass(p,error))return say(L"扫描资产导入失败  "+wide(error),true);
     if(ec||!saveProject(p,path,error))return say(L"冒险工程创建失败  "+wide(error),true);
     project=std::move(p);initDocument(path);selection=0;
-    return say(L"F6 试玩本区    ·    右键转镜头    ·    J 挥剑    ·    K 闪避    ·    F 营火治疗");
+    return say(L"已创建项目  "+path.stem().wstring());
 }
 }

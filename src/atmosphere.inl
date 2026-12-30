@@ -13,18 +13,27 @@ float miePhase(float mu,float g){
 float3 clearSky(float3 d,float3 key){
     float mu=clamp(dot(d,key),-1.,1.);
     float ray=.75*(1.+mu*mu);
-    float phase=miePhase(mu,.765);
     float3 mol=float3(.049,.114,.248)*airMass(d.y,.008);
     float aero=.0133*weather.x*airMass(d.y,.027);
     float3 absorb=mol+aero;
-    float3 light=palette(float3(1.28,1.165,1.134),float3(1.6,.694,.316),float3(.069,.126,.315));
-    float3 scatter=(1.-exp(-absorb))*(mol*ray+aero*phase*.38)/absorb;
-    float3 ambient=palette(float3(.008,.086,.229),float3(.052,.023,.169),float3(.002,.006,.037));
+    float3 light=palette(float3(1.28,1.165,1.134),float3(1.41,.916,.524),float3(.069,.126,.315));
+    float3 scatter=(1.-exp(-absorb))*(mol*ray+aero*miePhase(mu,.765)*.38)/absorb;
+    float3 ambient=palette(float3(.008,.086,.229),float3(.031,.066,.143),float3(.002,.006,.037));
     float3 sky=light*scatter+ambient;
     sky=sqrt(sky/(.655+sky));
-    float3 gradient=palette(float3(.078,.446,.78),float3(.237,.123,.474),float3(.013,.039,.145));
-    sky=lerp(sky,gradient,(1.-saturate(mu)*.47)*smoothstep(0.,.52,d.y)*.81);
-    return lerp(vapor(),sky,smoothstep(-.11,.056,d.y));
+    float3 zenith=palette(float3(.059,.385,.733),float3(.089,.261,.467),float3(.013,.039,.145));
+    float haze=saturate((weather.x-1.)*.143);
+    float altitude=max(d.y,0.);
+    float blue=smoothstep(.025,.45+.24*haze,altitude);
+    sky=lerp(sky,zenith,blue*(.824-.288*saturate(mu)));
+    // Grazing paths gather low warm aerosols. The opposite horizon keeps
+    // a colder belt at dusk. Do this before the clouds so their cores can
+    // occlude the solar aureole without painting over the foreground.
+    float3 belt=palette(float3(.905,.918,.924),float3(1.,.665,.424),float3(.092,.174,.342));
+    float glow=saturate(.5+.5*mu);
+    float layer=exp2(-abs(altitude-.085)*(11.-4.*haze));
+    sky=lerp(sky,belt,layer*(.31+.52*glow*glow));
+    return lerp(vapor(),sky,smoothstep(-.054,.059,d.y));
 }
 float3 aerialPerspective(float3 color,float3 pos,float3 direction,float distance){
     // Closed-form integral of exponential density along the ray. The short
@@ -40,47 +49,58 @@ float3 aerialPerspective(float3 color,float3 pos,float3 direction,float distance
         palette(float3(.992,.895,.617),float3(1.,.522,.239),float3(.288,.433,.86));
     return lerp(scatter,color,extinction);
 }
-float billow(float3 uvw,float h,float cover){
-    float2 layer=cloudVolume.SampleLevel(tile,uvw,0);
-    float erode=cloudVolume.SampleLevel(tile,uvw*2.11+float3(.13,.29,.87),0).y;
-    float shell=smoothstep(.0,.16,h)*(1.-smoothstep(.46,1.03,h));
-    float density=layer.x+.239*(layer.y-.5)+.139*(erode-.5)-.859+.638*cover-(1.-shell)*.34;
-    return saturate(density*5.)*shell;
-}
+// Project onto a curved cloud deck instead of crossing widely separated
+// planes at grazing angles. The reciprocal is the sphere intersection in
+// units of layer altitude. Its finite horizon keeps small features stable.
 float3 cloudBanks(float3 sky,float3 d,float3 key,float mu,out float alpha){
-    alpha=0;
-    if(d.y<-.02||weather.y<.004||EYE.y>=178)return sky;
-    float lower=max(0.,98.-EYE.y);
-    float height=min(80.,178.-EYE.y);
-    float path=max(.098,d.y);
-    float stepLength=height/(8.*path);
-    float3 uvw=(EYE+d*((lower+height/16.)/path))*float3(.00133,.00215,.00133);
-    uvw.xz+=airUV.zw+weather.w*TIME*float2(.00069,-.00047);
-    float3 stepUVW=d*stepLength*float3(.00133,.00215,.00133);
-    float3 top=palette(float3(1,1,.982),float3(1,.763,.566),float3(.27,.417,.647));
-    float3 base=palette(float3(.523,.689,.862),float3(.458,.259,.491),float3(.059,.113,.26));
-    float forward=min(1.,miePhase(mu,.632)*.114);
-    float3 energy=0;
-    float trans=1.;
-    // Integrate front-to-back and probe toward the key for self-shadow.
-    // The phase is fixed in world space: no temporal dithering on thin crests.
-    [loop]for(int i=0;i<8;++i){
-        float h=(i+.5)*height/640.+max(.0,EYE.y-98.)/80.;
-        float density=billow(uvw,h,weather.y);
-        if(density>.003){
-            float shadow=billow(uvw+key*float3(.043,.069,.043),saturate(h+key.y*.4),weather.y);
-            float direct=exp2(-2.17*shadow);
-            float amount=1.-exp(-density*stepLength*.066);
-            float3 illumination=lerp(base,top,saturate(.134+.42*h+.64*direct));
-            illumination+=top*forward*(.391*direct+.125*(1.-density));
-            energy+=illumination*(trans*amount);
-            trans*=1.-amount;
-            if(trans<.017)break;
-        }
-        uvw+=stepUVW;
-    }
-    float horizon=smoothstep(.003,.131,d.y)*smoothstep(.0,.106,weather.y);
-    alpha=(1.-trans)*horizon;
-    return sky*(1.-alpha)+energy*horizon;
+    alpha=0.;
+    float cover=weather.y;
+    [branch] if(d.y<.001||cover<.004||EYE.y>=178.)return sky;
+    float radius=2./(d.y+sqrt(d.y*d.y+.045));
+    float lower=max(EYE.y,98.);
+    float thickness=178.-lower;
+    float depth=(lower+.5*thickness-EYE.y)*radius;
+    float2 wind=weather.w*TIME*float2(.00069,-.00047);
+    float2 drift=EYE.xz*.00133+airUV.zw;
+    float2 plane=(d.xz*(.00133*depth)+drift+wind)*1.25;
+    float3 q=float3(plane.x+.84,.51,plane.y+.928);
+    float horizon=smoothstep(.002,.127,d.y)*smoothstep(.0,.133,cover)*saturate(thickness*.04);
+    float3 light=palette(float3(1.,.986,.943),float3(1.,.814,.63),float3(.251,.386,.591));
+    float3 shade=palette(float3(.453,.559,.70),float3(.355,.353,.435),float3(.044,.086,.181));
+    float forward=saturate(.086*miePhase(mu,.614));
+    // Wind-sheared high ice. Two octaves of the same periodic volume
+    // provide streaks and breakup without a second weather texture.
+    float3 high=float3(plane.y*5.+.29,.66+wind.x,plane.x*1.52+wind.y);
+    float2 ice=cloudVolume.SampleLevel(tile,high,0);
+    float cirrus=smoothstep(.46,.826,ice.x+.23*(ice.y-.5)+.266*(cover-.4));
+    float veil=cirrus*horizon*(.26+.21*forward);
+    sky=lerp(sky,light,veil);
+    // The first two sampling scales combine six correlated octaves. Fade
+    // micro erosion out towards the horizon to avoid subpixel scintillation.
+    float2 bank=cloudVolume.SampleLevel(tile,q,0);
+    float2 detail=cloudVolume.SampleLevel(tile,q*4.08+float3(.14,.7,.22),0);
+    float threshold=.805-.776*cover;
+    float raw=bank.x+.34*(bank.y-.5)+.20*(detail.y-.5)-threshold;
+    [branch] if(raw<-.095){alpha=.45*veil;return sky;}
+    float micro=cloudVolume.SampleLevel(tile,q*12.+float3(.12,.31,.53),0).y;
+    raw+=.10*(micro-.5)*smoothstep(.077,.304,d.y);
+    float core=smoothstep(-.043,.196,raw);
+    float density=max(0.,raw+.042);
+    float optical=density*(6.+1.52*radius);
+    float body=horizon*(1.-exp2(-optical))*smoothstep(-.042,.033,raw);
+    // Integrate sunlight transmittance through nearby billows. A short
+    // probe preserves fine side lighting, the long one shades broad cores.
+    float3 toward=key*float3(.039,.092,.039);
+    float2 nearHit=cloudVolume.SampleLevel(tile,q+toward,0);
+    float nearDepth=max(0.,nearHit.x+.34*(nearHit.y-.5)-threshold+.025);
+    float farDepth=max(0.,cloudVolume.SampleLevel(tile,q+toward*3.,0).x-threshold);
+    float direct=exp2(-6.4*nearDepth-3.1*farDepth);
+    float rim=saturate(.52+3.6*(density-nearDepth)+.95*(detail.x-.5));
+    float lit=saturate(.10+.57*direct+.31*rim-.125*core+.113*(bank.y-.5));
+    float3 energy=lerp(shade,light,lit);
+    energy+=light*((.089+.46*forward)*direct*(1.-.7*core)+.094*forward);
+    energy=lerp(energy,vapor(),.31*(1.-smoothstep(.046,.241,d.y)));
+    alpha=body+.45*veil*(1.-body);
+    return lerp(sky,energy,body);
 }
 )sh"

@@ -1,4 +1,146 @@
-// HLSL is compiled in memory for every distinct expression. The shared
+// The disk caches are only consulted while creating programs or pipeline
+// objects, never upon binding them. One bounded set of slots per cache.
+// A slot collision can evict an entry, but cannot select unrelated bytes.
+namespace shaderDisk {
+using Key=std::array<unsigned char,32>;
+struct Digest {
+    BCRYPT_HASH_HANDLE handle{};
+    bool valid{};
+    Digest():valid(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE,&handle,nullptr,0,nullptr,0,0)>=0){}
+    ~Digest(){if(handle)BCryptDestroyHash(handle);}
+    Digest(const Digest&)=delete;
+    Digest& operator=(const Digest&)=delete;
+    void bytes(const void* p,size_t size){
+        if(!size||!valid)return;
+        valid=p&&size<=UINT32_MAX&&BCryptHashData(handle,(PUCHAR)p,ULONG(size),0)>=0;
+    }
+    template<class... T> void fields(const T&... values){
+        (bytes(&values,sizeof(values)),...);
+    }
+    void block(const void* p,size_t size){fields(size);bytes(p,size);}
+    void text(std::string_view v){block(v.data(),v.size());}
+    bool finish(Key& key){return valid&&BCryptFinishHash(handle,key.data(),ULONG(key.size()),0)>=0;}
+};
+
+struct Entry {
+    struct Header {Key key{},checksum{};};
+    std::filesystem::path path;
+    Key key{};
+    unsigned limit{};
+    bool invalid{};
+    static std::wstring env(const wchar_t* name){
+        DWORD n=GetEnvironmentVariableW(name,nullptr,0);
+        if(!n)return {};
+        std::wstring s(n,L'\0');
+        if(GetEnvironmentVariableW(name,s.data(),n)!=n-1)return {};
+        s.resize(n-1);
+        return s;
+    }
+    Entry(Digest& tag,bool pso) noexcept : limit(pso?8u<<20:1u<<20){
+        try{
+            if(!tag.finish(key))return;
+            auto overrideDir=env(L"FUYA_CACHE_DIR");
+            std::filesystem::path folder=overrideDir;
+            if(overrideDir.empty())
+                folder=std::filesystem::path(env(L"LOCALAPPDATA"))/L"Fuya";
+            if(!folder.is_absolute())return; // includes FUYA_CACHE_DIR=0
+            wchar_t slot[24]{};
+            std::swprintf(slot,std::size(slot),L"%03x.%ls",(unsigned(key[0])<<4)|(key[1]>>4),pso?L"pso":L"cso");
+            path=folder/L"shaders-v1"/slot;
+        }catch(...){path.clear();}
+    }
+    bool checksum(ID3DBlob* data,Key& result) const {
+        Digest digest;
+        digest.fields(key);
+        digest.block(data->GetBufferPointer(),data->GetBufferSize());
+        return digest.finish(result);
+    }
+    ComPtr<ID3DBlob> read(){
+        if(path.empty())return {};
+        HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
+                                nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file==INVALID_HANDLE_VALUE)return {};
+        Header header;
+        LARGE_INTEGER size{};
+        DWORD got{};
+        ComPtr<ID3DBlob> data;
+        bool ok=GetFileSizeEx(file,&size)&&size.QuadPart>LONGLONG(sizeof(header))&&
+            size.QuadPart<=LONGLONG(sizeof(header)+limit)&&
+            ReadFile(file,&header,sizeof(header),&got,nullptr)&&got==sizeof(header);
+        if(ok&&header.key!=key){CloseHandle(file);return {};}
+        if(ok){
+            auto n=DWORD(size.QuadPart-sizeof(header));
+            ok=SUCCEEDED(D3DCreateBlob(n,&data))&&ReadFile(file,data->GetBufferPointer(),n,&got,nullptr)&&got==n;
+        }
+        CloseHandle(file);
+        Key sum{};
+        if(!ok||!checksum(data.Get(),sum)||sum!=header.checksum){invalid=true;return {};}
+        return data;
+    }
+    bool write(ID3DBlob* data) const noexcept {
+        if(path.empty()||!data||!data->GetBufferSize()||data->GetBufferSize()>limit)return false;
+        try{
+            Header header{key};
+            if(!checksum(data,header.checksum))return false;
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(),ec);
+            if(ec)return false;
+            // Writers in different windows/processes publish only complete
+            // blobs. Readers sharing a replaced file continue using its handle.
+            auto temp=path.wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L"."+
+                      std::to_wstring(GetCurrentThreadId())+L"."+std::to_wstring(GetTickCount64())+L".tmp";
+            HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(file==INVALID_HANDLE_VALUE)return false;
+            DWORD wrote{},n=DWORD(data->GetBufferSize());
+            bool ok=WriteFile(file,&header,sizeof(header),&wrote,nullptr)&&wrote==sizeof(header)&&
+                    WriteFile(file,data->GetBufferPointer(),n,&wrote,nullptr)&&wrote==n;
+            if(CloseHandle(file)&&ok&&MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING))return true;
+            DeleteFileW(temp.c_str());
+        }catch(...){}
+        return false;
+    }
+};
+} // namespace shaderDisk
+
+struct ShaderCounters { std::atomic<UINT> hits{},misses{},writes{},rejected{}; };
+ShaderCounters shaderCounters;
+ComPtr<ID3DBlob> cachedShader(std::string_view sourceCode,const char* entry,const char* profile,
+                             const D3D_SHADER_MACRO* defs=nullptr,std::string* error=nullptr){
+    constexpr UINT flags=D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    shaderDisk::Digest tag;
+    tag.text("Fuya HLSL v1");
+    tag.fields(flags,D3D_COMPILER_VERSION);
+    wchar_t compiler[MAX_PATH]{};
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    DWORD n=GetModuleFileNameW(GetModuleHandleW(D3DCOMPILER_DLL_W),compiler,MAX_PATH);
+    if(n&&n<MAX_PATH&&GetFileAttributesExW(compiler,GetFileExInfoStandard,&info))
+        tag.fields(info.ftLastWriteTime,info.nFileSizeHigh,info.nFileSizeLow);
+    else tag.valid=false;
+    tag.text(entry);tag.text(profile);tag.text(sourceCode);
+    for(auto p=defs;p&&p->Name;++p){
+        tag.text(p->Name);tag.fields(p->Definition!=nullptr);
+        if(p->Definition)tag.text(p->Definition);
+    }
+    shaderDisk::Entry disk(tag,false);
+    if(auto hit=disk.read()){++shaderCounters.hits;return hit;}
+    if(disk.invalid)++shaderCounters.rejected;
+    ++shaderCounters.misses;
+    ComPtr<ID3DBlob> code,messages;
+    HRESULT hr=D3DCompile(sourceCode.data(),sourceCode.size(),"Fuya",defs,nullptr,entry,profile,
+                          flags,0,&code,&messages);
+    if(FAILED(hr)){
+        auto log=messages?static_cast<const char*>(messages->GetBufferPointer()):"D3DCompile failed";
+        if(!error)throw GraphicsError(log,hr);
+        *error=log;
+        if(auto at=error->find("error ");at!=error->npos)error->erase(0,at);
+        if(auto end=error->find_first_of("\r\n");end!=error->npos)error->resize(end);
+        return {};
+    }
+    if(disk.write(code.Get()))++shaderCounters.writes;
+    return code;
+}
+
+// Shader expressions are validated before any bytecode lookup. The shared
 // texture stays on the device throughout shading and Direct2D composition.
 constexpr std::string_view materialSource = R"FX(
 cbuffer Settings : register(b0) {
@@ -214,17 +356,7 @@ ComPtr<ID3DBlob> compileMaterial(std::string_view expression,bool vertex,std::st
     std::string src(materialSource);
     src.append(expression.empty()?"color":expression);
     src.append(materialTail);
-    ComPtr<ID3DBlob> code,messages;
-    auto status=D3DCompile(src.data(),src.size(),"Fuya",nullptr,nullptr,
-        vertex?"vs":"ps",vertex?"vs_4_0":"ps_4_0",
-        D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&messages);
-    if(FAILED(status)) {
-        error=messages?static_cast<const char*>(messages->GetBufferPointer()):"D3DCompile failed";
-        if(auto at=error.find("error ");at!=error.npos)error.erase(0,at);
-        if(auto end=error.find_first_of("\r\n");end!=error.npos)error.resize(end);
-        return {};
-    }
-    return code;
+    return cachedShader(src,vertex?"vs":"ps",vertex?"vs_4_0":"ps_4_0",nullptr,&error);
 }
 
 class Materials {

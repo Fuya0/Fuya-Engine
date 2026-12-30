@@ -14,9 +14,22 @@ constexpr ImVec4 mint{.33f,.85f,.73f,1},azure{.40f,.67f,1,1},amber{1,.75f,.40f,1
 constexpr ImVec4 dim{.57f,.64f,.72f,1},violet{.73f,.61f,1,1};
 constexpr ImVec4 tones[]{mint,amber,rose,azure,rose};
 constexpr const char* states[]{"正常","有修改","缺失","未导入","不可读"};
-constexpr const char* formats[]{"PNG","WAV","LUA","3D"};
+std::string formatOf(const CatalogEntry& entry){
+    auto dot=entry.name.rfind('.');
+    std::string type=dot==std::string::npos?"":entry.name.substr(dot+1);
+    for(auto& c:type)if(c>='a'&&c<='z')c=char(c-'a'+'A');
+    return type;
+}
 constexpr ImVec4 colors[]{azure,violet,mint,amber};
 void hint(const char* msg){if(ui::IsItemHovered(ImGuiHoveredFlags_DelayShort))ui::SetTooltip("%s",msg);}
+// Keep adjacent actions on one line only when the full label fits.
+void sameLineIfFits(float nextWidth){
+    const float right=ui::GetCursorScreenPos().x+ui::GetContentRegionAvail().x;
+    if(ui::GetItemRectMax().x+ui::GetStyle().ItemSpacing.x+nextWidth<=right)ui::SameLine();
+}
+void sameLineIfFits(const char* label){
+    sameLineIfFits(ui::CalcTextSize(label).x+2*ui::GetStyle().FramePadding.x);
+}
 void warn(const std::string& msg){
     if(msg.empty())return;
     ui::PushStyleColor(ImGuiCol_Text,rose);ui::TextWrapped("%s",msg.c_str());ui::PopStyleColor();
@@ -65,19 +78,29 @@ void extensionInfo(App& a,Extension& ext){
             else a.s.say(wide(ext.error),true);
         }else{disablePlugin(ext);a.s.say(L"已停用  "+file);}
     }
-    ui::SameLine();ui::BeginDisabled(!ext.enabled);
+    hint("仅在本次编辑器会话中启用");
+    sameLineIfFits("重载");ui::BeginDisabled(!ext.enabled);
     if(ui::Button("重载")){
         if(enablePlugin(ext))a.s.say(L"插件已重载  "+file);
         else a.s.say(L"沿用上一版本  "+wide(ext.error),true);
     }
-    ui::EndDisabled();ui::SameLine();
+    ui::EndDisabled();sameLineIfFits("编辑源码");
     if(ui::Button("编辑源码")&&readPlugin(ext,t.original,ext.error)){
         t.editing=true;t.editorFile=ext.file;t.edited=t.original;t.editError.clear();
     }
     ui::EndDisabled();
     if(!ext.description.empty())ui::TextWrapped("%s",ext.description.c_str());
-    warn(ext.error);
+    if(!ext.reloadError.empty())warn("重载失败，仍使用上次启用的版本。"+ext.reloadError);
+    if(ext.error!=ext.reloadError)warn(ext.error);
     if(ext.enabled){
+        if(ext.contract.api){
+            std::string granted;
+            for(auto& item:pluginFeatures)if(ext.contract.allows(item.access)){
+                if(!granted.empty())granted+="、";
+                granted+=item.label;
+            }
+            ui::TextWrapped("API %d   ·   %s",ext.contract.api,granted.empty()?"无场景权限":granted.c_str());
+        }else ui::TextDisabled("兼容模式   ·   允许全部场景操作");
         ui::Separator();
         ui::BeginDisabled(a.s.running);
         for(int n=0;n<int(ext.commands.size());++n){
@@ -90,9 +113,9 @@ void extensionInfo(App& a,Extension& ext){
             const float h=ui::GetFrameHeight()+2*a.scale;
             if(ui::Button("##execute",{width,h})){
                 a.stopPreview();a.extras.clear();
-                executePlugin(ext,n,a.s,a.object3D);
+                executePlugin(ext,ext.bind(ext.commandIds[n]),a.s,a.object3D);
             }
-            hint(cmd.c_str());
+            ui::SetItemTooltip("%s\nCtrl+Z 撤销整条命令",ext.commandIds[n].c_str());
             auto* draw=ui::GetWindowDrawList();
             draw->PushClipRect(pos,{pos.x+width,pos.y+h},true);
             const float y=pos.y+h*.5f;
@@ -102,9 +125,9 @@ void extensionInfo(App& a,Extension& ext){
             draw->PopClipRect();ui::PopID();
         }
         ui::EndDisabled();
-        ui::TextDisabled("%s",a.s.running?"停止试玩后可运行命令":"每条命令可用 Ctrl+Z 整体撤销");
+        if(a.s.running)ui::TextDisabled("停止试玩后可运行命令");
     }else{
-        ui::TextWrapped("请先检查源码。仅在本次编辑器会话中启用外部插件。");
+        ui::TextWrapped("仅启用来源可信的插件。");
     }
 }
 
@@ -161,12 +184,12 @@ void catalogList(App& a){
         const auto& e=*rows[i];
         ui::PushID(e.id.c_str());
         ui::TableNextRow();
-        if(showFormat){ui::TableNextColumn();ui::TextColored(colors[int(e.kind)],"%s",formats[int(e.kind)]);}
+        if(showFormat){ui::TableNextColumn();ui::TextColored(colors[int(e.kind)],"%s",formatOf(e).c_str());}
         ui::TableNextColumn();
         if(ui::Selectable(e.name.c_str(),t.selectedAsset==e.id,ImGuiSelectableFlags_SpanAllColumns|
                           ImGuiSelectableFlags_AllowDoubleClick)){
             t.selectedAsset=e.id;
-            if(ui::IsMouseDoubleClicked(0)&&e.index>=0){a.go(Op::PickAsset,e.index);a.revealPanel(Resources);}
+            if(ui::IsMouseDoubleClicked(0)&&e.index>=0)showProjectAsset(a,e.index);
         }
         hint(e.name.c_str());
         if(e.index>=0&&ui::BeginDragDropSource()){
@@ -198,12 +221,12 @@ void jump(App& a,const Reference& link){
 void assetInfo(App& a,const CatalogEntry& e){
     auto& t=a.tools;
     const fs::path folder=a.s.document.parent_path()/L"assets";
-    ui::TextColored(colors[int(e.kind)],"%s",formats[int(e.kind)]);
+    ui::TextColored(colors[int(e.kind)],"%s",formatOf(e).c_str());
     ui::SameLine();ui::TextWrapped("%s",e.name.c_str());
     ui::TextDisabled("v%d   %s   /   %llu B",e.version,e.hash.c_str(),static_cast<unsigned long long>(e.bytes));
     if(auto it=t.catalog.collections.find(e.id);it!=t.catalog.collections.end())ui::TextColored(mint,"集合   %s",it->second.c_str());
     if(e.index>=0&&t.catalog.duplicate[e.index]>=0){
-        ui::TextColored(amber,"相同内容    /    点击查看引用");
+        ui::TextColored(amber,"内容相同的资源");
         for(auto& row:t.catalog.entries)if(row.index>=0&&row.index!=e.index&&
             t.catalog.duplicate[row.index]==t.catalog.duplicate[e.index]){
             ui::PushID(row.index);
@@ -217,19 +240,32 @@ void assetInfo(App& a,const CatalogEntry& e){
     if(ui::SmallButton("复制 ID")){
         ui::SetClipboardText(e.id.c_str());a.s.say(L"资源 ID 已复制到剪贴板");
     }
-    hint(e.id.c_str());ui::SameLine();
-    if(ui::SmallButton("定位"))locate(a.window,folder/wide(e.name));
+    hint(e.id.c_str());sameLineIfFits("定位文件");
+    if(ui::SmallButton("定位文件"))locate(a.window,folder/wide(e.name));
     hint(utf8((folder/wide(e.name)).wstring()).c_str());
     if(e.index>=0){
-        ui::SameLine();
-        if(ui::SmallButton("预览")){a.go(Op::PickAsset,e.index);a.revealPanel(Resources);}
+        if(e.kind==Kind::Audio){
+            sameLineIfFits("试听");
+            if(ui::SmallButton("试听"))a.go(Op::PickAsset,e.index);
+        }
+        sameLineIfFits("预览");
+        if(ui::SmallButton("预览"))previewProjectAsset(a,e.index);
+        sameLineIfFits("在项目中查看");
+        if(ui::SmallButton("在项目中查看"))showProjectAsset(a,e.index);
+        hint("在项目面板按资源名筛选并选中此项");
     }
     ui::BeginDisabled(a.s.running);
+    if(e.index>=0&&e.kind!=Kind::Lua&&e.state==AssetHealth::Ready){
+        if(ui::Button("替换文件…"))replaceProjectAsset(a,e.index);
+        hint("按原文件名替换所有引用，并备份旧版本");
+        sameLineIfFits("恢复上一版本…");
+        if(ui::Button("恢复上一版本…"))replaceProjectAsset(a,e.index,true);
+    }
     if(e.state==AssetHealth::Missing){
         ui::TextColored(amber,"文件缺失或尚未保存");
         if(ui::Button("恢复文件"))restoreAsset(t.catalog,a.s,e);
         hint("用内存中的副本恢复原始文件，不覆盖现有内容。");
-        ui::SameLine();
+        sameLineIfFits("重新关联");
         if(ui::Button("重新关联")){
             auto replacement=choose(a.window,false,folder);
             if(!replacement.empty())reimportAsset(t.catalog,a.s,e,replacement);
@@ -241,10 +277,10 @@ void assetInfo(App& a,const CatalogEntry& e){
         if(e.index>=0)hint("校验磁盘文件后替换内存版本，失败时保留原数据。");
         if(e.index>=0&&e.state==AssetHealth::Ready){
             if(e.kind==Kind::Mesh&&a.s.project.space.enabled){
-                ui::SameLine();
+                sameLineIfFits("添加到场景");
                 if(ui::Button("添加到场景"))a.go(Op::Bind,e.index);
             }else if(e.kind!=Kind::Mesh&&a.s.selected()){
-                ui::SameLine();
+                sameLineIfFits("绑定到对象");
                 if(ui::Button("绑定到对象"))a.go(Op::Bind,e.index);
             }
         }
@@ -298,10 +334,10 @@ void App::pluginsPanel(){
     const float width=ui::GetContentRegionAvail().x;
     const bool wideLayout=width>455*scale;
     if(ui::Button("重新扫描"))discoverPlugins(host,host.root);
-    ui::SameLine();if(ui::Button("插件目录"))reveal(window,host.root);
+    sameLineIfFits("打开插件目录");if(ui::Button("打开插件目录"))reveal(window,host.root);
     hint(utf8(host.root.wstring()).c_str());
-    ui::SameLine();ui::BeginDisabled(s.running);
-    if(ui::Button("新建")){
+    sameLineIfFits("新建插件");ui::BeginDisabled(s.running);
+    if(ui::Button("新建插件")){
         fs::path created;
         if(createPlugin(host,created)){
             t.selectedPlugin=utf8(created.filename().wstring());
@@ -314,11 +350,10 @@ void App::pluginsPanel(){
     ui::EndDisabled();
     if(width>365*scale){
         const auto active=std::count_if(host.plugins.begin(),host.plugins.end(),[](auto& p){return p.enabled;});
-        ui::SameLine();ui::TextColored(mint,"%d / %d 已启用",int(active),int(host.plugins.size()));
+        sameLineIfFits(9*ui::GetFontSize());ui::TextColored(mint,"%d / %d 已启用",int(active),int(host.plugins.size()));
     }
-    if(width>620*scale){ui::SameLine();ui::TextDisabled("Lua 5.4     每次运行独立加载");}
     warn(host.error);
-    if(host.plugins.empty()){ui::TextWrapped("将 UTF-8 编码的 .lua 插件放到插件目录，再点击扫描。");return;}
+    if(host.plugins.empty()){ui::TextWrapped("将 .lua 文件放入插件目录后重新扫描。");return;}
     const auto count=int(host.plugins.size());
     int chosen=0;
     if(std::none_of(host.plugins.begin(),host.plugins.end(),[&](auto& p){
@@ -329,7 +364,7 @@ void App::pluginsPanel(){
         for(int n=0;n<count;++n){
             auto& ext=host.plugins[n];ui::PushID(n);
             const auto name=utf8(ext.file.filename().wstring());
-            const auto tint=!ext.error.empty()?rose:ext.changed?amber:ext.enabled?mint:dim;
+            const auto tint=!ext.error.empty()||!ext.reloadError.empty()?rose:ext.changed?amber:ext.enabled?mint:dim;
             const auto p=ui::GetCursorScreenPos();const float h=ui::GetFrameHeight();
             if(ui::Selectable("##item",name==t.selectedPlugin,0,{0,h}))
                 t.selectedPlugin=name;
@@ -355,28 +390,28 @@ void App::catalogPanel(){
     const bool wideLayout=width>570*scale;
     ui::SetNextItemWidth(std::clamp(width*.30f,110*scale,320*scale));
     ui::InputTextWithHint("##search","名称、引用、ID",&t.query);
-    ui::SameLine();ui::SetNextItemWidth(103*scale);
-    ui::Combo("##filter",&t.filter,"全部资源\0待处理\0未引用\0未导入\0PNG\0WAV\0Lua\0模型\0重复内容\0未分组\0");
-    if(width>375*scale)ui::SameLine();
-    if(ui::Button("扫描"))scanCatalog(cat,s,true);
-    hint("重新读取磁盘内容，检查指纹、大小与引用");
-    ui::SameLine();if(ui::Button("目录"))reveal(window,s.document.parent_path());
-    if(!cat.entries.empty()&&(width>485*scale||width<=375*scale)){
-        ui::SameLine();ui::BeginDisabled(s.running);
-        if(ui::Button("导入")){go(Op::Import);scanCatalog(cat,s);}
+    sameLineIfFits(103*scale);ui::SetNextItemWidth(103*scale);
+    ui::Combo("##filter",&t.filter,"全部资源\0待处理\0未引用\0未导入\0图片\0音频\0Lua\0模型\0重复内容\0未归类\0");
+    sameLineIfFits("重新扫描");
+    if(ui::Button("重新扫描"))scanCatalog(cat,s,true);
+    hint("检查资源文件和引用是否有变化");
+    sameLineIfFits("打开项目目录");if(ui::Button("打开项目目录"))reveal(window,s.document.parent_path());
+    if(!cat.entries.empty()){
+        sameLineIfFits("导入资源");ui::BeginDisabled(s.running);
+        if(ui::Button("导入资源")){go(Op::Import);scanCatalog(cat,s);}
         ui::EndDisabled();
     }
     if(wideLayout){
-        ui::SameLine();ui::TextDisabled("SQLite   %d 项",int(cat.entries.size()));
-        hint(utf8(cat.db.wstring()).c_str());
-        if(width>755*scale){ui::SameLine();ui::TextDisabled("读取 %d   写入 %d",cat.readCount,cat.writes);}
+        sameLineIfFits(7*ui::GetFontSize());ui::TextDisabled("共 %d 项",int(cat.entries.size()));
+        ui::SetItemTooltip("%s\nSQLite  读取 %d  写入 %d",utf8(cat.db.wstring()).c_str(),cat.readCount,cat.writes);
     }
     warn(cat.error);
     if(cat.entries.empty()){
         ui::Spacing();
-        ui::TextWrapped("此项目暂无本地资源。可直接导入文件，也可以将 PNG、WAV、Lua、OBJ、glTF 或 GLB 放入项目的 assets 目录。");
+        ui::TextWrapped("项目中暂无资源");
         ui::BeginDisabled(s.running);
-        if(ui::Button("导入文件")){go(Op::Import);scanCatalog(cat,s);}
+        if(ui::Button("导入资源")){go(Op::Import);scanCatalog(cat,s);}
+        hint("也可以将文件放入项目的 assets 目录后重新扫描");
         ui::EndDisabled();return;
     }
     std::set<std::string> groups;
@@ -389,7 +424,7 @@ void App::catalogPanel(){
         for(auto& group:groups)if(ui::Selectable(group.c_str(),group==t.collection))t.collection=group;
         ui::EndCombo();
     }
-    ui::SameLine();ui::SetNextItemWidth(126*scale);
+    sameLineIfFits(126*scale);ui::SetNextItemWidth(126*scale);
     if(ui::BeginCombo("##scope",t.scope?s.project.scene(t.scope)->sceneName.c_str():"所有场景")){
         if(ui::Selectable("所有场景",!t.scope))t.scope=0;
         for(auto* scene:s.orderedScenes()){
@@ -399,30 +434,30 @@ void App::catalogPanel(){
         }
         ui::EndCombo();
     }
-    if(width>366*scale)ui::SameLine();
+    sameLineIfFits(96*scale);
     ui::SetNextItemWidth(96*scale);ui::Combo("##sort",&t.order,"默认顺序\0大小降序\0引用降序\0文件名\0");
-    ui::SameLine();
-    if(ui::Button("整理集合")){t.editCollection=t.collection;ui::OpenPopup("##groups");}
+    sameLineIfFits("设置集合");
+    if(ui::Button("设置集合")){t.editCollection=t.collection;ui::OpenPopup("##groups");}
     size_t count=0;double used=0;
     for(auto& e:cat.entries)if(matches(e,t)){++count;used+=double(e.bytes);}
     if(ui::BeginPopup("##groups")){
-        ui::Text("将文件归入本地集合   /   不移动源文件");
         ui::SetNextItemWidth(276*scale);ui::InputTextWithHint("##name","集合名，留空则移出集合",&t.editCollection);
+        hint("设置集合不会移动源文件");
         ui::BeginDisabled(t.editCollection.size()>96||count==0);
-        if(ui::Button("仅选中项")&&organizeAssets(cat,{t.selectedAsset},t.editCollection)){
+        if(ui::Button("应用到选中项")&&organizeAssets(cat,{t.selectedAsset},t.editCollection)){
             t.collection=t.editCollection;ui::CloseCurrentPopup();
         }
         ui::SameLine();
-        if(ui::Button(std::format("全部筛选结果 ({})",count).c_str())){
+        if(ui::Button(std::format("应用到筛选结果 ({})",count).c_str())){
             std::vector<std::string> ids;
             for(auto& e:cat.entries)if(matches(e,t))ids.push_back(e.id);
             if(organizeAssets(cat,ids,t.editCollection)){t.collection=t.editCollection;ui::CloseCurrentPopup();}
         }
         ui::EndDisabled();ui::EndPopup();
     }
-    if(width>829*scale)ui::SameLine();
-    ui::TextDisabled("%zu 项  %.1f MB    /    已导入 %.1f MB    重复 %.1f KB",count,used/1048576.,
-        double(cat.total)/1048576.,double(cat.redundant)/1024.);
+    sameLineIfFits(12*ui::GetFontSize());
+    ui::TextDisabled("%zu 项  %.1f MB",count,used/1048576.);
+    ui::SetItemTooltip("已导入 %.1f MB  重复 %.1f KB",double(cat.total)/1048576.,double(cat.redundant)/1024.);
     if(ui::BeginChild("##index",{wideLayout?width-std::clamp(width*.39f,257*scale,399*scale):0,
         wideLayout?0:147*scale}))catalogList(*this);
     ui::EndChild();

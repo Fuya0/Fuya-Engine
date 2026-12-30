@@ -6,6 +6,7 @@
 #include <cmath>
 #include <format>
 #include <functional>
+#include <shellapi.h>
 
 namespace studio {
 namespace {
@@ -69,7 +70,7 @@ void glyph(Icon type,ImVec2 c,float r){
     }
 }
 
-bool card(const char* title,const char* sub,Icon icon,bool open=true,
+bool card(const char* title,Icon icon,bool open=true,
           const std::function<void()>& remove={}){
     bool present=true;
     ui::PushID(title);
@@ -89,13 +90,10 @@ bool card(const char* title,const char* sub,Icon icon,bool open=true,
         if(x<end){
             draw->PushClipRect({x,lo.y},{end,hi.y},true);
             draw->AddText({x,y},ui::GetColorU32(ImGuiCol_Text),title);
-            float right=end-ui::CalcTextSize(sub).x;
-            if(right>x+ui::CalcTextSize(title).x+fs*.6f)
-                draw->AddText({right,y},ui::GetColorU32(muted),sub);
             draw->PopClipRect();
         }
     }
-    if(remove)ui::SetItemTooltip("单击标题折叠，右上角 × 移除组件");
+    if(remove)ui::SetItemTooltip("点击 × 移除组件");
     ui::PopID();
     if(!present){remove();return false;}
     return expanded;
@@ -248,13 +246,13 @@ void assetSlot(App& a,const char* name,Kind kind,const std::string& key){
 
 void scenePanel(App& a){
     auto& s=a.s;auto& p=s.project;
-    if(card("场景设置","Scene",Icon::Level)){
+    if(card("场景设置",Icon::Level)){
         label("游戏标题");textEntry(s,"##gameTitle",p.title);
         label("场景名称");
         if(ui::Button((p.sceneName+"###rename").c_str(),{-1,0}))a.go(Op::SceneRename);
         ui::SetItemTooltip("重命名场景");
         label("画布");ui::Text("%d × %d px",p.width,p.height);
-        if(p.entry==p.sceneId)ui::TextColored(mint,"当前场景是游戏入口");
+        if(p.entry==p.sceneId)ui::TextColored(mint,"游戏入口场景");
         else if(ui::Button("设为游戏入口",{-1,0}))a.go(Op::Entry);
         tint(s,"背景颜色",p.background);
         if(toggle(s,"工业废墟",p.industrial)&&p.industrial){p.stars=false;p.cinematic=false;p.hud=true;}
@@ -264,20 +262,20 @@ void scenePanel(App& a){
         if(toggle(s,"星环",p.cinematic)&&p.cinematic){p.stars=true;p.industrial=false;}
         toggle(s,"显示游戏信息栏",p.hud);
     }
-    if(card("摄像机","Camera 2D",Icon::Camera)){
+    if(card("摄像机",Icon::Camera)){
         pairField(s,"中心",p.camX,p.camY,-65535,65535);
         real(s,"缩放",p.zoom,.01f,1,4,"%.2f ×",true);
         toggle(s,"跟随首个玩家",p.follow);
-        if(ui::Button("重置相机",{-1,0})){
+        if(ui::Button("重置摄像机",{-1,0})){
             s.mark();p.zoom=1;p.follow=false;p.camX=p.width*.5f;p.camY=p.height*.5f;
         }
     }
-    if(card("场景物理","Physics 2D",Icon::Body)){
+    if(card("场景物理",Icon::Body)){
         real(s,"重力",p.acceleration,1,-5000,5000,"%.1f px/s²");
         whole(s,"弹数",p.ammo,999);
         ui::SetItemTooltip("设为 0 时弹药不限");
     }
-    if(card("关卡流程","Flow",Icon::Action)){
+    if(card("关卡流程",Icon::Action)){
         if(whole(s,"目标分数",p.goal,65535))p.hud=true;
         if(whole(s,"初始生命",p.lives,65535))p.hud=true;
         route(s,"胜利跳转",p.onWin);route(s,"失败跳转",p.onLose);
@@ -299,7 +297,7 @@ void controls(App& a,Entity& e){
     auto& s=a.s;
     if(e.rigid!=Rigid::Off||screenSpace(e))return;
     if(!(e.body||e.collider||e.control||e.hazard||e.pickup||e.bounce))return;
-    if(!card("角色与碰撞","Behaviors",Icon::Action,true,[&]{
+    if(!card("角色与碰撞",Icon::Action,true,[&]{
         s.mark();e.body=e.bounce=e.control=e.collider=e.pickup=e.hazard=false;
     }))return;
     if(toggle(s,"玩家控制",e.control)&&e.control){e.collider=true;e.pickup=e.hazard=false;}
@@ -320,13 +318,13 @@ void controls(App& a,Entity& e){
 void physics(App& a,Entity& e){
     auto& s=a.s;
     if(e.rigid==Rigid::Off||screenSpace(e))return;
-    if(card("二维刚体","Rigid Body 2D",Icon::Body,true,[&]{a.go(Op::BodyMode,0);})){
+    if(card("二维刚体",Icon::Body,true,[&]{a.go(Op::BodyMode,0);})){
         int mode=chooseIndex("类型",int(e.rigid),modes);
+        if(e.parent&&e.rigid==Rigid::Dynamic)ui::SetItemTooltip("动态刚体在运行时独立运动");
         if(mode>=0)a.go(Op::BodyMode,mode);
         if(e.rigid==Rigid::Off)return;
         if(e.rigid==Rigid::Dynamic){
             real(s,"质量",e.mass,.02f,.05f,1000);
-            if(e.parent)ui::TextDisabled("动态刚体运行时独立运动");
         }
         real(s,"摩擦",e.friction,.01f,0,2,"%.2f",true);
         real(s,"回弹",e.restitution,.01f,0,1,"%.2f",true);
@@ -339,14 +337,14 @@ void physics(App& a,Entity& e){
         int role=chooseIndex("角色",e.launcher?1:e.explosive?2:0,roles);
         if(role>=0)a.go(Op::Role,role);
     }
-    if(e.explosive&&card("爆炸物","Explosion",Icon::Blast,true,[&]{a.go(Op::Role,0);})){
+    if(e.explosive&&card("爆炸物",Icon::Blast,true,[&]{a.go(Op::Role,0);})){
         real(s,"作用半径",e.radius,1,1,4096,"%.1f px");
         real(s,"冲量",e.blast,2,0,5000,"%.1f");
         real(s,"引爆阈值",e.threshold,1,1,5000,"%.1f px/s");
         ui::SetItemTooltip("碰撞速度超过阈值时引爆");
-        whole(s,"爆发量",e.burst,512);
+        whole(s,"粒子数",e.burst,512);
     }
-    if(e.launcher&&card("弹射器","Launcher",Icon::Blast,true,[&]{a.go(Op::Role,0);})){
+    if(e.launcher&&card("弹射器",Icon::Blast,true,[&]{a.go(Op::Role,0);})){
         real(s,"弹力",e.launchPower,.05f,1,30,"%.2f",true);
         whole(s,"场景弹数",s.project.ammo,999);
         ui::SetItemTooltip("设为 0 时弹药不限");
@@ -357,14 +355,14 @@ void shaderProgram(App& a,Entity& e){
     // Single transient draft for this modal. Never write uncompiled code into the project.
     static std::string draft;
     label("着色器");
-    if(ui::Button(e.shader.empty()?"内置 HLSL":"自定义 HLSL",{-1,0})){
+    if(ui::Button("编辑 HLSL",{-1,0})){
         draft=e.shader.empty()?"color":e.shader;
         a.feedback.clear();ui::OpenPopup("像素着色器###inspector_shader");
     }
-    ui::SetItemTooltip("编辑 HLSL 颜色表达式");
+    ui::SetItemTooltip("%s",e.shader.empty()?"当前使用内置表达式":"当前使用自定义表达式");
     ui::SetNextWindowSize({std::max(200.f,std::min(540.f,ui::GetMainViewport()->Size.x-44)),0},ImGuiCond_Appearing);
     if(ui::BeginPopupModal("像素着色器###inspector_shader",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-        ui::TextColored(accent,"HLSL   /   RGB 表达式");
+        ui::TextColored(accent,"HLSL 颜色表达式");
         ui::TextDisabled("color  tint  uv  time  emission  roughness");
         ui::InputTextMultiline("##expression",&draft,{-1,ui::GetFontSize()*5});
         ui::TextDisabled("%d / 192 ASCII",int(draft.size()));
@@ -373,7 +371,7 @@ void shaderProgram(App& a,Entity& e){
             ui::TextWrapped("%s",utf8(a.feedback).c_str());ui::PopStyleColor();
         }
         const float w=part(4);
-        if(ui::Button("应用",{w,0})&&a.applyShader(draft))ui::CloseCurrentPopup();
+        if(ui::Button("编译并应用",{w,0})&&a.applyShader(draft))ui::CloseCurrentPopup();
         ui::SameLine();
         if(ui::Button("脉冲示例",{w,0}))draft="color * (0.85 + 0.15 * sin(time * 5 + uv.x * 8))";
         ui::SameLine();
@@ -386,7 +384,7 @@ void shaderProgram(App& a,Entity& e){
 
 void renderer(App& a,Entity& e){
     auto& s=a.s;
-    if(!card("渲染器","Renderer",Icon::Paint))return;
+    if(!card("渲染器",Icon::Paint))return;
     auto linked=[&]{return e.parent||std::any_of(s.project.entities.begin(),s.project.entities.end(),
             [&](const Entity& child){return child.parent==e.id;});};
     auto layerOK=[&](bool screen){
@@ -436,19 +434,19 @@ void renderer(App& a,Entity& e){
 void particles(App& a,Entity& e){
     auto& s=a.s;
     if(e.emitter==Emitter::Off||screenSpace(e))return;
-    if(!card("粒子发射器","Particles",Icon::Sparks,true,[&]{a.go(Op::PresetFx,0);}))return;
+    if(!card("粒子发射器",Icon::Sparks,true,[&]{a.go(Op::PresetFx,0);}))return;
     if(int i=chooseIndex("效果",int(e.emitter),effects);i>=0)a.go(Op::PresetFx,i);
     if(e.emitter==Emitter::Off)return;
     tint(s,"粒子颜色",e.particleColor);
     real(s,"发射速率",e.rate,1,0,1000,"%.1f /s");
     real(s,"寿命",e.lifetime,.01f,.05f,10,"%.2f s");
     real(s,"散射",e.spread,1,0,5000,"%.1f");
-    if(!e.explosive)whole(s,"爆发量",e.burst,512);
+    if(!e.explosive)whole(s,"粒子数",e.burst,512);
 }
 
 void animation(App& a,Entity& e){
     if(e.motion==Motion::None)return;
-    if(!card("动画","Animation",Icon::Clock,true,[&]{a.go(Op::MotionType,0);}))return;
+    if(!card("动画",Icon::Clock,true,[&]{a.go(Op::MotionType,0);}))return;
     if(int i=chooseIndex("轨道",int(e.motion),motions);i>=0)a.go(Op::MotionType,i);
     if(e.motion==Motion::None)return;
     if(e.motion!=Motion::Keys)real(a.s,"幅度",e.amount,.1f,-3600,3600);
@@ -507,7 +505,7 @@ void addComponent(App& a,Entity& e){
 }
 
 void transform(App& a,Entity& e){
-    if(!card("变换","Transform",Icon::Move))return;
+    if(!card("变换",Icon::Move))return;
     auto& s=a.s;
     if(const auto* parent=s.project.find(e.parent)){
         label("父对象");
@@ -539,27 +537,29 @@ void objectPanel(App& a,Entity& e){
     textEntry(s,"##object",e.name);
     drop(a);
     if(widePanel){ui::SameLine();ui::TextColored(muted,"#%03d",e.id);}
-    if(!a.extras.empty())ui::TextColored(accent,"多选 · 编辑当前主对象");
+    if(!a.extras.empty())ui::TextColored(accent,"多选 · 仅编辑主对象");
     ui::PushStyleColor(ImGuiCol_Button,ImVec4(.15f,.28f,.46f,1));
     ui::PushStyleColor(ImGuiCol_Text,ImVec4(.67f,.83f,1,1));
-    if(ui::Button("＋  添加组件",{part(2),h}))ui::OpenPopup("components");
+    if(ui::Button("基础属性",{part(2),h}))ui::OpenPopup("components");
     ui::PopStyleColor(2);
     ui::SameLine();
     if(ui::Button("场景设置",{-1,h}))a.go(Op::Select,0);
     if(!s.selected())return;
     addComponent(a,e);
-    if(e.prefab&&card("预制体实例","Prefab",Icon::Level,false)){
-        const auto w=part(3);
-        if(ui::Button("同步全部",{w,0}))a.go(Op::SyncPrefab);
+    if(!a.s.project.space.enabled)a.componentEntry(false,e.id);
+    if(e.prefab&&card("预制体实例",Icon::Level,false)){
+        if(ui::Button("同步到全部实例",{-1,0}))a.go(Op::SyncPrefab);
+        ui::SetItemTooltip("用当前实例更新预制体及所有场景中的关联实例");
+        if(ui::Button("还原实例",{part(2),0}))a.go(Op::RevertPrefab);
+        ui::SetItemTooltip("从预制体恢复当前实例的组件");
         ui::SameLine();
-        if(ui::Button("还原",{w,0}))a.go(Op::RevertPrefab);
-        ui::SameLine();
-        if(ui::Button("解除",{-1,0}))a.go(Op::Detach);
+        if(ui::Button("解除关联",{-1,0}))a.go(Op::Detach);
+        ui::SetItemTooltip("保留当前对象，停止同步预制体");
     }
     transform(a,e);
     if(s.selection!=e.id)return;
     physics(a,e);controls(a,e);renderer(a,e);particles(a,e);animation(a,e);
-    if(card("资源与脚本","Bindings",Icon::Asset)){
+    if(card("资源与脚本",Icon::Asset)){
         assetSlot(a,"图像",Kind::Image,e.image);
         assetSlot(a,"音效",Kind::Audio,e.sound);
         if(!e.sound.empty()&&ui::Button("试听音效",{-1,0}))a.go(Op::Music);
@@ -575,11 +575,11 @@ void livePanel(App& a){
     const auto& s=a.s;
     const auto& w=s.game.world();
     auto sc=s.project.scene(w.sceneId);
-    ui::TextColored(mint,"%s",s.paused?"已暂停    /    运行时只读":"运行中    /    运行时只读");
+    ui::TextColored(mint,"%s",s.paused?"已暂停":"运行中");
     auto metric=[](const char* name,const std::string& value){
         label(name);ui::AlignTextToFramePadding();ui::TextUnformatted(value.c_str());
     };
-    if(card("当前场景","Game",Icon::Level)){
+    if(card("当前场景",Icon::Level)){
         if(sc)metric("场景",sc->sceneName);
         metric("得分",std::format("{}    /    累计 {}",w.score,w.totalScore));
         metric("耗时",std::format("{:.2f} s",w.totalTime));
@@ -589,28 +589,70 @@ void livePanel(App& a){
         }
         if(sc)metric("镜头",std::format("{}   {:.2f} ×",sc->follow?"跟随":"固定",sc->zoom));
     }
+    int pendingScript=-1;
     if(w.sceneId==s.project.sceneId)for(const auto& item:w.entities)if(item.id==s.selection){
-        if(card("对象状态","Live",Icon::Move)){
+        if(card("对象状态",Icon::Move)){
             metric("对象",item.name);
             metric("可见",item.visible?"是":"否");
             metric("位置",std::format("{:.1f},  {:.1f}",item.x,item.y));
             metric("速度",std::format("{:.1f},  {:.1f}",item.vx,item.vy));
             metric("旋转",std::format("{:.1f} °",item.angle));
-            if(!item.script.empty()&&ui::Button("编辑 Lua · 热更新",{-1,0}))a.go(Op::EditScript,-1);
+            if(!item.script.empty()&&ui::Button("编辑 Lua 脚本",{-1,0}))a.go(Op::EditScript,-1);
         }
+        if(!item.behaviors.empty()&&card("运行组件",Icon::Action))
+            drawLiveComponents(a,item.id,pendingScript);
         break;
     }
-    if(card("物理世界","Physics",Icon::Body)){
+    if(pendingScript>=0){a.openScript(pendingScript);return;}
+    if(card("物理世界",Icon::Body)){
         metric("刚体",std::to_string(std::count_if(w.entities.begin(),w.entities.end(),
             [](const Entity& item){return item.visible&&item.rigid!=Rigid::Off;})));
         metric("接触点",std::to_string(w.contacts.size()));
         metric("粒子",std::to_string(w.particles.size()));
         bool debug=a.debugPhysics;
-        if(ui::Checkbox("碰撞调试    F8",&debug))a.go(Op::OverlayPhysics);
+        if(ui::Checkbox("碰撞调试",&debug))a.go(Op::OverlayPhysics);
+        ui::SetItemTooltip("切换碰撞调试显示  F8");
         if(ui::Button("查看性能曲线",{-1,0}))a.revealPanel(Monitor);
     }
 }
 } // namespace
+
+void drawLiveComponents(App& app,int owner,int& pendingScript){
+    auto& session=app.s;
+    auto& game=session.game;
+    const auto& world=game.world();
+    const auto* object=world.space.scripted?world.space.find(owner):nullptr;
+    const std::vector<Component>* list=object?&object->behaviors:nullptr;
+    if(!world.space.enabled)for(auto& entity:world.entities)if(entity.id==owner){list=&entity.behaviors;break;}
+    if(!list)return;
+    const bool blocked=game.history().pending>=0||world.phase!=Phase::Playing||game.logicPaused();
+    for(const auto& part:game.components(owner)){
+        size_t slot=part.handle.slot;
+        auto& b=list->at(slot);
+        const auto* description=describeComponent(part.kind);
+        ImGui::PushID(int(slot));
+        bool active=part.enabled;
+        ImGui::BeginDisabled(!part.switchable||blocked);
+        if(ImGui::Checkbox("##enabled",&active)){
+            if(game.setEnabled(part.handle,active)!=SubmitResult::Queued)session.say(L"无法切换组件，检查运行状态",true);
+            else if(session.paused)session.say(L"已排队，按 F10 单步或继续运行后生效");
+        }
+        ImGui::EndDisabled();
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s",!part.switchable?"停止后在工程中修改":blocked?"请先完成回放或单步调试":"仅影响当前运行，下一个物理步生效");
+        if(part.kind==ComponentKind::Logic){
+            ImGui::SameLine();
+            if(ImGui::SmallButton("追踪"))app.openLogic(world.space.enabled,owner,int(slot));
+        }else if(part.kind==ComponentKind::Script){
+            ImGui::SameLine();
+            if(ImGui::SmallButton("编辑"))for(int i=0;i<int(session.project.assets.size());++i)
+                if(session.project.assets[i].name==b.script){pendingScript=i;break;}
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(part.kind==ComponentKind::Script?b.script.c_str():description?description->label:"?");
+        ImGui::PopID();
+    }
+}
 
 void drawInspector(App& a){
     if(a.s.project.space.enabled&&(a.s.running||a.object3D||!a.s.selected())){a.spaceInspector();return;}
@@ -632,4 +674,222 @@ void drawInspector(App& a){
     ui::PopItemWidth();
     ui::PopStyleVar(2);
 }
+
+namespace {
+// The document is the source of progress. Hand-built objects, a recovered
+// project and undo/redo all go through the same checks as the guide buttons.
+struct FirstFlight {
+    int pilot{},crystals{},mine{};
+    bool rules{};
+    explicit FirstFlight(const Scene& level){
+        for(const auto& e:level.entities){
+            if(!e.visible||screenSpace(e)||!e.collider)continue;
+            if(e.control){
+                if(e.speed>0&&e.rigid==Rigid::Off)pilot=e.id;
+            }else if(e.pickup)++crystals;
+            else if(e.hazard)mine=e.id;
+        }
+        rules=level.goal>0&&level.goal<=crystals&&level.lives>0&&level.hud;
+    }
+    int stage() const {return !pilot?0:crystals<3?1:!mine?2:!rules?3:4;}
+};
+
+int lessonChoice(const char* title,const char* choices){
+    auto* state=ui::GetStateStorage();
+    const auto id=ui::GetID(title);
+    int selected=state->GetInt(id);
+    ui::TextColored(muted,"%s",title);
+    ui::SetNextItemWidth(-1);
+    if(ui::Combo(("##"+std::string(title)).c_str(),&selected,choices))state->SetInt(id,selected);
+    return selected;
+}
+
+// Only append objects. The player can freely edit the layout, and completing
+// a step after deleting one object must not replace the other two.
+void flightStep(App& app,const FirstFlight& flight,int step,int choice){
+    auto& session=app.s;
+    auto& p=session.project;
+    const int needed=step==0?1:step==1?3-flight.crystals:step==2?5:0;
+    if(p.entities.size()+needed>4096){session.say(L"当前场景的对象数量已达上限",true);return;}
+    constexpr const char* edits[]{"添加玩家飞船","布置星核","布置危险物","设置收集目标与生命值"};
+    session.mark(edits[step]);
+    app.stopPreview();app.extras.clear();app.stale=true;app.treeQuery.clear();
+    app.guidePlayed=app.guideDone=false;
+    const float unit=std::min(p.width/960.f,p.height/540.f);
+    int id=1;
+    auto add=[&](Shape shape,const std::string& name,float x,float y,float size,unsigned color)->Entity&{
+        while(p.find(id))++id;
+        auto& obj=p.entities.emplace_back();
+        obj.id=id++;obj.name=name;obj.shape=shape;obj.color=color;
+        obj.x=p.width*x/960.f;obj.y=p.height*y/540.f;
+        obj.w=obj.h=size*unit;obj.collider=true;
+        session.selection=obj.id;
+        return obj;
+    };
+    if(step==0){
+        constexpr unsigned palettes[]{0x54f5dc,0xff9e48,0x79baff};
+        auto& ship=add(Shape::Ship,"逐潮号",130,270,56,palettes[choice]);
+        ship.angle=90;ship.control=true;ship.speed=320*unit;
+    }else if(step==1){
+        // Prefer vacant slots when the user supplied or removed a pickup.
+        constexpr float x[]{320,558,810};
+        constexpr float lanes[][3]{{251,292,258},{185,350,230}};
+        bool used[3]{};
+        for(int n=0;n<needed;++n){
+            int best=-1;float clearance=-1;
+            for(int j=0;j<3;++j)if(!used[j]){
+                float distance=1e7f;
+                for(const auto& e:p.entities)if(e.visible&&e.collider&&!screenSpace(e))
+                    distance=std::min(distance,std::hypot(e.x-p.width*x[j]/960.f,e.y-p.height*lanes[choice][j]/540.f));
+                if(distance>clearance){clearance=distance;best=j;}
+            }
+            used[best]=true;
+        }
+        for(int j=0;j<3;++j)if(used[j]){
+            auto& gem=add(Shape::Gem,std::format("星核 {}",j+1),x[j],lanes[choice][j],44,0xffce59);
+            gem.pickup=true;gem.motion=Motion::Bob;gem.amount=8*unit;gem.period=1.5f+.23f*j;
+        }
+    }else if(step==2){
+        constexpr Vec2 posts[]{{130,135},{328,394},{490,137},{710,382},{844,122}};
+        int index=0;
+        for(auto at:posts){
+            auto& mine=add(Shape::Spikes,std::format("脉冲雷 {}",++index),at.x,at.y,54,0xff506c);
+            mine.hazard=true;mine.motion=choice?Motion::Spin:Motion::Bob;
+            mine.amount=choice?360.f:24*unit;mine.period=2.55f+.38f*index;
+        }
+    }else{
+        p.goal=flight.crystals;p.lives=choice?3:1;
+        p.stars=p.cinematic=p.hud=true;
+        session.selection=flight.pilot;
+    }
+    session.say(L"已"+wide(edits[step]));
+    app.revealPanel(SceneView);
+}
+} // namespace
+
+void App::starterGuide(){
+    guideButtons.fill({});
+    auto& p=s.project;
+    if(p.space.enabled||p.industrial||!p.scenes.empty()||p.entry!=p.sceneId){
+        ui::TextColored(accent,"星潮航线");
+        ui::TextWrapped("在空白 2D 项目中制作收集游戏，学习角色、碰撞和导出。");
+        ui::BeginDisabled(s.running);
+        if(ui::Button("新建空白 2D 项目",{-1,0}))go(Op::New);
+        ui::EndDisabled();
+        return;
+    }
+    const FirstFlight flight(p);
+    const int stageNow=flight.stage();
+    if(s.dirty||s.exported.empty())guideDone=false;
+    const int step=stageNow<4?stageNow:guideDone?6:guidePlayed?5:4;
+    constexpr const char* lessons[]{"创建玩家","布置星核","添加危险物","设置胜负","试玩关卡","导出游戏"};
+    const auto doc=utf8(s.document.wstring());
+    ui::PushID(doc.c_str());
+    const auto page=ui::GetID("##lesson");
+    auto* state=ui::GetStateStorage();
+    const int active=s.running?7:step;
+    if(state->GetInt(page,-1)!=active){state->SetInt(page,active);ui::SetScrollY(0);}
+    auto action=[&](int slot,const char* caption){
+        ui::PushID(slot);
+        ui::PushStyleColor(ImGuiCol_Button,ImVec4(.14f,.38f,.72f,1));
+        ui::PushStyleColor(ImGuiCol_ButtonHovered,ImVec4(.19f,.47f,.85f,1));
+        ui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(.11f,.31f,.64f,1));
+        bool clicked=ui::Button(caption,{-1,ui::GetFrameHeight()+8*scale});
+        const auto at=ui::GetItemRectMin(),size=ui::GetItemRectSize();
+        guideButtons[slot]={at.x,at.y,size.x,size.y};
+        ui::PopStyleColor(3);ui::PopID();
+        return clicked;
+    };
+    ui::TextColored(accent,"星潮航线");
+    if(width()>165*scale){ui::SameLine(width()-53*scale);ui::TextDisabled("%d / 6",step);}
+    ui::PushStyleColor(ImGuiCol_PlotHistogram,mint);
+    ui::ProgressBar(step/6.f,{-1,5*scale},"");
+    ui::PopStyleColor();
+    ui::Spacing();
+    if(s.running){
+        const auto& world=s.game.world();
+        const char* status=world.phase==Phase::Won?"收集成功":world.phase==Phase::Lost?"生命耗尽":s.paused?"已暂停":"试玩中";
+        ui::TextColored(mint,"%s",status);
+        ui::Text("星核  %d / %d    生命  %d",world.score,p.goal,world.lives);
+        ui::TextWrapped("用方向键或 WASD 移动，碰到红色脉冲雷会损失生命。按 R 重试。");
+        if(action(7,"停止试玩"))go(Op::Stop);
+    }else if(step<4){
+        ui::Text("%02d   %s",step+1,lessons[step]);
+        int option=0;
+        if(step==0){
+            ui::TextWrapped("让飞船收集三颗星核。飞船自带玩家控制和碰撞体，在检查器里可以调整移动速度。");
+            option=lessonChoice("飞船配色","薄荷绿\0落日橙\0冰湖蓝\0");
+        }else if(step==1){
+            ui::TextWrapped("每颗星核值 1 分。选好路线后，可以在场景里拖动星核调整难度。");
+            option=lessonChoice("航线","直航 · 入门\0折返 · 挑战\0");
+        }else if(step==2){
+            ui::TextWrapped("用红色脉冲雷划出危险区。每枚雷都开启了碰撞体和危险物组件。");
+            option=lessonChoice("脉冲雷动画","上下浮动\0原地旋转\0");
+        }else{
+            ui::TextWrapped("收集全部 %d 颗星核即可获胜，生命耗尽则失败。同时启用星空背景和计分显示。",flight.crystals);
+            option=lessonChoice("初始生命","1 条\0" "3 条\0");
+        }
+        ui::Spacing();
+        const std::string caption=step==0?"添加玩家飞船":step==1?std::format("添加 {} 颗星核",3-flight.crystals):
+            step==2?"添加 5 枚脉冲雷":"应用规则和星空背景";
+        if(action(step,caption.c_str()))flightStep(*this,flight,step,option);
+        if(ui::TreeNode("手动制作方法")){
+            constexpr const char* manual[]{
+                "在「创建」菜单添加飞船，拖到画布左侧。检查器的「角色与碰撞」里应开启玩家控制和碰撞体。",
+                "用「创建」添加宝石，拖到飞行路线上。Ctrl+D 复制后拖到新位置，放满三颗。",
+                "用「创建」添加刺球，把它拖离飞船出生点。可在检查器的「动画」中设置浮动。",
+                "在层级树点「场景设置」。在「关卡流程」里把目标分数设为星核数，初始生命设为 1。勾选「显示游戏信息栏」。"
+            };
+            ui::TextWrapped("%s",manual[step]);
+            ui::TreePop();
+        }
+    }else if(step==4){
+        ui::Text("05   试玩关卡");
+        ui::TextWrapped("用方向键或 WASD 收集星核。碰一次红色脉冲雷，检查生命是否减少。");
+        if(action(4,"运行项目")){
+            go(Op::Play);
+            guidePlayed=s.running;
+        }
+    }else if(step==5){
+        ui::Text("06   导出游戏");
+        ui::TextWrapped("保存项目并生成可独立运行的 Windows 游戏。");
+        ui::TextColored(muted,"导出位置");
+        ui::TextWrapped("%s",utf8((s.document.parent_path()/L"Build"/(s.document.stem().wstring()+L".exe")).wstring()).c_str());
+        if(action(5,"导出 EXE"))go(Op::Export);
+    }else{
+        ui::TextColored(mint,"游戏已导出");
+        ui::TextWrapped("%s",utf8(s.exported.filename().wstring()).c_str());
+        if(action(6,"打开导出目录"))go(Op::BuildFolder);
+        if(ui::Button("运行导出的 EXE",{-1,0})){
+            const auto directory=s.exported.parent_path();
+            if(reinterpret_cast<INT_PTR>(ShellExecuteW(window,L"open",s.exported.c_str(),nullptr,directory.c_str(),SW_SHOWNORMAL))<=32)
+                s.say(L"无法启动已导出的游戏，请检查文件是否仍在导出目录",true);
+        }
+    }
+    ui::Spacing();ui::Separator();ui::Spacing();
+    for(int i=0;i<6;++i){
+        const bool currentStep=i==(s.running?4:step);
+        const bool done=i<step&&!currentStep;
+        auto origin=ui::GetCursorScreenPos();
+        auto* draw=ui::GetWindowDrawList();
+        float r=.42f*ui::GetFontSize();
+        auto point=[&](float x,float y){return ImVec2(origin.x+r*(1+x),origin.y+r*(1.2f+y));};
+        if(done){
+            draw->AddCircleFilled(point(0,0),r,cyan);
+            draw->AddLine(point(-.54f,0),point(-.11f,.4f),IM_COL32(10,32,45,255),1.5f*scale);
+            draw->AddLine(point(-.11f,.4f),point(.55f,-.45f),IM_COL32(10,32,45,255),1.5f*scale);
+        }else{
+            draw->AddCircle(point(0,0),r*.8f,currentStep?blue:IM_COL32(96,113,137,255),16,1.5f*scale);
+            if(currentStep)draw->AddCircleFilled(point(0,0),.36f*r,blue);
+        }
+        ui::Dummy({r*2,r*2.5f});ui::SameLine();
+        ui::TextColored(currentStep?accent:done?mint:muted,"%s",lessons[i]);
+    }
+    if(step>=5&&!s.running){
+        ui::Spacing();
+        if(ui::Button("再次试玩",{-1,0}))go(Op::Play);
+    }
+    ui::PopID();
+}
+
 } // namespace studio

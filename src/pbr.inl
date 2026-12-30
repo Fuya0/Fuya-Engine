@@ -4,10 +4,10 @@ float3 film(float3 x){
     // Smooth highlight roll-off followed by linear-to-sRGB conversion.
     float3 t=max(0.,x-.002);
     t=saturate((t*(1.94*t+.12))/(t*(1.71*t+.56)+.155));
-    return lerp(12.92*t,1.055*pow(max(t,.000001),1./2.4)-.055,step(.0031308,t));
+    return t>=.0031308?1.055*pow(max(t,.000001),1./2.4)-.055:12.92*t;
 }
 float3 toLinear(float3 s){
-    return lerp(s/12.92,pow(max(0.,(s+.055)/1.055),2.4),step(.04045,s));
+    return s>=.04045?pow(max(0.,(s+.055)/1.055),2.4):s/12.92;
 }
 )sh"
 #include "live_material.inl"
@@ -17,8 +17,11 @@ float3 schlick(float3 f0,float cosine){
     float r=saturate(1-cosine);
     return f0+(1-f0)*(r*r*r*r*r);
 }
-float masking(float cosine,float k){
-    return cosine/max(.0001,cosine*(1-k)+k);
+// Cancel NoL and NoV in the Smith factors before dividing. The view
+// term and GGX numerator are invariant across the lights on this pixel.
+float specWeight(float nl,float nh,float a2,float k,float viewTerm){
+    float d=nh*nh*(a2-1)+1;
+    return viewTerm/(max(.00000005,3.14159265*d*d)*lerp(nl,1.,k));
 }
 float3 specEnv(float3 reflection,float rough){
     // A blurred, analytical sky probe, including the brighter horizontal band.
@@ -26,7 +29,8 @@ float3 specEnv(float3 reflection,float rough){
     float3 low=palette(float3(.285,.234,.153),float3(.216,.11,.098),float3(.079,.067,.105));
     float3 env=lerp(low,high,smoothstep(-.2-rough,.43+rough,reflection.y));
     float stripe=1-smoothstep(.12,.23+rough,abs(reflection.y-.17));
-    env+=toLinear(haze())*stripe*(1.38-.68*rough);
+    float3 skyTint=haze();
+    env+=skyTint*skyTint*stripe*(.96-.72*rough);
     float bank=dot(reflection,normalize(float3(.63,.48,.67)));
     env+=float3(1,.941,.771)*pow(saturate(bank),lerp(42.,2.,rough))*(2.-rough);
     return env;
@@ -34,7 +38,7 @@ float3 specEnv(float3 reflection,float rough){
 // Data maps are linear, albedo and emissive maps use hardware sRGB decoding.
 // Build the tangent frame from the actual (possibly skinned) surface, preserving
 // the orientation of mirrored UV islands and guarding degenerate triangles.
-float3 tangentNormal(float3 p,float2 uv,float3 n,float3 t){
+float3 tangentNormal(float3 p,float2 uv,float3 n,float3 t,float strength){
     float3 u=ddx(p),v=ddy(p);
     float2 a=ddx(uv),b=ddy(uv);
     float det=a.x*b.y-a.y*b.x;
@@ -45,9 +49,9 @@ float3 tangentNormal(float3 p,float2 uv,float3 n,float3 t){
     tangent=normalize(tangent);
     float3 ortho=cross(n,tangent);
     ortho*=sign(dot(ortho,bitangent));
-    return normalize(n*max(.001,t.z)+normalScale*(tangent*t.x+ortho*t.y));
+    return normalize(n*max(.001,t.z)+strength*(tangent*t.x+ortho*t.y));
 }
-float3 lightSum(float3 p,float3 n,float3 v,float3 albedo,float metal,float nv,float3 f0,float a2,float k){
+float3 lightSum(float3 p,float3 n,float3 v,float3 lambert,float3 f0,float a2,float k,float viewTerm,bool economy){
     float3 total=0;
     // Outside the grid and for small scenes use the original full list.
     uint4 indices=uint4(0x76543210u,0xfedcba98u,uint(scene.x),0);
@@ -62,31 +66,45 @@ float3 lightSum(float3 p,float3 n,float3 v,float3 albedo,float metal,float nv,fl
         if(x>=1.)continue;
         float3 l=delta*rsqrt(max(.001,d2));
         float cosA=lamp.axisCone.w;
-        float cone=cosA<0.?1.:smoothstep(cosA,lerp(cosA,1.,.38),-dot(l,lamp.axisCone.xyz));
+        float cone=1.;
+        [branch] if(cosA>=0.)cone=smoothstep(cosA,lerp(cosA,1.,.38),-dot(l,lamp.axisCone.xyz));
         float nl=saturate(dot(n,l));
         if(nl*cone<.0001)continue;
         float weight=saturate(1.-x*x);
         float irradiance=lamp.centrePower.w*cone*weight*weight/(.584+d2);
-        float3 h=l+v;
-        h*=rsqrt(max(.00001,dot(h,h)));
-        float nh=saturate(dot(n,h)),vh=saturate(dot(v,h));
-        float3 F=schlick(f0,vh);
-        float den=nh*nh*(a2-1)+1;
-        float D=a2/max(.00000005,3.14159265*den*den);
-        float3 spec=D*masking(nl,k)*masking(nv,k)*F/max(.00001,4*nl*nv);
-        total+=(spec+(1.-F)*(1.-metal)*albedo*.318309886)*nl*lamp.rgbInvRange2.rgb*irradiance;
+        float3 response=(1.-f0)*lambert;
+        [branch] if(!economy){
+            float3 h=l+v;
+            h*=rsqrt(max(.00001,dot(h,h)));
+            float nh=saturate(dot(n,h)),vh=saturate(dot(v,h));
+            float3 F=schlick(f0,vh);
+            response=specWeight(nl,nh,a2,k,viewTerm)*F+(1.-F)*lambert;
+        }
+        total+=response*nl*lamp.rgbInvRange2.rgb*irradiance;
     }
     return total;
 }
-float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest,bool live){
+// Alpha masks remain depth-writing cutouts. During temporal reconstruction
+// spread the test over the subpixel edge instead of repeatedly accepting the
+// same binary coverage. Multiples of 3/8 visit all eight strata exactly once.
+void maskedEdge(float alpha,float2 pixel){
+    float width=min(.56,max(.085,fwidth(alpha)));
+    float band=min(width,1.94*min(alphaCutoff,1.-alphaCutoff));
+    float ign=frac(52.982*frac(dot(floor(pixel),float2(.06711056,.00583715))));
+    float offset=frac(ign+temporalInfo.y*.375)-.5;
+    clip(alpha-alphaCutoff-offset*max(0.,band)*temporalInfo.x);
+}
+float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest,bool live,bool singleSlice,bool plain,float3 imported){
     float3 pos=p.world;
     if(mat==13&&dot(n,v)<0)n=-n; // two-sided cloth and imported open surfaces
+    float3 geom=n;
+    bool economy=singleSlice||(flags&128u)!=0u;
     float metal=mat==18?0.:saturate(p.material.x);
     float ao=1;
     float3 edgeLight=0;
     float contact=0;
     float3 accent=palette(float3(.403,.774,1),float3(.898,.65,.99),float3(.35,.82,1));
-    float3 sunColor=palette(float3(1,.885,.672),float3(1,.532,.245),float3(.675,.778,1.16));
+    float3 sunColor=palette(float3(1,.885,.672),float3(1,.68,.41),float3(.675,.778,1.16));
     [branch] if(mat==10||mat==11||mat==12){
         // Triplanar dominant-axis mapping for cut flagstones, masonry and wood.
         float3 an=abs(n);
@@ -150,11 +168,12 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         base*=.87+.27*q.y;
         edgeLight=base*(.06+.12*max(0.,dot(-n,SUN)))*lerp(1.,.32,smoothstep(1.,2.,THEME));
     }
-    float3 albedo=toLinear(saturate(base));
+)sh"
+R"sh(    float3 albedo=toLinear(saturate(base));
     float3 emissive=(albedo+base*.211)*max(0.,emission);
     float2 uv=p.uvPaint.xy*repeatUV;
     [branch] if(live){
-        if(alphaTest&&(flags&1))clip(albedoTex.Sample(tile,uv).a-alphaCutoff);
+        if(alphaTest&&(flags&1))maskedEdge(albedoTex.Sample(tile,uv).a,p.pos.xy);
         liveSurface(p,v,n,albedo,rough,metal,ao,emissive);
         edgeLight=0;
     }else if(mat==18){
@@ -164,7 +183,8 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         // Fade sub-pixel gravel to the mean. Noise otherwise shimmers as
         // the camera follows the hero on a shallow slope.
         float fidelity=1.-smoothstep(.048,.21,max(fwidth(pos.x),fwidth(pos.z)));
-        float fine=lerp(.5,noise(pos.xz*14.7+detailUV.xy),fidelity);
+        float fine=.5;
+        [branch] if(!economy)fine=lerp(.5,noise(pos.xz*14.7+detailUV.xy),fidelity);
         float low=noise(pos.xz*.317+coarseUV.xy);
         float wash=noise(pos.xz*1.953+detailUV.zw);
         float ramp=smoothstep(.62,.965,n.y);
@@ -195,72 +215,135 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
             albedo*=1.-.27*lichen*rockWeight*(1.-mask);
         }
         float bump=.008*(fine-.5)+.042*(wash-.5);
+        // Dry terrain has no signed rut depth. Evaluate derivatives below
+        // the conditional so a quad crossing a wet boundary stays coherent.
+        [branch] if(p.uvPaint.x<0.){
+            float soil=smoothstep(0.,.84,-p.uvPaint.x*(.91+.18*wash));
+            float slurry=saturate(p.uvPaint.y);
+            float3 clay=lerp(float3(.19,.094,.045),float3(.052,.028,.014),slurry);
+            albedo=lerp(albedo,clay*(.62+.48*wash+.30*fine),soil);
+            rough=lerp(rough,lerp(.74,.21,slurry)+.07*(fine-.5),soil);
+            ao*=1.-.20*soil*slurry;
+            bump*=1.-.75*slurry*soil;
+        }
         float3 x=ddx(pos),y=ddy(pos),d1=cross(y,n),d2=cross(n,x);
         float det=dot(x,d1);
         n=normalize(n-sign(det)*(ddx(bump)*d1+ddy(bump)*d2)/max(.00001,abs(det)));
-    }else if(flags!=0){
-        if(flags&1){
+    }else if((flags&31u)!=0u){
+        if(singleSlice)albedo*=imported;
+        else if(flags&1){
             float4 texel=modelBase(uv);
-            if(alphaTest)clip(texel.a-alphaCutoff);
+            if(alphaTest)maskedEdge(texel.a,p.pos.xy);
             albedo*=texel.rgb;
         }
-        if(flags&2)n=tangentNormal(pos,uv,n,normalTex.Sample(tile,uv).xyz*2.-1.);
-        if(flags&4){
-            float2 mr=metalRoughTex.Sample(tile,uv).bg;
-            metal*=mr.x;rough*=mr.y;
+        // glTF packs occlusion, roughness and metalness in RGB. When
+        // AO and MR use the same SRV they also share their UV transform.
+        float3 orm=1;
+        [branch] if(flags&4u){
+            orm=metalRoughTex.Sample(tile,uv).rgb;
+            metal*=orm.b;rough*=orm.g;
         }
-        if(flags&8)ao*=lerp(1.,aoTex.Sample(tile,uv).r,occlusionStrength);
+        [branch] if(flags&8u){
+            [branch] if((flags&32u)==0u)orm.r=aoTex.Sample(tile,uv).r;
+            ao*=lerp(1.,orm.r,occlusionStrength);
+        }
+        [branch] if(flags&2u){
+            float3 t=normalTex.Sample(tile,uv).xyz*2.-1.;
+            float strength=normalScale*(alphaTest?.54:1.);
+            n=tangentNormal(pos,uv,n,t,strength);
+            // Filtered normals shorten as a mip averages different slopes.
+            // Widen the specular lobe using that variance before normalizing.
+            float variance=saturate(1.-dot(t,t))*saturate(strength*strength);
+            rough=sqrt(saturate(rough*rough+.42*variance));
+        }
         if(flags&16)emissive=emissiveTex.Sample(tile,uv).rgb*max(0.,emission);
     }
-    int finish=mat==13&&!live?int(round(p.uvPaint.z)):0;
+    int finish=mat==13&&!live&&!plain?int(round(p.uvPaint.z)):0;
     [branch] if(finish>0)surfaceDetail(finish,p.uvPaint.xy,pos,dist,n,albedo,rough,ao);
-    rough=clamp(rough,.065,1.);
-    float nl=saturate(dot(n,SUN)),nv=clamp(dot(n,v),.001,1.);
-    float3 halfDir=SUN+v;
-    halfDir*=rsqrt(max(.00001,dot(halfDir,halfDir)));
-    float nh=saturate(dot(n,halfDir)),vh=saturate(dot(v,halfDir));
-    float shadow=mat==14?1:visibility(pos,n,nl);
-    // Cook-Torrance direct response: Trowbridge-Reitz GGX distribution,
-    // Schlick Fresnel and Smith masking/shadowing in linear RGB.
-    float3 f0=lerp(.04,albedo,metal);
-    float3 F=schlick(f0,vh);
+    // Approximate non-metal cutouts as thin sheets. Keep opaque glTF
+    // materials and authored graphs on their normal BRDF.
+    float thin=alphaTest&&mat==13&&!live?saturate(1.-metal*4.):0.;
+    rough=clamp(rough,max(.065,.64*thin),1.);
+    float cosine=dot(n,SUN);
+    float nl=saturate(cosine),nv=clamp(dot(n,v),.001,1.);
+    float3 f0=lerp(.04-.015*thin,albedo,metal);
     float a=rough*rough;
     float a2=a*a;
-    float denom=nh*nh*(a2-1)+1;
-    float D=a2/max(.00000005,3.14159265*denom*denom);
     float k=(rough+1)*(rough+1)*.125;
-    float G=masking(nl,k)*masking(nv,k);
-    float3 spec=D*G*F/max(.00001,4*nl*nv);
-    float3 diffuse=(1.-F)*(1.-metal)*albedo*.318309886;
-    float3 direct=(diffuse+spec)*nl*shadow*sunColor*sunLight.w*2.44;
-    [branch] if(finish>0)direct+=fibreLight(finish,n,v,albedo,sunColor,sunLight.w,shadow,nl,nv);
-    if(VALLEY){
-        // The shadow of moving cloud banks is anchored to world coordinates,
-        // with a cool lunar key for the final pass through the valley.
-        float wave=noise((pos.xz-pos.y*SUN.xz)*.047+fieldUV.zw+float2(.021,-.014)*TIME);
-        direct*=lerp(.44,1.15,smoothstep(.19,.685,wave));
-        direct*=palette(float3(1.08,1,.91),float3(1.09,.927,.768),float3(.15,.284,.635));
+    float viewTerm=.25*a2/lerp(nv,1.,k);
+    float3 lambert=(1.-metal)*albedo*.318309886;
+    // On the single-slice path local lamps use diffuse only. A back-facing
+    // opaque pixel needs neither the sun BRDF nor a shadow read. Keep both
+    // for thin sheets and authored finishes that transmit or wrap the key.
+    float3 direct=0;
+    [branch] if(!singleSlice||nl>0||thin>0||finish>0){
+        float3 halfDir=SUN+v;
+        halfDir*=rsqrt(max(.00001,dot(halfDir,halfDir)));
+        float nh=saturate(dot(n,halfDir)),vh=saturate(dot(v,halfDir));
+        float shadow=1.;
+        if(singleSlice){
+            // A single slice has neither a dynamic atlas index nor a second PCF
+            // kernel. Preserve the distance transition, normal bias and border.
+            float z=dot(pos-EYE,fwdTheme.xyz);
+            [branch] if(z<splits.z){
+                float fade=smoothstep(splits.x*(1.-texelSpan.w),splits.x,z);
+                shadow=lerp(cascadeLookup(pos,0u,geom,saturate(dot(geom,SUN)),false),1.,fade);
+            }
+        }else if(mat!=14)shadow=visibility(pos,geom,saturate(dot(geom,SUN)));
+        // Cook-Torrance direct response: Trowbridge-Reitz GGX distribution,
+        // Schlick Fresnel and Smith masking/shadowing in linear RGB.
+        float3 F=schlick(f0,vh);
+        float3 spec=specWeight(nl,nh,a2,k,viewTerm)*F;
+        float3 diffuse=(1.-F)*lambert;
+        // Thin cutouts receive diffuse light through the reverse side. A
+        // narrow forward lobe brightens the sun-facing tips of the crown, while
+        // green pigment absorbs more blue in transmission. Keep the neutral
+        // response for flower petals, fences and other non-green masked maps.
+        float forward=saturate(dot(-v,SUN));
+        float peak=forward*forward;
+        float pigment=saturate((albedo.g-.5*(albedo.r+albedo.b))*9.);
+        float wrap=saturate(.21+.79*cosine);
+        float back=saturate(-cosine)*(.30+.42*peak+.21*peak*peak*peak);
+        float3 filterColor=lerp(float3(1.,1.,1.),float3(1.17,1.21,.68),pigment);
+        float3 irradiance=lerp(nl.xxx,wrap+back*filterColor,thin);
+        direct=(diffuse*irradiance+spec*nl)*shadow*sunColor*sunLight.w*2.44;
+        [branch] if(finish>0)direct+=fibreLight(finish,n,v,albedo,sunColor,sunLight.w,shadow,nl,nv);
+        if(VALLEY){
+            // The shadow of moving cloud banks is anchored to world coordinates,
+            // with a cool lunar key for the final pass through the valley.
+            float cloudShade=.89;
+            [branch] if(!economy){
+                float wave=noise((pos.xz-pos.y*SUN.xz)*.047+fieldUV.zw+float2(.021,-.014)*TIME);
+                cloudShade=lerp(.44,1.15,smoothstep(.19,.685,wave));
+            }
+            direct*=cloudShade;
+            direct*=palette(float3(1.08,1,.91),float3(1.03,.978,.921),float3(.15,.284,.635));
+        }
     }
-    if(scene.x>0)direct+=lightSum(pos,n,v,albedo,metal,nv,f0,a2,k);
-    float3 ambSky=palette(float3(.385,.587,.767),float3(.469,.427,.694),float3(.152,.266,.49));
-    float3 bounce=palette(float3(.338,.264,.211),float3(.343,.192,.166),float3(.109,.115,.243));
+    if(scene.x>0)direct+=lightSum(pos,n,v,lambert,f0,a2,k,viewTerm,economy);
+    float3 ambSky=palette(float3(.385,.587,.767),float3(.404,.496,.617),float3(.152,.266,.49));
+    float3 bounce=palette(float3(.338,.264,.211),float3(.311,.242,.166),float3(.109,.115,.243));
     float3 ambient=lerp(bounce,ambSky,saturate(.53+.52*n.y));
     [branch] if(transport.x>.5)ambient=probeLighting(pos,n,ambient);
     float3 R=reflect(-v,n);
-    float3 envF=lerp(schlick(f0,nv),f0,rough*.79);
-    float3 env=specEnv(R,rough);
-    [branch] if(rayConfig.w>0)env=reflectedScene(pos,n,R,env,rough,metal,dist);
-    float3 indirect=((1.-envF)*(1.-metal)*albedo*ambient+env*envF*(1.-.73*rough))*ao;
+    // Approximate the rough-surface Fresnel limit. Reflections pointing
+    // below the geometric surface are occluded by that same surface.
+    float3 envF=lerp(schlick(f0,nv),f0,rough*(2.-rough));
+    float3 env=lerp(bounce,ambSky,saturate(.5+.5*R.y));
+    [branch] if(!economy)env=specEnv(R,rough);
+    [branch] if(!singleSlice&&rayConfig.w>0)env=reflectedScene(pos,n,R,env,rough,metal,dist);
+    float horizon=saturate(1.+dot(R,geom));
+    float3 indirect=((1.-envF)*(1.-metal)*albedo*ambient+env*envF*((1.-.73*rough)*horizon*horizon))*ao;
     float rim=pow(1.-nv,3.);
     float3 glow=emissive+edgeLight;
     if(mat==12){glow*=.8;indirect*=.91;}
     if(VALLEY){
-        indirect*=palette(float3(.492,.725,.89),float3(.69,.65,.92),float3(.52,.64,.948));
-        // Thin sky-colour contour on the character only, so grazing ground
-        // angles don't brighten the whole trail.
-        rim*=mat==13?1.21:(mat==18?.02:.368);
+        indirect*=palette(float3(.492,.725,.89),float3(.776,.83,.917),float3(.52,.64,.948));
+        rim*=mat==18?.02:.368;
     }
-    if(finish>0)rim*=.16;
+    // Imported stone, foliage and characters all share material tag 13.
+    // Only a character finish merits the extra stylised contour.
+    if(mat==13)rim*=finish>0?.22:0.;
     float3 color=film(direct*(1.-.72*contact)+indirect*(1.-contact)+.217*rim*accent+glow);
     color=lerp(color,float3(1,.89,.743),saturate(p.material.y)*.91);
     if(p.params.z>.5)color=lerp(color,float3(1,.719,.2),.207+rim*.79);
@@ -270,7 +353,7 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
         fog=1.-exp2(-max(0.,dist-rightRay.w)*(.0076+layer*.0064));
         float3 lum=dot(color,float3(.2126,.7152,.0722)).xxx;
         color=lerp(lum,color,1.09);
-        color=saturate((color-.424)*1.13+.418);
+        color=saturate((color-.424)*1.055+.426);
     }
     float3 finalColor=color;
     if(FRONTIER){
@@ -295,12 +378,48 @@ float4 shadeMaterial(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,i
     [branch] if(fogGrid.z>0)finalColor=fogLighting(finalColor,pos);
     return float4(finalColor,1);
 }
+)sh"
+R"sh(
 float4 pbrShade(Pixel p,float3 n,float3 v,float dist,float3 base,float3 q,int mat,float emission,float rough,bool alphaTest){
-    return shadeMaterial(p,n,v,dist,base,q,mat,emission,rough,alphaTest,false);
+    return shadeMaterial(p,n,v,dist,base,q,mat,emission,rough,alphaTest,false,false,false,1.);
 }
+// Same shading equations with the imported-material tag and non-virtual
+// sampling path fixed at compile time. Keep both alpha mask and solid PSOs.
+float4 fastImported(Pixel p,bool masked,bool plain){
+    // Reject cutout coverage before converting vertex colour or building
+    // the shading frame. The same fetch supplies the surviving albedo.
+    float3 imported=1.;
+    [branch] if(flags&1){
+        float4 texel=albedoTex.Sample(tile,p.uvPaint.xy*repeatUV);
+        if(masked)maskedEdge(texel.a,p.pos.xy);
+        imported=texel.rgb;
+    }
+    float3 v=EYE-p.world;
+    return shadeMaterial(p,normalize(p.norm),normalize(v),length(v),p.base.rgb,p.local,
+                         13,p.params.x,p.params.y,masked,false,true,plain,imported);
+}
+#ifdef FUYA_EARLY
+[earlydepthstencil]
+#endif
+float4 terrainSinglePS(Pixel p):SV_TARGET{
+    float3 v=EYE-p.world;
+    return shadeMaterial(p,normalize(p.norm),normalize(v),length(v),1.,0.,18,0.,.88,false,false,true,false,1.);
+}
+#ifdef FUYA_EARLY
+[earlydepthstencil]
+#endif
+float4 modelSolidPS(Pixel p):SV_TARGET{return fastImported(p,false,false);}
+float4 modelMaskPS(Pixel p):SV_TARGET{return fastImported(p,true,false);}
+// Static props with no authored skin / fabric finish need no procedural
+// microdetail or fibre lobes. The normal, ORM and transmission paths stay.
+#ifdef FUYA_EARLY
+[earlydepthstencil]
+#endif
+float4 propSolidPS(Pixel p):SV_TARGET{return fastImported(p,false,true);}
+float4 propMaskPS(Pixel p):SV_TARGET{return fastImported(p,true,true);}
 float4 graphPS(Pixel p):SV_TARGET{
     float3 v=EYE-p.world;
     return shadeMaterial(p,normalize(p.norm),normalize(v),length(v),p.base.rgb,p.local,
-                         (int)p.base.a,p.params.x,p.params.y,alphaCutoff>0,true);
+                         (int)p.base.a,p.params.x,p.params.y,alphaCutoff>0,true,false,false,1.);
 }
 )sh"

@@ -1,3 +1,4 @@
+#ifndef FUYA_HLSL_ONLY
 // This chain operates on the resolved, display-referred scene. Hardware MSAA
 // still precedes it. The 2D HUD is drawn by Direct2D only after this chain.
 struct FilmBuffer {
@@ -23,6 +24,10 @@ struct FilmFrame {
 
     void ensure(ID3D11Device* device,ID2D1DeviceContext* painter,ID3D11Texture2D* scene,
                 UINT w,UINT h,bool glow){
+        if(bitmap){
+            auto size=bitmap->GetPixelSize();
+            if(size.width!=w||size.height!=h)*this={};
+        }
         if(!bitmap){
             check(device->CreateShaderResourceView(scene,nullptr,&sourceView),"Bind post-process input");
             output.create(device,w,h);
@@ -40,7 +45,14 @@ struct FilmFrame {
     }
 };
 class FilmChain {
-    static constexpr auto hlsl=R"film(
+public:
+#endif
+#ifdef FUYA_HLSL_ONLY
+constexpr auto filmCode=
+#else
+    static constexpr auto hlsl=
+#endif
+R"film(
 cbuffer Film : register(b0){
     float2 stepUV;
     float gain,contrast;
@@ -54,7 +66,7 @@ Texture2D<float> linearZBuffer : register(t2);
 SamplerState linearEdge : register(s0);
 
 struct Screen {float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};
-Screen vertex(uint id:SV_VertexID){
+Screen filmVertex(uint id:SV_VertexID){
     Screen s;
     s.uv=float2(id==2?2:0,id==1?2:0);
     s.pos=float4(s.uv*float2(2,-2)+float2(-1,1),0,1);
@@ -70,8 +82,10 @@ float3 isolate(float3 c){
 float4 extract(Screen p):SV_TARGET{
     // Four bilinear samples cover each 4x4 footprint. Threshold before
     // averaging to retain small highlights without glowing dark outlines.
-    float2 a=stepUV,b=float2(a.x,-a.y);
-    float3 c=isolate(at(p.uv+a))+isolate(at(p.uv-a))+isolate(at(p.uv+b))+isolate(at(p.uv-b));
+    float3 c=isolate(frame.SampleLevel(linearEdge,p.uv,0,int2(1,1)).rgb)
+            +isolate(frame.SampleLevel(linearEdge,p.uv,0,int2(-1,-1)).rgb)
+            +isolate(frame.SampleLevel(linearEdge,p.uv,0,int2(1,-1)).rgb)
+            +isolate(frame.SampleLevel(linearEdge,p.uv,0,int2(-1,1)).rgb);
     return float4(c*.25,1);
 }
 float4 blur(float2 uv,float2 d){
@@ -124,7 +138,9 @@ float3 lens(float2 uv,float3 center){
     return sum/weight;
 }
 float4 grade(Screen p):SV_TARGET{
-    float3 c=at(p.uv);
+    // The grading target and its reconstructed input are the same size
+    // on both backends. Only neighbourhood taps require a linear sampler.
+    float3 c=frame.Load(int3(p.pos.xy,0)).rgb;
     [branch] if(aa>0)c=antialias(p.uv,c);
     [branch] if(aperture>0)c=lens(p.uv,c);
     [branch] if(bloom>0){
@@ -133,7 +149,8 @@ float4 grade(Screen p):SV_TARGET{
     }
     // Treat gain as photographic stops, guarding bright inputs through
     // a soft shoulder. Neutral settings preserve the original pixels.
-    c=c*gain/(1.+max(0.,gain-1.)*c);
+    [branch] if(gain>1.)c=c*gain/(1.+(gain-1.)*c);
+    else c*=gain;
     c=lerp(lum(c).xxx,c,saturation);
     c=(c-.46)*contrast+.46;
     float2 r=p.uv*2.-1.;
@@ -141,6 +158,8 @@ float4 grade(Screen p):SV_TARGET{
     return float4(saturate(c),1);
 }
 )film";
+#ifndef FUYA_HLSL_ONLY
+private:
     ComPtr<ID3D11VertexShader> vertex_;
     ComPtr<ID3D11PixelShader> bright_,horizontal_,vertical_,grade_;
     ComPtr<ID3D11SamplerState> sampler_;
@@ -148,6 +167,9 @@ float4 grade(Screen p):SV_TARGET{
     void setup(ID3D11Device* d){
         auto compile=[](const char* entry,const char* model){
             ComPtr<ID3DBlob> code,log;
+#ifdef FUYA_COMPILED_SCENE
+            if(bakedProgram(entry,model,false,code))return code;
+#endif
             auto hr=D3DCompile(hlsl,std::strlen(hlsl),"FuyaFilm",nullptr,nullptr,entry,model,
                 D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&log);
             if(FAILED(hr))throw std::runtime_error(log?(const char*)log->GetBufferPointer():"Post shader failed");
@@ -157,7 +179,7 @@ float4 grade(Screen p):SV_TARGET{
             auto bytes=compile(name,"ps_4_0");
             check(d->CreatePixelShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&shader),name);
         };
-        auto vs=compile("vertex","vs_4_0");
+        auto vs=compile("filmVertex","vs_4_0");
         check(d->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vertex_),"Film vertex shader");
         ps("extract",bright_);ps("horizontal",horizontal_);ps("vertical",vertical_);ps("grade",grade_);
         D3D11_SAMPLER_DESC edge{};
@@ -170,12 +192,15 @@ float4 grade(Screen p):SV_TARGET{
         check(d->CreateBuffer(&cb,nullptr,&params_),"Create film controls");
     }
 public:
-    UINT apply(ID3D11Device* d,ID3D11DeviceContext* dc,ID2D1DeviceContext* painter,
-               ID3D11Texture2D* scene,FilmFrame& out,UINT w,UINT h,const studio::PostFX& fx,
-               ID3D11ShaderResourceView* depth,float focus){
+    void prepare(ID3D11Device* d,ID2D1DeviceContext* painter,ID3D11Texture2D* scene,
+                 FilmFrame& out,UINT w,UINT h,bool glow){
         if(!params_)setup(d);
-        bool glow=fx.bloom>0;
         out.ensure(d,painter,scene,w,h,glow);
+    }
+    UINT record(ID3D11DeviceContext* dc,FilmFrame& out,UINT w,UINT h,const studio::PostFX& fx,
+               ID3D11ShaderResourceView* depth,float focus,ID3D11ShaderResourceView* reconstructed){
+        bool glow=fx.bloom>0;
+        auto* filmInput=reconstructed?reconstructed:out.sourceView.Get();
         dc->OMSetBlendState(nullptr,nullptr,0xffffffffu);
         dc->OMSetDepthStencilState(nullptr,0);
         dc->IASetInputLayout(nullptr);
@@ -200,14 +225,15 @@ public:
             dc->OMSetRenderTargets(0,nullptr,nullptr);
         };
         if(glow){
-            pass(bright_.Get(),out.bloom,out.sourceView.Get(),w/4,h/4);
+            pass(bright_.Get(),out.bloom,filmInput,w/4,h/4);
             pass(horizontal_.Get(),out.temp,out.bloom.view.Get(),w/4,h/4);
             pass(vertical_.Get(),out.bloom,out.temp.view.Get(),w/4,h/4);
         }
         dc->PSSetShaderResources(2,1,&depth);
-        pass(grade_.Get(),out.output,out.sourceView.Get(),w,h,glow?out.bloom.view.Get():nullptr);
+        pass(grade_.Get(),out.output,filmInput,w,h,glow?out.bloom.view.Get():nullptr);
         depth=nullptr;
         dc->PSSetShaderResources(2,1,&depth);
         return glow?4:1;
     }
 };
+#endif

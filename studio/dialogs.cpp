@@ -60,7 +60,7 @@ fs::path choose(HWND owner,bool project,const fs::path& start) {
     OPENFILENAMEW dlg{sizeof(OPENFILENAMEW)};
     dlg.hwndOwner=owner;
     dlg.lpstrFilter=project ? L"Fuya 项目 (*.fuya)\0*.fuya\0\0":
-        L"全部支持的资源\0*.png;*.wav;*.lua;*.obj;*.gltf;*.glb\0PNG 图片\0*.png\0WAV 声音\0*.wav\0Lua 脚本\0*.lua\0三维模型\0*.obj;*.gltf;*.glb\0\0";
+        L"全部支持的资源\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.wav;*.mp3;*.lua;*.obj;*.fbx;*.gltf;*.glb\0图片\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0声音\0*.wav;*.mp3\0Lua 脚本\0*.lua\0三维模型\0*.obj;*.fbx;*.gltf;*.glb\0\0";
     dlg.lpstrInitialDir=start.c_str();dlg.lpstrFile=name.data();dlg.nMaxFile=DWORD(name.size());
     dlg.lpstrTitle=project?L"打开 Fuya 项目":L"导入到当前项目";
     dlg.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
@@ -71,22 +71,23 @@ void reveal(HWND owner,const fs::path& dir) {
 }
 void help(HWND owner) {
     MessageBoxW(owner,
-        L"工作区    拖动标签停靠到蓝色区域，或拖到主窗口外。窗口菜单找回面板。\n"
-        L"Ctrl+K 搜索命令   /   Ctrl+Shift+L 恢复布局   /   工作区 → 双视图布局\n\n"
-        L"层级    拖到另一个对象下创建父子关系，拖回场景名解除。Ctrl+点击可多选移动。\n"
-        L"场景    W 移动，E 旋转，R 缩放，Q 平移，F 聚焦。滚轮缩放，中键平移。\n"
-        L"检查器    添加、删除和编辑组件。选择场景名可调整相机、重力与胜负跳转。\n"
-        L"冒险    WASD 移动，Shift 疾跑，右键或 QE 转镜头，J 攻击，K 闪避，F 篝火，空格跳跃。\n"
-        L"项目    可导入 PNG、WAV、Lua、OBJ 和自包含 glTF/GLB。双击模型在 3D 场景实例化。资源库可查引用。\n"
-        L"逻辑图    右键新建，拖动右侧端口连线，Alt+单击端口断开。双击编辑，试算可预览执行。\n"
-        L"插件    启用或停用扩展命令，只加载来源可信的插件。\n\n"
-        L"长风谷    地形按钮开启笔刷，导航预览可走面，在角色检查器配置状态机与行为树。\n"
-        L"云端回路    F5 运行，WASD 移动，空格跳跃。集齐水晶后进入传送门。\n"
-        L"裂核行动    F5 运行，向左下拉动蓝球发射。第二关再向下拉一些。\n"
-        L"F6 运行当前关    F8 碰撞调试    P 暂停    F10 单步    R 重试    Esc 停止\n"
-        L"控制台    查看脚本输出、警告与错误。性能面板可查看 GPU 耗时，冻结采样并导出 CSV。\n\n"
-        L"Ctrl+N 新建    Ctrl+O 打开    Ctrl+S 保存    Ctrl+Z / Y 撤销与重做    Ctrl+B 导出",
-        L"Fuya Engine   /   0.9   快速入门",MB_OK|MB_ICONINFORMATION);
+        L"项目\n"
+        L"Ctrl+N 新建空白 2D 项目    Ctrl+O 打开    Ctrl+S 保存    Ctrl+B 导出 EXE\n"
+        L"「项目」支持拖入文件和多选导入。「资源库」查看引用。\n"
+        L"选中文件按空格预览，左右键切换。按住 Ctrl 或 Shift 多选，点击「批量」整理或替换。\n\n"
+        L"场景编辑\n"
+        L"W 移动    E 旋转    R 缩放    Q 平移视图    F 聚焦    Ctrl+D 复制    Ctrl+Z 撤销\n"
+        L"滚轮缩放，中键平移。3D 视图右键环绕。选择层级树顶部的场景名可编辑环境与相机。\n"
+        L"在 2D 层级树中拖动对象设置父级，拖到场景名解除父级。Ctrl+单击多选。\n\n"
+        L"运行与调试\n"
+        L"F5 从入口运行或停止    F6 运行当前场景    P 暂停或继续    F10 单步    R 重新运行    Esc 停止\n"
+        L"F8 切换调试显示。「控制台」查看日志，「性能」记录帧耗时并导出 CSV。\n"
+        L"冒险示例用 WASD 移动，右键转向，空格跳跃，Shift 疾跑，J 攻击，K 闪避，F 交互。\n"
+        L"弹射示例向左下拖动蓝球，松手发射。空格回收。\n\n"
+        L"工作区\n"
+        L"Ctrl+K 搜索命令或面板。拖动标签调整停靠位置，在「窗口」找回面板。\n"
+        L"「工作区」可切换或保存布局。Ctrl+Shift+L 恢复默认布局。",
+        L"Fuya Engine · 操作指南",MB_OK|MB_ICONINFORMATION);
 }
 
 struct ScriptWindow {
@@ -176,8 +177,22 @@ struct ScriptWindow {
             SendMessageW(elem,WM_SETFONT,WPARAM(font),1);
             return elem;
         };
-        reference=control(L"STATIC",L"update(self, dt)   ·   on_collision(self, other)\r\nkey('action')   time   score   add_score(n)   play('hit.wav')",8,0);
-        hint=control(L"STATIC",L"Ctrl + S 保存并应用。错误会显示在这里。",9,0);
+        bool spatial=false,flat=false;
+        auto linked=[&](const auto& objects){
+            return std::any_of(objects.begin(),objects.end(),[&](const auto& obj){
+                return usesComponentAsset(obj.behaviors,key);
+            });
+        };
+        flat=linked(app->s.project.prefabs);
+        for(auto* scene:app->s.orderedScenes()){
+            spatial|=linked(scene->space.objects)||linked(scene->space.prototypes);
+            flat|=linked(scene->entities);
+        }
+        reference=control(L"STATIC",spatial&&!flat?
+            L"update(self, dt)   ·   param('speed', 50)   ·   key('left')\r\nlocal obj = get3d(self.id)    ·    set3d(self.id, obj)":
+            flat?L"update(self, dt)   ·   param('speed', 50)   ·   key('left')\r\ntime   score   add_score(n)   play('hit.wav')":
+            L"update(self, dt)   ·   on_collision(self, other)\r\nkey('action')   time   score   add_score(n)   play('hit.wav')",8,0);
+        hint=control(L"STATIC",L"就绪",9,0);
         saveButton=control(L"BUTTON",L"保存并应用  Ctrl+S",11,BS_DEFPUSHBUTTON);
         closeButton=control(L"BUTTON",L"关闭",12,BS_PUSHBUTTON);
         area=control(L"EDIT",L"",10,ES_MULTILINE|ES_AUTOHSCROLL|ES_AUTOVSCROLL|ES_WANTRETURN|WS_VSCROLL|WS_HSCROLL|WS_BORDER);

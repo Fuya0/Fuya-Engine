@@ -12,13 +12,117 @@ struct DxBridge {
         ComPtr<ID3D11Texture2D> back;
         ComPtr<ID2D1Bitmap1> target;
         ComPtr<ID3D11RenderTargetView> overlay;
-        ComPtr<ID3D12CommandAllocator> allocator;
+    };
+    // The presentation buffers are owned by DXGI. Uploads, command allocators
+    // and shader-visible descriptors belong to submissions, never to a buffer index.
+    // An outstanding frame retains everything referenced by its command lists.
+    struct Slot {
         UINT64 pending{};
+        ComPtr<ID3D12CommandAllocator> allocator,computeAllocator;
+        std::array<ComPtr<ID3D12GraphicsCommandList>,4> lists;
+        ComPtr<ID3D12DescriptorHeap> tables,scratch;
+        ComPtr<ID3D12Resource> upload;
+        BYTE* cpu{};
+        UINT usedBytes{},descriptors{};
+        std::vector<ComPtr<IUnknown>> retained;
+        std::vector<std::shared_ptr<void>> owners;
 #ifdef FUYA_RAY_SHADERS
         std::vector<NativeRays::Slot> probes;
         UINT used{};
 #endif
+        static constexpr UINT staging=1024*1024,entries=8192;
+        void open(ID3D12Device* device){
+            retained.clear();owners.clear();usedBytes=descriptors=0;
+#ifdef FUYA_RAY_SHADERS
+            used=0;
+#endif
+            if(!allocator)check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(&allocator)),"Create frame allocator");
+            else check(allocator->Reset(),"Reuse frame allocator");
+            if(computeAllocator)check(computeAllocator->Reset(),"Reuse async allocator");
+        }
+        void resources(ID3D12Device* device){
+            if(!tables){
+                D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,entries,
+                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+                check(device->CreateDescriptorHeap(&h,IID_PPV_ARGS(&tables)),"Frame descriptors");
+            }
+            if(!upload){
+                upload=DxBridge::buffer(device,staging,true);
+                D3D12_RANGE noRead{};
+                check(upload->Map(0,&noRead,reinterpret_cast<void**>(&cpu)),"Map frame upload");
+            }
+        }
+        UINT write(const void* data,size_t size,UINT alignment=256){
+            UINT start=(usedBytes+alignment-1u)&~(alignment-1u);
+            if(start>staging||size>staging-start)throw GraphicsError("Frame upload budget",E_OUTOFMEMORY);
+            std::memcpy(cpu+start,data,size);
+            usedBytes=start+UINT(size);
+            return start;
+        }
+        ID3D12GraphicsCommandList* record(ID3D12Device* d,UINT i){
+            const auto type=i==1?D3D12_COMMAND_LIST_TYPE_COMPUTE:D3D12_COMMAND_LIST_TYPE_DIRECT;
+            if(i==1&&!computeAllocator)check(d->CreateCommandAllocator(type,IID_PPV_ARGS(&computeAllocator)),"Compute allocator");
+            auto* alloc=i==1?computeAllocator.Get():allocator.Get();
+            auto& list=lists[i];
+            if(!list)check(d->CreateCommandList(0,type,alloc,nullptr,IID_PPV_ARGS(&list)),"Native commands");
+            else check(list->Reset(alloc,nullptr),"Begin native list");
+            return list.Get();
+        }
     };
+    static ComPtr<ID3D12Resource> buffer(ID3D12Device* d,UINT64 bytes,bool upload=false,
+        D3D12_RESOURCE_FLAGS flags=D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATES initial=D3D12_RESOURCE_STATE_COMMON){
+        D3D12_HEAP_PROPERTIES heap{};heap.Type=upload?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=bytes;
+        desc.Height=desc.SampleDesc.Count=1;desc.DepthOrArraySize=desc.MipLevels=1;
+        desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=flags;
+        ComPtr<ID3D12Resource> result;
+        check(d->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+            upload?D3D12_RESOURCE_STATE_GENERIC_READ:initial,nullptr,
+            IID_PPV_ARGS(&result)),"Native buffer");
+        return result;
+    }
+    ComPtr<ID3D12CommandQueue> asyncQueue;
+    ComPtr<ID3D12Fence> asyncFence;
+    UINT64 asyncSerial{};
+    ComPtr<ID3D11On12Device2> sharing;
+    std::array<Slot,3> pool;
+    Slot* slot{};
+    unsigned cursor{};
+    FramePacing pacing{};
+    FrameAdmission admission;
+    RenderLoad load;
+    std::chrono::steady_clock::time_point previous{};
+    unsigned fixedLimit{};
+    bool persistent{true},gpuBinding{true};
+    int uma{-1},dedicatedMiB{-1};
+    UINT rateTier{},rateTile{},rateMode{};
+    PipelineCache cache;
+    ComPtr<ID3D11Resource> display;
+    bool blocked{},forceAsync{},unified{};
+    bool separate(UINT instances) const {
+        // On small batches queue transitions can cost more than the cull itself.
+        return asyncQueue&&(forceAsync||instances>=load.asyncThreshold(unified));
+    }
+    void submit(ID3D12GraphicsCommandList* list,bool async=false){
+        ID3D12CommandList* packet[]{list};
+        (async?asyncQueue.Get():queue.Get())->ExecuteCommandLists(1,packet);
+    }
+    // Only the consuming graphics work waits on the async queue. The two
+    // monotonic fences have single producers, even after resizes and reloads.
+    void dispatch(ID3D12GraphicsCommandList* computeList,ID3D12GraphicsCommandList* independent){
+        check(queue->Signal(fence.Get(),++sequence),"Publish depth");
+        check(asyncQueue->Wait(fence.Get(),sequence),"Read submitted depth");
+        ++asyncSerial;
+        submit(computeList,true);
+        check(asyncQueue->Signal(asyncFence.Get(),asyncSerial),"Publish compute");
+        submit(independent);
+        check(queue->Wait(asyncFence.Get(),asyncSerial),"Consume compute");
+        ++pacing.asyncDispatches;
+    }
+
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Fence> fence;
@@ -52,7 +156,10 @@ struct DxBridge {
             D3D12_FEATURE_DATA_D3D12_OPTIONS5 caps{};
             bool ray=SUCCEEDED(candidate->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,&caps,sizeof(caps)))&&
                      caps.RaytracingTier>=D3D12_RAYTRACING_TIER_1_0;
-            if(!device||ray)device=candidate;
+            if(!device||ray){
+                device=candidate;
+                dedicatedMiB=static_cast<int>(desc.DedicatedVideoMemory>>20);
+            }
             if(ray){supported=true;break;}
         }
         check(device?S_OK:DXGI_ERROR_UNSUPPORTED,"Find D3D12 hardware");
@@ -67,6 +174,29 @@ struct DxBridge {
             legacy,dc,nullptr),"Create D3D11On12 device");
         check((*legacy)->QueryInterface(IID_PPV_ARGS(&bridge)),"Query D3D11On12");
         immediate=*dc;
+        D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+        if(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,&arch,sizeof(arch)))){
+            unified=arch.UMA!=0;uma=int(unified);
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS6 rates{};
+        if(SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6,&rates,sizeof(rates)))){
+            rateTier=UINT(rates.VariableShadingRateTier);
+            rateTile=rates.ShadingRateImageTileSize;
+        }
+        // Fixed-quality captures opt out by default. Auto is load-sensitive.
+        rateMode=setting(L"FUYA_VRS",L"auto")?3u:setting(L"FUYA_VRS",L"2")?2u:
+                 setting(L"FUYA_VRS",L"1")?1u:0u;
+        gpuBinding=!setting(L"FUYA_GPU_MATERIALS",L"0");
+        for(auto [arg,n]:{std::pair{L"1",1u},std::pair{L"2",2u},std::pair{L"3",3u}})
+            if(setting(L"FUYA_QUEUE_LIMIT",arg))fixedLimit=n;
+        persistent=!setting(L"FUYA_RESIDENT",L"0");
+        forceAsync=setting(L"FUYA_ASYNC",L"1");
+        blocked=setting(L"FUYA_NATIVE",L"0")||FAILED(bridge.As(&sharing));
+        if(!blocked&&!setting(L"FUYA_ASYNC",L"0")){
+            desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            if(FAILED(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&asyncQueue)))||
+               FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&asyncFence))))asyncQueue.Reset();
+        }
     }
     void wait(UINT64 value){
         if(!value)return;
@@ -81,15 +211,20 @@ struct DxBridge {
     void release(){
         if(!active)return;
 #ifdef FUYA_RAY_SHADERS
-        for(auto& pass:active->probes)if(pass.acquired){
+        for(auto& pass:slot->probes)if(pass.acquired){
             bridge->ReleaseWrappedResources(pass.wrapped.GetAddressOf(),1);
             pass.acquired=false;
         }
 #endif
+        if(display){
+            bridge->ReleaseWrappedResources(display.GetAddressOf(),1);
+            display.Reset();
+        }
         ID3D11Resource* r=active->back.Get();
         bridge->ReleaseWrappedResources(&r,1);
         immediate->Flush();
-        active->pending=++sequence;
+        slot->pending=++sequence;
+        pacing.psoHits=cache.hits;pacing.psoMisses=cache.misses;
         check(queue->Signal(fence.Get(),sequence),"Finish D3D12 frame");
         active=nullptr;
     }
@@ -101,8 +236,19 @@ struct DxBridge {
             frame.back.Reset();
         }
         immediate->Flush();
+        // Also cover exceptional exits after ExecuteCommandLists on the
+        // compute queue but before its normal dependency was published.
+        if(asyncQueue&&asyncSerial){
+            check(asyncQueue->Signal(asyncFence.Get(),++asyncSerial),"Drain compute submissions");
+            check(queue->Wait(asyncFence.Get(),asyncSerial),"Join compute at drain");
+        }
         check(queue->Signal(fence.Get(),++sequence),"Drain D3D12 queue");
         wait(sequence);
+        for(auto& s:pool){
+            s.owners.clear();s.retained.clear();s.pending=0;
+        }
+        previous={};
+        admission={};load={};
     }
     ~DxBridge(){
         if(immediate)try{drain();}catch(...){}
@@ -121,52 +267,77 @@ struct DxBridge {
             ComPtr<IDXGISurface> surface;
             check(frame.back.As(&surface),"Get D3D12 HUD surface");
             check(painter->CreateBitmapFromDxgiSurface(surface.Get(),&props,&frame.target),"Wrap D3D12 HUD");
-            if(!frame.allocator)check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                IID_PPV_ARGS(&frame.allocator)),"Create D3D12 allocator");
+
         }
     }
     void begin(ID2D1DeviceContext* painter){
+        using Clock=std::chrono::steady_clock;
+        auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+        const double priorWait=pacing.fenceMs;
+        pacing={};
+        pacing.uma=uma;pacing.dedicatedMiB=dedicatedMiB;pacing.vrsTier=rateTier;
+        const auto start=Clock::now();
+        auto completed=fence->GetCompletedValue();
+        if(completed==UINT64_MAX)throw GraphicsError("D3D12 device removed",DXGI_ERROR_DEVICE_REMOVED);
+        for(const auto& s:pool)if(s.pending>completed)++pacing.depth;
+        const double interval=previous==Clock::time_point{}?0:ms(previous,start);
+        previous=start;
+        pacing.limit=admission.update(interval,priorWait,pacing.depth,fixedLimit);
+        pacing.changes=admission.changes;
+        const auto gate=pool[admission.barrierIndex(cursor)].pending;
+        slot=&pool[cursor];cursor=(cursor+1)%UINT(pool.size());
+        // Every slot remains independently protected even when the limit
+        // changes between two submissions or after a partial frame.
+        const auto required=std::max(gate,slot->pending);
+        if(required>completed){
+            wait(required);
+            completed=fence->GetCompletedValue();
+            if(completed==UINT64_MAX||completed<required)
+                throw GraphicsError("D3D12 fence incomplete",DXGI_ERROR_DEVICE_REMOVED);
+        }
+        for(const auto& s:pool)if(s.pending>completed)++pacing.after;
+        const auto ready=Clock::now();
+        slot->open(device.Get());
+        const auto opened=Clock::now();
         auto& frame=frames[chain->GetCurrentBackBufferIndex()];
-        wait(frame.pending);
-        check(frame.allocator->Reset(),"Reset D3D12 frame");
-#ifdef FUYA_RAY_SHADERS
-        frame.used=0;
-#endif
         active=&frame;dxr=compute=reuse=false;
         ID3D11Resource* r=frame.back.Get();
         bridge->AcquireWrappedResources(&r,1);
         painter->SetTarget(frame.target.Get());
+        pacing.fenceMs=ms(start,ready);
+        pacing.allocatorMs=ms(ready,opened);
+        pacing.acquireMs=ms(opened,Clock::now());
     }
 #ifdef FUYA_RAY_SHADERS
     bool trace(ID3D11Device* legacy,ID3D11DeviceContext* deferred,const NativeRays::Vec& grid,
                const NativeRays::Vec& config,std::span<const NativeRays::Vec> packed){
-        if(rays.disabled||!active||active->used>=4||config.x<1||config.y<1||config.y>12||packed.empty())return false;
+        if(rays.disabled||!active||this->slot->used>=4||config.x<1||config.y<1||config.y>12||packed.empty())return false;
         try{
-            if(!rays.attempted)rays.init(device.Get(),supported&&!setting(L"FUYA_DXR",L"0"));
-            auto& f=*active;
+            if(!rays.attempted)rays.init(device.Get(),supported&&!setting(L"FUYA_DXR",L"0"),cache);
+            auto& f=*this->slot;
             if(f.used==f.probes.size())f.probes.emplace_back();
-            auto& slot=f.probes[f.used++];
-            slot.target(device.Get(),legacy,bridge.Get(),24*UINT(config.y));
+            auto& probe=f.probes[f.used++];
+            probe.target(device.Get(),legacy,bridge.Get(),24*UINT(config.y));
             // Exact scene bytes include all BVH bounds, relative vertices and
             // colours. A rebase or a changed probe lattice invalidates reuse.
-            bool same=slot.sameScene(packed);
-            if(same&&slot.sameRays(grid,config))reuse=true;
+            bool same=probe.sameScene(packed);
+            if(same&&probe.sameRays(grid,config))reuse=true;
             else{
                 if(!commands)check(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,f.allocator.Get(),nullptr,
                                     IID_PPV_ARGS(&commands)),"Create D3D12 command list");
                 else check(commands->Reset(f.allocator.Get(),nullptr),"Reset D3D12 command list");
-                rays.record(commands.Get(),slot,grid,config,packed,!same);
+                rays.record(commands.Get(),probe,grid,config,packed,!same);
                 check(commands->Close(),"Record D3D12 ray commands");
                 // Ordered after the frame timestamp and before the shared raster
                 // pass. The hit cache remains acquired through ExecuteCommandList.
                 immediate->Flush();
                 ID3D12CommandList* lists[]{commands.Get()};
                 queue->ExecuteCommandLists(1,lists);
-                slot.ready=true;slot.grid=grid;slot.config=config;
+                probe.ready=true;probe.grid=grid;probe.config=config;
             }
-            bridge->AcquireWrappedResources(slot.wrapped.GetAddressOf(),1);
-            slot.acquired=true;
-            deferred->PSSetShaderResources(18,1,slot.view.GetAddressOf());
+            bridge->AcquireWrappedResources(probe.wrapped.GetAddressOf(),1);
+            probe.acquired=true;
+            deferred->PSSetShaderResources(18,1,probe.view.GetAddressOf());
             dxr=rays.pipeline!=nullptr;compute=!dxr;
             return true;
         }catch(const GraphicsError& e){
@@ -179,7 +350,6 @@ struct DxBridge {
     }
 #endif
 };
-#ifdef FUYA_RAY_SHADERS
 // Bind only for the duration of the owning Canvas::spatial call. Multiple
 // windows may be driven by the same thread and own different queues.
 thread_local DxBridge* currentBridge{};
@@ -188,11 +358,12 @@ struct RayScope {
     explicit RayScope(DxBridge* owner){currentBridge=owner;}
     ~RayScope(){currentBridge=previous;}
 };
+#ifdef FUYA_RAY_SHADERS
 template<class Camera,class Scene>
 bool bindDxrHits(ID3D11Device* d,ID3D11DeviceContext* dc,const Camera& camera,const Scene& scene){
     return currentBridge&&currentBridge->trace(d,dc,camera.gridOrigin,camera.rayConfig,scene.packed);
 }
 #else
-struct RayScope{explicit RayScope(DxBridge*){}};
+
 template<class... T> bool bindDxrHits(const T&...){return false;}
 #endif

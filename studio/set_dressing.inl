@@ -65,6 +65,10 @@ bool App::moveSet(V3 delta,float yaw,float factor,bool ground){
         else next.pos.y=t.height(next.pos.x,next.pos.z)+.5f*next.size.y+delta.y;
         if(!prefab3d::goodPose(next))return false;
     }
+    for(size_t i=0;i<items.size();++i){
+        prefab3d::transformJoints(proposed[i],items[i]->pos,proposed[i].pos,yaw,factor);
+        if(!prefab3d::validJoints(proposed[i]))return false;
+    }
     s.mark();
     for(size_t i=0;i<items.size();++i)*items[i]=std::move(proposed[i]);
     return true;
@@ -143,7 +147,7 @@ bool App::scatterPath(int count,float spread,bool tangent,bool circle){
 
 void App::planWorld(){
     auto& m=s.project.space;auto& t=m.terrain;
-    const char* name="场景制作    /    WORLD LAYOUT###world_layout";
+    const char* name="场景制作###world_layout";
     if(s.running||!t.valid())openSet=false;
     bool visible=ui::IsPopupOpen(name);
     if(!visible&&!openSet)return;
@@ -174,16 +178,18 @@ void App::planWorld(){
     ui::BeginGroup();
     if(endless)ui::TextColored({.38f,.88f,.77f,1},"连续地貌   %.0f m",t.span/zoom);
     else ui::TextColored({.38f,.88f,.77f,1},"地貌总览    %.0f m     %.1fx",t.span,zoom);
-    ui::SameLine();if(ui::SmallButton(endless?"核心区":"全图")){zoom=1;cx=cz=0;}
-    ui::SameLine();if(ui::SmallButton(endless?"视口":"聚焦")){zoom=8;cx=orbit.target.x;cz=orbit.target.z;}
+    ui::SameLine();if(ui::SmallButton(endless?"查看核心区":"显示全图")){zoom=1;cx=cz=0;}
+    ui::SameLine();if(ui::SmallButton("定位视图")){zoom=8;cx=orbit.target.x;cz=orbit.target.z;}
     if(endless&&actor!=m.objects.end()){
-        ui::SameLine();if(ui::SmallButton("角色")){zoom=8;cx=actor->pos.x;cz=actor->pos.z;}
+        ui::SameLine();if(ui::SmallButton("定位玩家")){zoom=8;cx=actor->pos.x;cz=actor->pos.z;}
     }
-    ui::SameLine();ui::Checkbox("装饰",&showDecor);ui::SameLine();ui::Checkbox("分页",&showPageGrid);
+    ui::SameLine();ui::Checkbox("装饰",&showDecor);ui::SameLine();ui::Checkbox("页网格",&showPageGrid);
     ImVec2 corner=ui::GetCursorScreenPos(),end={corner.x+side,corner.y+side};
     auto* draw=ui::GetWindowDrawList();
     ui::InvisibleButton("##relief",{side,side},ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonMiddle);
     bool hover=ui::IsItemHovered();
+    if(!marquee&&!ui::IsMouseDragging(2))
+        ui::SetItemTooltip("%s",pathMode?"单击添加路点，中键平移，滚轮缩放":"拖动框选，Ctrl 加选，双击返回场景并定位。\n中键平移，滚轮缩放。");
     auto mousePos=io.MousePos;
     float mx=(mousePos.x-corner.x)/side-.5f,mz=.5f-(mousePos.y-corner.y)/side;
     if(hover&&io.MouseWheel){
@@ -319,7 +325,7 @@ void App::planWorld(){
     if(hover){
         auto* hit=m.find(closest);
         ui::TextColored({.62f,.89f,.96f,1},"X %.1f     Z %.1f     海拔 %.1f m      %s",wx,wz,t.height(wx,wz),hit?hit->name.c_str():"");
-    }else ui::TextDisabled("滚轮缩放   中键平移   拖动框选   Ctrl 加选   双击定位");
+    }else ui::Dummy({0,ui::GetTextLineHeight()});
     ui::EndGroup();ui::SameLine(0,16*scale);
     ui::BeginChild("##layout_inspector",{0,0});
     ui::TextColored({.37f,.84f,.98f,1},"场景对象   %zu / 1024      已选 %zu",m.objects.size(),group3D.size());
@@ -334,11 +340,11 @@ void App::planWorld(){
     }
     if(auto* active=m.find(object3D)){
         ui::Text("%s    #%d",active->name.c_str(),active->id);
-        if(endless&&ui::SmallButton("居中所选对象")){cx=active->pos.x;cz=active->pos.z;zoom=8;}
+        if(endless&&ui::SmallButton("定位所选对象")){cx=active->pos.x;cz=active->pos.z;zoom=8;}
     }
     if(ui::CollapsingHeader("选择与变换",ImGuiTreeNodeFlags_DefaultOpen)){
         ui::BeginDisabled(!object3D);
-        if(ui::Button("同类同名")){
+        if(ui::Button("加选同类同名")){
             auto* item=m.find(object3D);
             if(item)for(auto& o:m.objects)if(o.role==item->role&&o.name==item->name)group3D.insert(o.id);
         }
@@ -354,10 +360,11 @@ void App::planWorld(){
     }
     if(ui::CollapsingHeader("路径布景",ImGuiTreeNodeFlags_DefaultOpen)){
         ui::Checkbox("点击地图布点",&pathMode);ui::SameLine();
-        if(ui::Checkbox("环形",&ringMode))routeNodes.clear();
+        if(ui::Checkbox("环形路径",&ringMode))routeNodes.clear();
+        ui::SetItemTooltip("切换路径类型会清空当前路点");
         ui::TextDisabled("%s  /  %zu 点",ringMode?"先点圆心，再点边缘":"按顺序绘制折线",routeNodes.size());
-        if(ui::Button("退一点")&&!routeNodes.empty())routeNodes.pop_back();
-        ui::SameLine();if(ui::Button("清除路径"))routeNodes.clear();
+        if(ui::Button("移除末点")&&!routeNodes.empty())routeNodes.pop_back();
+        ui::SameLine();if(ui::Button("清空路径"))routeNodes.clear();
         ui::SliderInt("数量",&count,2,256);ui::DragFloat("随机偏移",&spread,.1f,0,100);
         ui::Checkbox("沿切线旋转",&tangent);
         auto* src=m.find(object3D);
@@ -375,7 +382,7 @@ void App::planWorld(){
     if(ui::CollapsingHeader("相机书签",ImGuiTreeNodeFlags_DefaultOpen)){
         ui::SetNextItemWidth(-103*scale);ui::InputTextWithHint("##view","机位名称",&label);
         ui::SameLine();ui::BeginDisabled(label.empty()||label.size()>128||label.find("##")!=std::string::npos||m.marks.size()>=24);
-        if(ui::Button("记录机位")&&storeView(label))label.clear();
+        if(ui::Button("保存机位")&&storeView(label))label.clear();
         ui::EndDisabled();
         int drop=-1;
         for(int i=0;i<int(m.marks.size());++i){
@@ -383,7 +390,7 @@ void App::planWorld(){
             if(ui::Selectable(m.marks[i].name.c_str(),false,ImGuiSelectableFlags_NoAutoClosePopups,{ui::GetContentRegionAvail().x-63*scale,0})){
                 recallView(i);openSet=false;
             }
-            ui::SameLine();if(ui::SmallButton("删除"))drop=i;
+            ui::SameLine();if(ui::SmallButton("删除机位"))drop=i;
             ui::PopID();
         }
         if(drop>=0){s.mark();m.marks.erase(m.marks.begin()+drop);}

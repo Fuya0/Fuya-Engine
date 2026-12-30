@@ -4,14 +4,168 @@
 #include <format>
 #include <cwctype>
 #include <utility>
+#include <fstream>
+#include <objbase.h>
 
 namespace studio {
 namespace {
 bool validName(std::wstring_view s) {
+    auto stem=std::wstring(s.substr(0,s.find(L'.')));
+    std::transform(stem.begin(),stem.end(),stem.begin(),[](wchar_t c){return wchar_t(std::towupper(c));});
+    if(stem==L"CON"||stem==L"PRN"||stem==L"AUX"||stem==L"NUL"||
+       (stem.size()==4&&(stem.starts_with(L"COM")||stem.starts_with(L"LPT"))&&std::iswdigit(stem[3])))return false;
     return !s.empty() && s.size()<=60 && s.find_first_of(L"<>:\"/\\|?*")==s.npos &&
            s.back()!=L'.' && s.back()!=L' ' && s.front()!=L'.' &&
            std::none_of(s.begin(),s.end(),[](wchar_t ch){return ch<32;});
 }
+}
+
+void App::chooseTemplate(Op op){
+    hub.kind=op;hub.guide=op==Op::New;hub.error.clear();
+    const std::wstring prefix=op==Op::Gallery?L"暮光石庭":op==Op::SummitGame?L"岩冠之境":op==Op::FrostGame?L"霜岭遗境":op==Op::WildsGame?L"曙光边境":op==Op::TidesGame?L"潮汐之境":op==Op::HorizonGame?L"苍岚远境":op==Op::FrontierGame?L"雾海行纪":op==Op::Dawn?L"逐光之誓":op==Op::Highlands?L"长风谷":op==Op::Ruins?L"风塔遗迹":op==Op::EmptyQuest?L"我的冒险":op==Op::NewSpace?L"我的3D游戏":op==Op::Island?L"云端回路":op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":op==Op::Reactor?L"裂核行动":L"星潮信使";
+    if(hub.editName)return;
+    std::error_code ec;int seq=1;
+    auto dir=fs::path(wide(hub.folder));
+    while(seq<10000&&fs::exists(dir/(prefix+std::to_wstring(seq)),ec))++seq;
+    hub.name=utf8(prefix+std::to_wstring(seq));
+}
+void App::showHub(Op kind){
+    if(s.running)return;
+    if(!s.document.empty())protect(true);
+    hub.visible=true;hub.error.clear();hub.filter.clear();
+    hub.folder=utf8(projects.wstring());hub.editName=false;
+    chooseTemplate(kind);
+    hub.recent.clear();hub.guided.clear();
+    std::ifstream file(workspace/"recent.txt",std::ios::binary);
+    for(std::string row;hub.recent.size()<16&&std::getline(file,row);){
+        if(row.empty()||row.size()>32768)continue;
+        const bool guided=row[0]=='+';
+        if(guided)row.erase(0,1);
+        fs::path path(wide(row));
+        if(guided)hub.guided.insert(path);
+        if(path.is_absolute()&&_wcsicmp(path.extension().c_str(),L".fuya")==0)hub.recent.push_back(std::move(path));
+    }
+    hub.rescues=recovery::list(workspace);
+    std::erase_if(hub.rescues,[&](auto& entry){return entry.document==s.document&&protection.owned&&recovery::owned(entry);});
+    clearPointer();
+}
+void App::rememberProject(){
+    if(s.document.empty())return;
+    std::error_code ec;
+    auto path=fs::absolute(s.document,ec).lexically_normal();
+    if(ec)return;
+    std::erase_if(hub.recent,[&](const auto& entry){return _wcsicmp(entry.c_str(),path.c_str())==0;});
+    hub.recent.insert(hub.recent.begin(),path);
+    if(hub.recent.size()>16)hub.recent.resize(16);
+    if(guideWanted)hub.guided.insert(path);else hub.guided.erase(path);
+    storeRecent();
+}
+void App::storeRecent(){
+    auto tmp=workspace/("recent-"+std::to_string(GetCurrentProcessId())+".tmp");
+    std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+    for(auto& item:hub.recent)out<<(hub.guided.contains(item)?"+":"")<<utf8(item.wstring())<<"\n";
+    out.close();
+    if(!out||!MoveFileExW(tmp.c_str(),(workspace/"recent.txt").c_str(),MOVEFILE_REPLACE_EXISTING))
+        log("最近项目列表未能保存",1);
+}
+void App::enterProject(bool guide){
+    componentOpen=logicVisible=false;logicUi.reset();
+    finishProtection(true);
+    protection={};protection.owner=s.document;
+    guideDone=guidePlayed=false;guideWanted=guide;guideFocus=guide?4:0;
+    guideButtons={};openPanel[Guide]=guide;
+    hub.visible=false;hub.error.clear();wantCommand=false;
+    playHere=false;assetIndex=-1;gameInput=false;
+    defaults();rememberProject();
+    if(!s.project.space.marks.empty()){recallView(0);select3D(0);}
+    revealPanel(SceneView);
+    if(!automated)SetWindowTextW(window,(wide(s.project.title)+L"  ·  Fuya Engine " FUYA_VERSION).c_str());
+}
+bool App::openProject(const fs::path& file){
+    if(s.running||file.empty())return false;
+    if(!canLeave())return false;
+    if(!s.open(file)){hub.error=utf8(s.message);return false;}
+    enterProject(!s.project.space.enabled&&hub.guided.contains(fs::absolute(file).lexically_normal()));
+    return true;
+}
+bool App::createProject(Op op,const fs::path& file,bool guide){
+    if(!validName(file.stem().wstring())){
+        hub.error="名称限 1–60 个字符，请避开 Windows 保留名和路径符号";return false;
+    }
+    std::error_code ec;
+    if(!file.is_absolute()||!fs::is_directory(file.parent_path().parent_path(),ec)){
+        hub.error="请选择已有的项目存放目录";return false;
+    }
+    if(fs::exists(file.parent_path(),ec)||ec){
+        hub.error="该项目文件夹已存在或无法访问，请换个名称";return false;
+    }
+    if(!canLeave())return false;
+    const bool ok=op==Op::Gallery?s.gallery(file):(op==Op::SummitGame||op==Op::FrostGame||op==Op::WildsGame||op==Op::TidesGame||op==Op::HorizonGame||op==Op::FrontierGame||op==Op::Dawn||op==Op::Highlands||op==Op::Ruins||op==Op::EmptyQuest)?s.ruins(file,op==Op::EmptyQuest,op==Op::Highlands,op==Op::Dawn,op==Op::FrontierGame,op==Op::HorizonGame,op==Op::TidesGame,op==Op::WildsGame,op==Op::FrostGame,op==Op::SummitGame):(op==Op::Island||op==Op::NewSpace)?s.skyway(file,op==Op::NewSpace,op==Op::NewSpace):op==Op::Reactor?s.demolition(file):op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic);
+    if(!ok){hub.error=utf8(s.message);return false;}
+    enterProject(guide&&op==Op::New);
+    return true;
+}
+bool App::restoreProject(size_t index){
+    if(index>=hub.rescues.size()||!canLeave())return false;
+    auto entry=hub.rescues[index];
+    if(!recovery::restore(entry,s,hub.error))return false;
+    enterProject(!s.project.space.enabled&&hub.guided.contains(entry.document));
+    // The recovered project is a separate saved copy. Never remove its source document.
+    if(!s.dirty&&s.document!=entry.document&&fs::exists(s.document))
+        recovery::discard(workspace,entry);
+    return true;
+}
+
+void App::finishProtection(bool clear){
+    auto& state=protection;
+    if(state.job.valid()){
+        std::string error;
+        try{error=state.job.get();}catch(const std::exception& ex){error=ex.what();}
+        state.trouble=!error.empty();
+        if(error.empty()){state.written=state.pending;state.owned=true;}
+        else if(!clear)s.say(L"自动备份失败  "+wide(error),true);
+        state.lastWrite=Clock::now();
+    }
+    if(clear){
+        if(state.owned&&!state.owner.empty()&&!recovery::discard(workspace,state.owner))
+            log("项目已保存或关闭，旧恢复记录未能清理",1);
+        state.owned=state.trouble=false;state.written=state.observed=0;
+    }
+}
+void App::protect(bool force){
+    using namespace std::chrono_literals;
+    if((automated&&!beginnerTest)||s.document.empty())return;
+    auto& state=protection;
+    if(state.job.valid()){
+        if(!force&&state.job.wait_for(0ms)!=std::future_status::ready)return;
+        finishProtection(false);
+    }
+    if(!s.dirty){if(state.owned)finishProtection(true);return;}
+    const auto now=Clock::now();
+    const auto rev=s.editRevision();
+    if(state.observed!=rev){
+        if(!state.observed||state.observed==state.written)state.lastWrite=now;
+        state.observed=rev;state.changed=now;
+    }
+    if(state.owned&&state.written==rev&&!force)return;
+    if(!force&&((now-state.changed<1500ms&&now-state.lastWrite<12s)||
+        (state.trouble&&now-state.lastWrite<15s)||drag||sculptStroke||keyDrag))return;
+    state.pending=rev;
+    try{
+        state.job=std::async(std::launch::async,[root=workspace,file=s.document,copy=s.project](){
+            std::string error;
+            HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            try{
+                if(!recovery::checkpoint(root,file,copy,error)&&error.empty())error="无法写入恢复目录";
+            }catch(const std::exception& ex){error=ex.what();}
+            if(SUCCEEDED(hr))CoUninitialize();
+            return error;
+        });
+        if(force)finishProtection(false);
+    }catch(const std::exception& ex){
+        state.trouble=true;state.lastWrite=now;
+        s.say(L"无法启动自动备份  "+wide(ex.what()),true);
+    }
 }
 
 void App::refresh() {
@@ -21,7 +175,7 @@ void App::refresh() {
 }
 bool App::canLeave() {
     if(!closeScript()) return false;
-    if(!s.dirty || automated) return true;
+    if(!s.dirty || automated)return true;
     int reply=MessageBoxW(window,L"是否先保存当前项目？",L"Fuya Engine",MB_YESNOCANCEL|MB_ICONQUESTION);
     return reply==IDNO || (reply==IDYES && s.save());
 }
@@ -39,7 +193,7 @@ void App::changeSwitch(int i) {
     if(s.running) return;
     auto e=s.selected();
     if(i<Stars&&!e) return;
-    s.mark();
+    s.mark("更改组件设置");
     if(i==Overlay) {if(!e->parent&&!std::any_of(s.project.entities.begin(),s.project.entities.end(),[e](auto& t){return t.parent==e->id;}))e->ui=!e->ui;return;}
     if(i==ResetScore) {e->resetRun=!e->resetRun;return;}
     if(i==Cinematic){s.project.industrial=false;s.project.cinematic=!s.project.cinematic;if(s.project.cinematic)s.project.stars=true;return;}
@@ -90,14 +244,14 @@ void App::edit(int i) {
     value=*entered;
     if(i==Name||i==Title||i==Text) {
         if((value.empty()&&i!=Text)||value.size()>(i==Text?320:60)) {s.say(L"名称限 1–60 字，文本限 320 字",true);return;}
-        s.mark();(i==Title?p.title:(i==Name?e->name:e->text))=utf8(value);return;
+        s.mark(i==Title?"更改游戏标题":i==Name?"重命名对象":"修改文本");(i==Title?p.title:(i==Name?e->name:e->text))=utf8(value);return;
     }
     if(i==Tint||i==Back) {
         if(value.starts_with(L'#')) value.erase(value.begin());
         if(value.size()!=6||!std::all_of(value.begin(),value.end(),[](auto ch){return iswxdigit(ch)!=0;})){
             s.say(L"请使用六位十六进制颜色，例如 #24D3BB",true);return;
         }
-        s.mark(); (i==Tint?e->color:p.background)=unsigned(std::stoul(value,nullptr,16));return;
+        s.mark(i==Tint?"修改对象颜色":"修改背景色"); (i==Tint?e->color:p.background)=unsigned(std::stoul(value,nullptr,16));return;
     }
     wchar_t* end{};
     const auto f=std::wcstof(value.c_str(),&end);
@@ -177,12 +331,9 @@ void App::play(bool restart) {
     stage.stop();
     if(s.running&&!restart){s.stop();revealPanel(SceneView);gameInput=false;}
     else if(validatePrograms()) {
-        particleLog={};contactLog={};sampleIndex=0;
+        particleLog={};contactLog={};sampleIndex=0;timelineHits.clear();
         s.play(playHere);
-        if(s.running){revealPanel(GameView);gameInput=true;}else revealPanel(Console);
-        if(s.running&&s.project.space.adventure)s.say(L"WASD 移动    右键 / QE 镜头    J / 左键 连击    K 闪避    F 交互    Shift 疾跑");
-        else if(s.running&&s.project.space.enabled)s.say(L"WASD 移动  ·  空格跳跃    P 暂停    Esc 停止");
-        if(s.running&&s.project.industrial)s.say(L"拖住蓝色能量球向左下方拉，松手发射    ·    空格回收    ·    P 暂停    ·    F8 物理调试");
+        if(s.running){guidePlayed=true;revealPanel(GameView);gameInput=true;}else revealPanel(Console);
     }
 }
 void App::go(Op op,int n) {
@@ -194,38 +345,32 @@ void App::go(Op op,int n) {
     if(s.running && op!=Op::Pause && op!=Op::Stop && op!=Op::Play && op!=Op::Export &&
        op!=Op::Folder && op!=Op::BuildFolder && op!=Op::Save && op!=Op::EditScript &&
        op!=Op::Help && op!=Op::Prev && op!=Op::Next && op!=Op::Music && op!=Op::Tab && op!=Op::PickAsset && op!=Op::Bind) {
-        s.say(L"停止试玩后可修改场景。双击 Lua 脚本可在试玩中热更新。",true);return;
+        s.say(L"按 Esc 停止运行后再编辑场景",true);return;
     }
     auto& p=s.project;auto e=s.selected();
     if(!s.running&&p.space.enabled&&object3D&&(op==Op::Duplicate||op==Op::Delete||op==Op::Up||
         op==Op::Down||op==Op::Center||(op==Op::Edit&&n==Name))){spaceOp(op);return;}
     if(op==Op::Select||op==Op::Create||op==Op::PlacePrefab)object3D=0;
     switch(op) {
-    case Op::SummitGame:case Op::FrostGame:case Op::WildsGame:case Op::TidesGame:case Op::HorizonGame:case Op::FrontierGame:case Op::Dawn:case Op::Highlands:case Op::Ruins:case Op::EmptyQuest:case Op::NewSpace:case Op::Island:case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
-        if(!canLeave()) break;
-        const std::wstring prefix=op==Op::SummitGame?L"岩冠之境":op==Op::FrostGame?L"霜岭遗境":op==Op::WildsGame?L"曙光边境":op==Op::TidesGame?L"潮汐之境":op==Op::HorizonGame?L"苍岚远境":op==Op::FrontierGame?L"雾海行纪":op==Op::Dawn?L"逐光之誓":op==Op::Highlands?L"长风谷":op==Op::Ruins?L"风塔遗迹":op==Op::EmptyQuest?L"我的冒险":op==Op::NewSpace?L"我的3D游戏":op==Op::Island?L"云端回路":op==Op::New?L"我的游戏":op==Op::Classic?L"星海拾光":op==Op::Reactor?L"裂核行动":L"星潮信使";
-        int seq=1;
-        while(fs::exists(projects/(prefix+std::to_wstring(seq)))) ++seq;
-        auto name=automated ? std::optional<std::wstring>{L"拾星"} : prompt(window,L"新建项目  ·  游戏名称",prefix+std::to_wstring(seq));
-        if(!name) break;
-        if(!validName(*name)) {s.say(L"请输入可用的 Windows 文件夹名，最多 60 个字符",true);break;}
-        const auto dir=projects/ *name;
-        auto file=dir/(*name+L".fuya");
-        if((op==Op::SummitGame||op==Op::FrostGame||op==Op::WildsGame||op==Op::TidesGame||op==Op::HorizonGame||op==Op::FrontierGame||op==Op::Dawn||op==Op::Highlands||op==Op::Ruins||op==Op::EmptyQuest)?s.ruins(file,op==Op::EmptyQuest,op==Op::Highlands,op==Op::Dawn,op==Op::FrontierGame,op==Op::HorizonGame,op==Op::TidesGame,op==Op::WildsGame,op==Op::FrostGame,op==Op::SummitGame):(op==Op::Island||op==Op::NewSpace)?s.skyway(file,op==Op::NewSpace):op==Op::Reactor?s.demolition(file):op==Op::Example?s.adventure(file):s.fresh(file,op==Op::Classic)) {
-            defaults();
-        }
+    case Op::Gallery:case Op::SummitGame:case Op::FrostGame:case Op::WildsGame:case Op::TidesGame:case Op::HorizonGame:case Op::FrontierGame:case Op::Dawn:case Op::Highlands:case Op::Ruins:case Op::EmptyQuest:case Op::NewSpace:case Op::Island:case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
+        if(automated&&!beginnerTest)createProject(op,projects/L"拾星"/L"拾星.fuya",false);
+        else showHub(op);
         break;
     }
     case Op::Open: {
         auto file=choose(window,true,projects);
-        if(!file.empty()&&canLeave()&&s.open(file)){
-            defaults();
-        }
+        if(!file.empty())openProject(file);
         break;
     }
-    case Op::Save:s.save();break;
+    case Op::Save:
+        if(s.save())finishProtection(true);
+        break;
     case Op::Export:
-        if(closeScript()&&validatePrograms()&&!s.build(home/L"FuyaPlayer.exe"))revealPanel(Console);
+        guideDone=false;
+        if(closeScript()&&validatePrograms()){
+            if(!s.build(home/L"FuyaPlayer.exe"))revealPanel(Console);
+            else{guideDone=true;finishProtection(true);}
+        }
         break;
     case Op::BuildFolder:if(!s.exported.empty())reveal(window,s.exported.parent_path());break;
     case Op::Folder:reveal(window,s.document.parent_path());break;
@@ -247,12 +392,12 @@ void App::go(Op op,int n) {
         if(op==Op::SceneRename){
             if(std::any_of(p.scenes.begin(),p.scenes.end(),[&](auto& a){return a.sceneName==value;}))
                 s.say(L"场景名称重复",true);
-            else if(p.sceneName!=value){s.mark();p.sceneName=value;}
+            else if(p.sceneName!=value){s.mark("重命名场景");p.sceneName=value;}
         } else if(s.addScene(value,op==Op::SceneCopy))sceneChanged();
         break;
     }
     case Op::Entry:
-        if(p.entry!=p.sceneId){s.mark();p.entry=p.sceneId;}
+        if(p.entry!=p.sceneId){s.mark("设为入口场景");p.entry=p.sceneId;}
         s.say(L"游戏将从「"+wide(p.sceneName)+L"」启动");break;
     case Op::SceneRemove:
         if(s.removeScene())sceneChanged();
@@ -275,7 +420,7 @@ void App::go(Op op,int n) {
         e->amount=values[n];e->period=2;e->keys.clear();
         if(e->motion==Motion::Keys) {
             e->keys={{0},{1}};
-            s.say(L"在时间轴上点选时间后，拖动画布上的对象即可记录关键帧。Ctrl+Z 可撤销。");
+            s.say(L"已启用关键帧动画");
         }
     }break;
     case Op::KeyValue:if(e&&e->motion==Motion::Keys) {
@@ -296,18 +441,26 @@ void App::go(Op op,int n) {
     case Op::Preview:preview=!preview;break;
     case Op::Rewind:stopPreview();break;
     case Op::Seek:scrub=true;seek(mouse.x);break;
-    case Op::Pause:if(s.running){s.paused=!s.paused;stage.stop();clearPointer();
-        s.say(s.paused?L"模拟暂停，按 F10 单步前进":L"模拟中    ·    P 暂停    ·    F8 调试    ·    F10 单步");}break;
+    case Op::Pause:if(s.running){
+        if(s.game.logicPaused())s.game.resumeLogic();
+        s.paused=!s.paused;stage.stop();clearPointer();
+        s.say(s.paused?L"已暂停运行":L"已继续运行");}break;
     case Op::Stop:if(s.running)play(false);break;
-    case Op::Undo:s.undo();sceneChanged();break;
-    case Op::Redo:s.undo(true);sceneChanged();break;
+    case Op::Undo:case Op::Redo:
+        if(!(op==Op::Undo?s.undoCount():s.redoCount()))break;
+        if(script&&!closeScript())break;
+        if(s.jumpHistory((op==Op::Undo?-1:1)*std::max(n,1))){
+            sceneChanged();guideDone=false;assetIndex=-1;library.lastAsset=-1;
+            if(loaded!=s.assetRevision)refresh();
+        }
+        break;
     case Op::Select:extras.clear();stopPreview();s.selection=n;feedback.clear();break;
     case Op::Delete:stopPreview();s.remove();break;
     case Op::Up:s.order(-1);break;
     case Op::Down:s.order(1);break;
     case Op::Duplicate:stopPreview();s.duplicate();break;
     case Op::Create:stopPreview();inspectorPage=0;s.create(Shape(n));break;
-    case Op::Visible:if(auto obj=p.find(n)){s.mark();obj->visible=!obj->visible;}break;
+    case Op::Visible:if(auto obj=p.find(n)){s.mark("切换对象可见性");obj->visible=!obj->visible;}break;
     case Op::Choose:if(e) {
         if(e->launcher){s.say(L"需先取消弹射器角色",true);break;}
         s.mark();e->shape=Shape((int(e->shape)+1)%(e->rigid==Rigid::Off?10:8));
@@ -321,24 +474,23 @@ void App::go(Op op,int n) {
     case Op::Grid:grid=!grid;break;
     case Op::Import:{
         auto file=choose(window,false,s.document.parent_path());
-        if(!file.empty() && s.addResource(file)) {
-            assetIndex=int(p.assets.size())-1;
-            assetScroll=std::max(0,assetIndex-5);
-        }
+        if(!file.empty()){revealPanel(Resources);importProjectFiles(*this,{file});}
         break;
     }
     case Op::PickAsset:case Op::Bind:if(n>=0&&n<int(p.assets.size())) {
         assetIndex=n;
         if(!s.running&&op==Op::Bind){
             if(p.space.enabled&&p.assets[n].kind==Kind::Mesh){asset3D=p.assets[n].name;spaceAdd(8);}
+            else if(p.space.enabled&&!p.space.adventure&&object3D&&p.assets[n].kind==Kind::Lua)
+                s.attachBehavior(object3D,p.assets[n].name);
             else s.bind(p.assets[n].name);
         }
         if(p.assets[n].kind==Kind::Audio) stage.play(p.assets[n].name);
     }break;
-    case Op::Unbind:if(e){s.mark();(n==0?e->image:n==1?e->sound:e->script).clear();}break;
+    case Op::Unbind:if(e){s.mark("解除资源绑定");(n==0?e->image:n==1?e->sound:e->script).clear();}break;
     case Op::Music:if(e&&!e->sound.empty())stage.play(e->sound);break;
     case Op::NewScript:
-        if(closeScript()&&s.newScript()) {
+        if(closeScript()&&(p.space.enabled&&!p.space.adventure&&object3D?s.newBehavior(object3D):s.newScript())) {
             assetIndex=int(p.assets.size())-1;assetScroll=std::max(0,assetIndex-5);openScript(assetIndex);
         }break;
     case Op::EditScript:{
@@ -374,9 +526,20 @@ void App::tick() {
     const auto& w=s.game.world();
     int oldScene=w.sceneId,shots=w.shots,blasts=w.detonations;
     if(s.step(event)) {
+        const auto history=s.game.history();
+        if(history.available){
+            std::erase_if(timelineHits,[&](auto& mark){return mark.frame<history.first||mark.frame>=history.cursor;});
+            for(auto& hit:s.game.physicsEvents())if(hit.began&&timelineHits.size()<4096)
+                timelineHits.push_back({history.cursor,hit});
+        }
+        if(s.game.logicPaused()){
+            showLogicBreak();stage.stop();clearPointer();
+            const auto& t=s.game.world().logicTrace;
+            log(std::format("断点    #{} / {} / 节点 {}",t.owner,t.function.empty()?"主图":t.function,t.node));
+        }
         auto profile=s.game.profile();current.script+=profile.scriptMs;current.physics+=profile.physicsMs;current.calls+=int(profile.luaCalls);
         const auto& next=s.game.world();
-        if(oldScene!=next.sceneId){if(auto sc=s.project.scene(next.sceneId))log("进入场景    "+sc->sceneName);clearPointer();}
+        if(oldScene!=next.sceneId){timelineHits.clear();if(auto sc=s.project.scene(next.sceneId))log("进入场景    "+sc->sceneName);clearPointer();}
         else if(next.detonations>blasts)log(std::format("物理    引爆 {} 个目标，当前 {} 个粒子",next.detonations-blasts,next.particles.size()));
         else if(next.shots>shots)log(std::format("弹射    第 {} 发已发射",next.shots));
         plot();

@@ -1,5 +1,7 @@
 #include "fuya/gltf.hpp"
 #include "fuya/project.hpp"
+#include "fuya/rigid.hpp"
+#include "fuya/dynamics.hpp"
 #include "fuya/prefab3d.hpp"
 
 #ifndef NOMINMAX
@@ -7,14 +9,22 @@
 #endif
 #include <windows.h>
 #include <wincodec.h>
+#include <wincrypt.h>
+#include <json.hpp>
 #include <wrl/client.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <cstring>
 
 #include <bit>
+#include <cstdint>
 #include <set>
 #include <map>
 #include <utility>
 
 namespace fuya::studio {
+std::string fbxToObj(std::string_view bytes);
 namespace {
 using Microsoft::WRL::ComPtr;
 using View = std::string_view;
@@ -22,7 +32,8 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 512 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4 * 4096 + 16;
-constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 14;
+constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 20;
+constexpr unsigned maxBehaviors = 16, maxBehaviorParams = 32, maxParamKey = 40, maxFunctions = 16;
 constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
@@ -94,7 +105,7 @@ Kind fileKind(const fs::path& name) {
     if (!_wcsicmp(ext.c_str(), L".wav")) return Kind::Audio;
     if (!_wcsicmp(ext.c_str(), L".lua")) return Kind::Lua;
     if (!_wcsicmp(ext.c_str(), L".obj") || !_wcsicmp(ext.c_str(), L".glb") || !_wcsicmp(ext.c_str(), L".gltf")) return Kind::Mesh;
-    throw std::runtime_error("资源支持 PNG、PCM WAV、OBJ、glTF/GLB 和 UTF-8 Lua");
+    throw std::runtime_error("资源支持 PNG、JPEG、BMP、TIFF、PCM WAV、MP3、OBJ、FBX、glTF/GLB 和 UTF-8 Lua");
 }
 
 fs::path location(const fs::path& path, const wchar_t* extension) {
@@ -139,6 +150,80 @@ std::string readFile(const fs::path& path, std::size_t limit) {
     return result;
 }
 
+// Resolve only explicit local dependencies at import time. Pack them into the
+// document so runtime loading never follows a URL or walks the file system.
+std::string localGltf(const fs::path& source, std::string bytes, size_t limit) {
+    using Json=nlohmann::json;
+    try {
+        auto doc=Json::parse(bytes,[](int depth,Json::parse_event_t,Json&){
+            require(depth<96,"glTF 层级过深");return true;
+        });
+        require(doc.is_object(),"无效的 glTF 文档");
+        bool changed=false;
+        size_t reserved=bytes.size();
+        for(auto key:{"buffers","images"}) {
+            if(!doc.contains(key)) continue;
+            const bool texture=std::string_view(key)=="images";
+            auto& entries=doc.at(key);
+            require(entries.is_array()&&entries.size()<=(texture?128u:256u),"glTF 外部依赖数量超限");
+            for(auto& e:entries){
+                if(!e.contains("uri"))continue;
+                const auto& uri=e.at("uri").get_ref<const std::string&>();
+                if(uri.starts_with("data:"))continue;
+                require(!uri.empty()&&uri.size()<=2048,"无效的 glTF 路径");
+                std::string decoded;
+                auto digit=[](char c)->int{
+                    if(c>='0'&&c<='9')return c-'0';
+                    if(c>='A'&&c<='F')return 10+c-'A';
+                    if(c>='a'&&c<='f')return 10+c-'a';
+                    throw std::runtime_error("glTF 路径转义无效");
+                };
+                for(size_t i=0;i<uri.size();++i){
+                    if(uri[i]!='%')decoded+=uri[i];
+                    else{
+                        require(i+2<uri.size(),"glTF 路径转义不完整");
+                        decoded+=char(digit(uri[i+1])*16+digit(uri[i+2]));i+=2;
+                    }
+                }
+                fs::path target=fs::absolute(source).parent_path();
+                std::string_view rest=decoded;
+                while(true){
+                    auto slash=rest.find_first_of("/\\");
+                    auto part=rest.substr(0,slash);
+                    require(!part.empty()&&part!="..","glTF 依赖须在模型所在目录内");
+                    if(part!=".")target/=leaf(part);
+                    if(slash==rest.npos)break;
+                    require(present(target,true),"缺少 glTF 目录 "+utf8(target));
+                    rest.remove_prefix(slash+1);
+                }
+                const auto ext=target.extension().wstring();
+                const bool png=!_wcsicmp(ext.c_str(),L".png");
+                const bool jpg=!_wcsicmp(ext.c_str(),L".jpg")||!_wcsicmp(ext.c_str(),L".jpeg");
+                require(texture?(png||jpg):!_wcsicmp(ext.c_str(),L".bin"),
+                        "glTF 仅可引用本地 BIN、PNG 或 JPEG 文件");
+                require(reserved<limit,"glTF 打包后超过资源容量");
+                const auto raw=readFile(target,limit-reserved);
+                require(!raw.empty(),"glTF 依赖为空 "+utf8(target));
+                if(!texture)require(raw.size()==e.at("byteLength").get<size_t>(),"glTF BIN 文件大小与声明不符");
+                std::string prefix=texture?(png?"data:image/png;base64,":"data:image/jpeg;base64,"):"data:application/octet-stream;base64,";
+                DWORD size=DWORD(4*((raw.size()+2)/3)+1);
+                require(size+prefix.size()<=limit-reserved+uri.size()+1,"glTF 打包后超过 32 MiB 或项目剩余容量");
+                std::string encoded(size,'\0');
+                require(CryptBinaryToStringA(reinterpret_cast<const BYTE*>(raw.data()),DWORD(raw.size()),
+                    CRYPT_STRING_BASE64|CRYPT_STRING_NOCRLF,encoded.data(),&size)!=0,"glTF 依赖编码失败");
+                encoded.resize(size);
+                reserved=reserved-uri.size()+prefix.size()+encoded.size();
+                e["uri"]=prefix+encoded;
+                changed=true;
+            }
+        }
+        if(changed)return doc.dump();
+        return bytes;
+    }catch(const Json::exception&){
+        throw std::runtime_error("glTF 文档或依赖描述无效");
+    }
+}
+
 // Stage on the destination volume, so a failed write or resource update never
 // truncates the user's document, a previous build, or the template executable.
 class Staged {
@@ -172,13 +257,190 @@ private:
     bool owned_{};
 };
 
+
+// A save in place is the only operation that migrates an older document.
+// Preserve the original manifest, never the new serialization. Assets are
+// additive and still resolve beside the original project after a restore.
+void retainManifest(const fs::path& document, unsigned revision, View original) {
+    auto directory=document.parent_path();
+    const auto label=L"project-v"+std::to_wstring(revision);
+    for(const auto* name:{L".codex",L"migrations",label.c_str()}){
+        directory/=name;
+        if(!present(directory,true)){
+            fs::create_directory(directory);
+            require(present(directory,true),"无法创建升级备份目录，请另存项目");
+        }
+    }
+    const auto target=directory/document.filename();
+    if(present(target)){
+        require(readFile(target,maxDocument)==original,"同名的旧版项目备份内容不同，请另存项目");
+        return;
+    }
+    Staged copy(target);
+    copy.write(original);
+    copy.commit(target,false);
+}
+
+struct ComScope {
+    HRESULT hr{CoInitializeEx(nullptr, COINIT_MULTITHREADED)};
+    ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
+};
+
+const GUID* imageContainer(const fs::path& file) {
+    const auto ext = file.extension().wstring();
+    if (!_wcsicmp(ext.c_str(), L".jpg") || !_wcsicmp(ext.c_str(), L".jpeg")) return &GUID_ContainerFormatJpeg;
+    if (!_wcsicmp(ext.c_str(), L".bmp")) return &GUID_ContainerFormatBmp;
+    if (!_wcsicmp(ext.c_str(), L".tif") || !_wcsicmp(ext.c_str(), L".tiff")) return &GUID_ContainerFormatTiff;
+    return nullptr;
+}
+
+// Convert once, at import. Never ask a decoder to reopen a path or fetch a URL.
+std::string encodePng(std::string& bytes, const GUID& container, std::size_t limit) {
+    ComScope com;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT count{}, w{}, h{};
+    if (container == GUID_ContainerFormatJpeg)
+        require(bytes.starts_with("\xff\xd8\xff"), "JPEG 文件头无效");
+    require(!bytes.empty() &&
+            SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->CreateStream(&stream)) &&
+            SUCCEEDED(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(bytes.data()), static_cast<DWORD>(bytes.size()))) &&
+            SUCCEEDED(factory->CreateDecoder(container, &GUID_VendorMicrosoft, &decoder)) &&
+            SUCCEEDED(decoder->Initialize(stream.Get(), WICDecodeMetadataCacheOnDemand)) &&
+            SUCCEEDED(decoder->GetFrameCount(&count)) && count &&
+            SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)),
+            "无法解码图片，请检查文件格式和扩展名");
+    require(count == 1, "请先将多页 TIFF 拆分为单页图片");
+    require(w && h && w <= 4096 && h <= 4096, "图片宽高必须在 1 至 4096 像素之间");
+
+    // Bake camera orientation before discarding metadata in the game texture.
+    ComPtr<IWICBitmapSource> bitmap;
+    require(SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppBGRA, frame.Get(), &bitmap)),
+            "无法转换图片色彩格式");
+    ComPtr<IWICMetadataQueryReader> metadata;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(&metadata))) {
+        PROPVARIANT orientation{};
+        const auto key = container == GUID_ContainerFormatJpeg ? L"/app1/ifd/{ushort=274}" : L"/ifd/{ushort=274}";
+        metadata->GetMetadataByName(key, &orientation);
+        const unsigned value = orientation.vt == VT_UI2 ? orientation.uiVal : 1;
+        PropVariantClear(&orientation);
+        if (value >= 2 && value <= 8) {
+            constexpr unsigned ops[]{0, 0, WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate180,
+                WICBitmapTransformFlipVertical, WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal,
+                WICBitmapTransformRotate90, WICBitmapTransformRotate90 | WICBitmapTransformFlipVertical,
+                WICBitmapTransformRotate270};
+            ComPtr<IWICBitmapFlipRotator> rotated;
+            require(SUCCEEDED(factory->CreateBitmapFlipRotator(&rotated)) &&
+                    SUCCEEDED(rotated->Initialize(bitmap.Get(), static_cast<WICBitmapTransformOptions>(ops[value]))) &&
+                    SUCCEEDED(rotated->GetSize(&w, &h)), "无法应用图片方向信息");
+            bitmap = rotated;
+        }
+    }
+    ComPtr<IStream> output;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> target;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    STATSTG stat{};
+    require(SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &output)) &&
+            SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, &GUID_VendorMicrosoft, &encoder)) &&
+            SUCCEEDED(encoder->Initialize(output.Get(), WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(encoder->CreateNewFrame(&target, nullptr)) && SUCCEEDED(target->Initialize(nullptr)) &&
+            SUCCEEDED(target->SetSize(w, h)) && SUCCEEDED(target->SetPixelFormat(&format)) &&
+            SUCCEEDED(target->WriteSource(bitmap.Get(), nullptr)) && SUCCEEDED(target->Commit()) &&
+            SUCCEEDED(encoder->Commit()) && SUCCEEDED(output->Stat(&stat, STATFLAG_NONAME)),
+            "无法生成 PNG 贴图");
+    require(stat.cbSize.QuadPart <= limit, "转换后的 PNG 超过单文件 32 MiB 或项目剩余容量");
+    std::string png(static_cast<std::size_t>(stat.cbSize.QuadPart), '\0');
+    ULONG got{};
+    require(SUCCEEDED(output->Seek({}, STREAM_SEEK_SET, nullptr)) &&
+            SUCCEEDED(output->Read(png.data(), static_cast<ULONG>(png.size()), &got)) && got == png.size(),
+            "无法读取转换后的 PNG");
+    return png;
+}
+
+std::string decodeMp3(View bytes, std::size_t limit) {
+    require(bytes.size() >= 4 && (bytes.starts_with("ID3") ||
+            (static_cast<unsigned char>(bytes[0]) == 0xff && (bytes[1] & 0xe6) == 0xe2)),
+            "MP3 文件头无效");
+    ComScope com;
+    struct MediaScope {
+        HRESULT hr{MFStartup(MF_VERSION, MFSTARTUP_LITE)};
+        ~MediaScope() { if (SUCCEEDED(hr)) MFShutdown(); }
+    } media;
+    require(SUCCEEDED(media.hr), "无法启动 Windows 媒体组件，请改用 PCM WAV");
+    ComPtr<IStream> stream;
+    ComPtr<IMFByteStream> input;
+    ComPtr<IMFAttributes> props;
+    ComPtr<IMFSourceReader> reader;
+    ComPtr<IMFMediaType> native, request, actual;
+    constexpr DWORD track = static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
+    GUID subtype{};
+    ULONG written{};
+    require(SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) &&
+            SUCCEEDED(stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), &written)) &&
+            written == bytes.size() && SUCCEEDED(stream->Seek({}, STREAM_SEEK_SET, nullptr)) &&
+            SUCCEEDED(MFCreateMFByteStreamOnStream(stream.Get(), &input)) && SUCCEEDED(input.As(&props)) &&
+            SUCCEEDED(props->SetString(MF_BYTESTREAM_CONTENT_TYPE, L"audio/mpeg")) &&
+            SUCCEEDED(MFCreateSourceReaderFromByteStream(input.Get(), nullptr, &reader)) &&
+            SUCCEEDED(reader->GetNativeMediaType(track, 0, &native)) &&
+            SUCCEEDED(native->GetGUID(MF_MT_SUBTYPE, &subtype)) && subtype == MFAudioFormat_MP3,
+            "无法识别 MP3 音频，请检查编码");
+    require(SUCCEEDED(MFCreateMediaType(&request)) &&
+            SUCCEEDED(request->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio)) &&
+            SUCCEEDED(request->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM)) &&
+            SUCCEEDED(request->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16)) &&
+            SUCCEEDED(reader->SetCurrentMediaType(track, nullptr, request.Get())) &&
+            SUCCEEDED(reader->GetCurrentMediaType(track, &actual)), "无法将 MP3 转为 16 位 PCM");
+    const unsigned channels = MFGetAttributeUINT32(actual.Get(), MF_MT_AUDIO_NUM_CHANNELS, 0);
+    const unsigned rate = MFGetAttributeUINT32(actual.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+    require((channels == 1 || channels == 2) && rate >= 8000 && rate <= 96000 &&
+            MFGetAttributeUINT32(actual.Get(), MF_MT_AUDIO_BITS_PER_SAMPLE, 0) == 16, "MP3 声道或采样率无效");
+    const unsigned align = channels * 2;
+    std::string wav(44, '\0');
+    unsigned empty{};
+    for (;;) {
+        ComPtr<IMFSample> sample;
+        DWORD flags{};
+        require(SUCCEEDED(reader->ReadSample(track, 0, nullptr, &flags, nullptr, &sample)) &&
+                !(flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)),
+                "MP3 解码失败或中途切换了音频格式");
+        if (sample) {
+            ComPtr<IMFMediaBuffer> buffer;
+            DWORD n{};
+            require(SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer)) &&
+                    SUCCEEDED(buffer->GetCurrentLength(&n)) && n && n % align == 0,
+                    "解码后的 PCM 帧不完整");
+            require(wav.size() + n <= limit, "解码后的 WAV 超过单文件 32 MiB 或项目剩余容量，请缩短音效");
+            const auto offset = wav.size();
+            wav.resize(offset + n);
+            BYTE* pcm{};
+            require(SUCCEEDED(buffer->Lock(&pcm, nullptr, nullptr)), "无法读取解码音频");
+            std::memcpy(wav.data() + offset, pcm, n);
+            buffer->Unlock();
+            empty = 0;
+        } else {
+            require(++empty <= 32, "音频流没有输出有效采样");
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+    }
+    require(wav.size() > 44, "MP3 未包含音频采样");
+    const auto size = static_cast<unsigned>(wav.size());
+    auto put = [&](unsigned at, unsigned value, unsigned n = 4) {
+        for (unsigned i = 0; i < n; ++i) wav[at + i] = static_cast<char>(value >> (8 * i));
+    };
+    wav.replace(0, 4, "RIFF"); put(4, size - 8); wav.replace(8, 8, "WAVEfmt ");
+    put(16, 16); put(20, 1, 2); put(22, channels, 2); put(24, rate); put(28, rate * align);
+    put(32, align, 2); put(34, 16, 2); wav.replace(36, 4, "data"); put(40, size - 44);
+    return wav;
+}
+
 void checkPng(const std::string& data, Asset* prepared, std::size_t* remaining) {
     require(data.size() >= 45 && data.starts_with(View("\x89PNG\r\n\x1a\n", 8)) &&
             data.ends_with(View("\0\0\0\0IEND\xae\x42\x60\x82", 12)), "PNG 文件头或结束块无效");
-    struct ComScope {
-        HRESULT hr{CoInitializeEx(nullptr, COINIT_MULTITHREADED)};
-        ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
-    } com;
+    ComScope com;
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
@@ -285,6 +547,22 @@ bool finiteValue(float value) {
     return std::isfinite(value) && std::abs(value) <= 1e6f;
 }
 
+bool validParamKey(View key) {
+    constexpr View letters = "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    return !key.empty() && key.size() <= maxParamKey && letters.find(key.front()) != View::npos &&
+           key.find_first_not_of("_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") == View::npos;
+}
+
+// Bound the decoded representation as well as the compact on-disk bytes.
+// Shared across scenes and prefabs; charge before allocating each container.
+struct ComponentBudget {
+    std::size_t components{65536}, nodes{65536}, parameters{262144}, functions{16384};
+    void take(std::size_t& left, std::size_t count) {
+        require(count <= left, "工程的组件、参数或逻辑节点总数超过限制");
+        left -= count;
+    }
+};
+
 void validate(const Project& p) {
     checkText(p.title);
     require(p.width > 0 && p.height > 0 && p.width <= 16384 && p.height <= 16384, "画布尺寸无效");
@@ -313,6 +591,48 @@ void validate(const Project& p) {
     require(scenes.contains(p.entry), "启动场景不存在");
     const auto checkLink = [&](int id) {
         require(!id || scenes.contains(id), "目标场景不存在 " + std::to_string(id));
+    };
+    ComponentBudget budget;
+    const auto checkComponents = [&](const auto& owner,int dimension) {
+        const auto& components = owner.behaviors;
+        if (components.empty()) return;
+        budget.take(budget.components, components.size());
+        std::string reason;
+        if (!validateComponents(components, reason, dimension)) throw std::runtime_error(owner.name + " • " + reason);
+        for (const auto& b : components) {
+            budget.take(budget.parameters, b.params.size());
+            budget.take(budget.functions, b.functions.size());
+            checkText(b.channel, 256);
+            if (b.kind == ComponentKind::Script) {
+                checkText(b.script, 1024);
+                const auto* script = resolve(b.script);
+                require(script && script->kind == Kind::Lua, owner.name + " 缺少 Lua 脚本 " + b.script);
+            }
+            for (const auto& parameter : b.params)
+                require(validParamKey(parameter.first), owner.name + " 组件参数名无效");
+            const auto checkGraph = [&](const LogicGraph& graph) {
+                budget.take(budget.nodes, graph.nodes.size());
+                for (const auto& node : graph.nodes) {
+                    checkText(node.text, 255);
+                    checkText(node.input, 255);
+                    if (node.op == LogicOp::Sound && !node.text.empty()) {
+                        const auto* clip = resolve(node.text);
+                        require(clip && clip->kind == Kind::Audio, owner.name + " 缺少节点音效 " + node.text);
+                    }
+                    if (node.op == LogicOp::SwitchScene) {
+                        require(node.value >= 0 && double(node.value) < INT_MAX &&
+                                std::trunc(node.value) == node.value, "切换场景节点的目标编号无效");
+                        checkLink(static_cast<int>(node.value));
+                    }
+                }
+            };
+            checkGraph(b.logic);
+            require(b.functions.size() <= maxFunctions, "每个逻辑组件最多 16 个子图");
+            for (const auto& fn : b.functions) {
+                checkText(fn.name, 255);
+                checkGraph(fn.graph);
+            }
+        }
     };
     const auto checkEntity = [&](const Entity& e) {
         require(e.color <= 0xffffff && e.shape >= Shape::Box && e.shape <= Shape::Button, "实体颜色或形状无效");
@@ -354,6 +674,7 @@ void validate(const Project& p) {
         reference(e.image, Kind::Image);
         reference(e.sound, Kind::Audio);
         reference(e.script, Kind::Lua);
+        checkComponents(e,2);
     };
     for (auto& e : p.prefabs) {
         require(!e.parent,"预制体不能引用场景中的父对象");
@@ -369,10 +690,14 @@ void validate(const Project& p) {
         int count=0,launchers=0;
         for(const auto& e:s.entities) {
             if(e.rigid!=Rigid::Off)++count;
+            if(!s.space.enabled&&(e.rigid!=Rigid::Off||screenSpace(e)))
+                for(const auto& c:e.behaviors)
+                    require(!c.enabled||c.kind!=ComponentKind::Body,"物理体只能挂在未启用旧刚体的场景实体上");
             if(e.launcher)++launchers;
         }
-        require(count<=256 && launchers<=1,"每个场景最多 256 个刚体、一个弹射器");
+        require(count<=int(rigid::maxBodies) && launchers<=1,"每个场景最多 256 个刚体、一个弹射器");
         std::string reason;
+        if(!physics::checkCapacity(s,reason))throw std::runtime_error(s.sceneName+" • "+reason);
         auto& story=s.story;
         require(story.nodes.size()<=64&&(!story.entry||story.find(story.entry)),"剧情入口无效或任务超过64个");
         require(!story.automaticCycle(),"剧情自动条件循环，请加入对话或选择节点");
@@ -395,7 +720,8 @@ void validate(const Project& p) {
         }
         const auto& m=s.space;const auto& c=m.camera;
         auto vectorOK=[](V3 v){return finiteValue(v.x)&&finiteValue(v.y)&&finiteValue(v.z);};
-        require(m.objects.size()<=1024&&m.theme>=0&&m.theme<=(m.frontier.enabled?3:2)&&vectorOK(m.sun)&&
+        require(!m.scripted || (m.enabled && !m.adventure), "脚本模式仅支持未启用冒险玩法的三维场景");
+        require(m.objects.size()<=physics::maxBodies&&m.theme>=0&&m.theme<=(m.frontier.enabled?3:2)&&vectorOK(m.sun)&&
             m.light>=0&&m.light<=6&&m.gravity>=1&&m.gravity<=120&&m.speed>=.1f&&m.speed<=50&&
             m.jump>=0&&m.jump<=50&&finiteValue(m.fall),"3D 场景参数无效");
         require(vectorOK(c.target)&&finiteValue(c.yaw)&&std::abs(c.pitch)<=89&&c.distance>=.5f&&
@@ -408,7 +734,12 @@ void validate(const Project& p) {
             }
         };
         const auto& t=m.terrain;
-        require((t.valid()&&m.enabled&&m.adventure)||(!t.n&&t.heights.empty()&&t.paint.empty()),"地形尺寸或图层错误");
+        require((t.valid()&&m.enabled&&(m.adventure||m.scripted))||(!t.n&&t.heights.empty()&&t.paint.empty()),"地形尺寸或图层错误");
+        require(t.mud.empty()||t.mud.size()==t.heights.size(),"泥地图层与地形尺寸不符");
+        require(!t.deformable||(m.scripted&&t.valid()&&!t.endless&&!m.paging),"可变形地表需要有限的自由 3D 场景");
+        require(t.softness>=0&&t.softness<=4&&t.maxRut>=.01f&&t.maxRut<=1&&
+                t.flow>=0&&t.flow<=2,"地面松软度、最大车辙深度或泥浆流速超出范围");
+        require(t.rut.empty()&&t.wet.empty(),"请先停止试驾再保存地表");
         require(t.span>=16&&t.span<=2048,"地形边长无效");
         for(float h:t.heights)require(h>=-120&&h<=120,"地形高度无效");
         require(t.foliage.empty()||(t.n&&t.foliage.size()==t.heights.size()&&
@@ -458,6 +789,9 @@ void validate(const Project& p) {
           objectIds.clear();
           for(auto& o:*list){
             checkText(o.prefab.label,96);
+            checkComponents(o,3);
+            if(m.adventure&&list==&m.objects&&!validateAdventureBody(o,reason))
+                throw std::runtime_error(o.name+" • "+reason);
             require(validDetail(o.detail),"模型细节参数无效");
             require(validMatcher(o.matching),"运动匹配参数无效");
             require(validId(o.id)&&objectIds.insert(o.id).second&&checkText(o.name)>0,"3D 对象标识无效或重复");
@@ -543,6 +877,7 @@ struct Writer {
 
 struct Reader {
     View rest;
+    ComponentBudget budget{};
     View take(std::size_t bytes) {
         require(bytes <= rest.size(), "项目数据截断");
         const auto s = rest.substr(0, bytes);
@@ -567,11 +902,117 @@ struct Reader {
     unsigned header(View magic) {
         require(take(magic.size()) == magic, "无法识别 Fuya 文件");
         const auto number = word();
-        require(number >= 1 && number <= version, "不支持此 Fuya 文件版本");
+        require(number!=0,"Fuya 文件版本号无效");
+        if(number>version)throw std::runtime_error("文件版本 v"+std::to_string(number)+
+            " 超过当前支持的 v"+std::to_string(version)+"，请使用更新的 Fuya Engine");
         return number;
     }
     void end() const { require(rest.empty(), "项目包含多余数据"); }
 };
+
+// v17 appends the optional input binding, debug flag and application point
+// to each node. Subgraphs use exactly the same record as the main graph.
+void writeLogic(Writer& out, const LogicGraph& graph) {
+    out.word(static_cast<unsigned>(graph.nodes.size()));
+    for (const auto& node : graph.nodes) {
+        out.word(node.id); out.word(static_cast<unsigned>(node.op));
+        out.real(node.x); out.real(node.y); out.real(node.value);
+        out.real(node.a); out.real(node.b); out.real(node.c);
+        out.blob(node.text); out.word(std::bit_cast<unsigned>(node.target));
+        out.word(node.next); out.word(node.other);
+        out.blob(node.input); out.word(node.breakpoint);
+        out.real(node.px); out.real(node.py); out.real(node.pz);
+    }
+}
+
+void readLogic(Reader& in, LogicGraph& graph, unsigned format) {
+    const auto nodes = in.count(maxGraphNodes);
+    in.budget.take(in.budget.nodes, nodes);
+    graph.nodes.resize(nodes);
+    const auto limit = format == 16 ? static_cast<unsigned>(LogicOp::SetValue) :
+                                     format <= 18 ? static_cast<unsigned>(LogicOp::PointImpulse) :
+                                     format == 19 ? static_cast<unsigned>(LogicOp::Winch) :
+                                     static_cast<unsigned>(LogicOp::Count) - 1;
+    for (auto& node : graph.nodes) {
+        node.id = in.integer(); node.op = static_cast<LogicOp>(in.count(limit));
+        node.x = in.real(); node.y = in.real(); node.value = in.real();
+        node.a = in.real(); node.b = in.real(); node.c = in.real();
+        node.text = in.blob(255); node.target = std::bit_cast<int>(in.word());
+        node.next = in.integer(); node.other = in.integer();
+        if (format >= 17) {
+            node.input = in.blob(255); node.breakpoint = in.flag();
+            node.px = in.real(); node.py = in.real(); node.pz = in.real();
+        }
+    }
+}
+
+// v16 uses the same component record for both world dimensions and all
+// prefabs. Its prefix preserves the v15 script and double-precision parameters.
+void writeComponents(Writer& out, const std::vector<Component>& components) {
+    out.word(static_cast<unsigned>(components.size()));
+    for (const auto& b : components) {
+        out.blob(b.script);
+        out.word(b.enabled);
+        out.word(static_cast<unsigned>(b.params.size()));
+        for (const auto& [key, value] : b.params) {
+            out.blob(key);
+            const auto bits = std::bit_cast<std::uint64_t>(value);
+            out.word(static_cast<unsigned>(bits));
+            out.word(static_cast<unsigned>(bits >> 32));
+        }
+        out.word(static_cast<unsigned>(b.kind));
+        out.blob(b.channel);
+        writeLogic(out, b.logic);
+        out.word(static_cast<unsigned>(b.functions.size()));
+        for (const auto& fn : b.functions) {
+            out.blob(fn.name);
+            writeLogic(out, fn.graph);
+        }
+        out.word(static_cast<unsigned>(b.hull.size()));
+        for(auto& v:b.hull){out.real(v.x);out.real(v.y);out.real(v.z);}
+        require(out.data.size() <= maxDocument, "项目文档超过 8 MiB");
+    }
+}
+
+void readComponents(Reader& in, std::vector<Component>& components, unsigned format) {
+    auto& budget = in.budget;
+    const auto count = in.count(maxBehaviors);
+    budget.take(budget.components, count);
+    components.resize(count);
+    for (auto& b : components) {
+        b.script = in.blob(1024);
+        b.enabled = in.flag();
+        const unsigned n = in.count(maxBehaviorParams);
+        budget.take(budget.parameters, n);
+        for (unsigned i = 0; i < n; ++i) {
+            std::string key(in.blob(maxParamKey));
+            std::uint64_t bits = in.word();
+            bits |= std::uint64_t(in.word()) << 32;
+            require(b.params.emplace(std::move(key), std::bit_cast<double>(bits)).second,
+                    "组件参数名重复");
+        }
+        if (format == 15) continue;
+        const auto kindLimit = format == 16 ? static_cast<unsigned>(ComponentKind::Label) :
+                               format == 17 ? static_cast<unsigned>(ComponentKind::Joint) :
+                                             static_cast<unsigned>(ComponentKind::Count) - 1;
+        b.kind = static_cast<ComponentKind>(in.count(kindLimit));
+        b.channel = in.blob(256);
+        readLogic(in, b.logic, format);
+        if (format >= 17) {
+            const auto functions = in.count(maxFunctions);
+            budget.take(budget.functions, functions);
+            b.functions.resize(functions);
+            for (auto& fn : b.functions) {
+                fn.name = in.blob(255);
+                readLogic(in, fn.graph, format);
+            }
+        }
+        if(format>=18){
+            b.hull.resize(in.count(24));
+            for(auto& v:b.hull){v.x=in.real();v.y=in.real();v.z=in.real();}
+        }
+    }
+}
 
 void writeEntities(Writer& out, const std::vector<Entity>& entities) {
     out.word(static_cast<unsigned>(entities.size()));
@@ -599,6 +1040,7 @@ void writeEntities(Writer& out, const std::vector<Entity>& entities) {
         out.word(static_cast<unsigned>(e.emitter));out.word(e.burst);out.real(e.rate);
         out.real(e.lifetime);out.real(e.spread);out.word(e.particleColor);
         out.word(e.parent);
+        writeComponents(out, e.behaviors);
         require(out.data.size() <= maxDocument, "项目文档超过 8 MiB");
     }
 }
@@ -639,7 +1081,11 @@ void writeScene(Writer& out, const Scene& s) {
     const auto& t=m.terrain;
     out.word(t.n);out.real(t.span);out.blob(t.grass);out.blob(t.rock);
     for(float h:t.heights)out.real(h);
-    if(t.n)out.blob(View(reinterpret_cast<const char*>(t.paint.data()),t.paint.size()));
+    if(t.n){
+        out.blob(View(reinterpret_cast<const char*>(t.paint.data()),t.paint.size()));
+        out.word(t.deformable);out.real(t.softness);out.real(t.maxRut);out.real(t.flow);
+        out.blob(t.mud.empty()?View{}:View(reinterpret_cast<const char*>(t.mud.data()),t.mud.size()));
+    }
     const auto& grid=m.frontier;
     out.word(grid.enabled);out.word(grid.seed);out.word(grid.density);out.word(grid.radius);out.blob(grid.canopy);out.word(grid.lake);
     const auto& fx=m.post;
@@ -672,6 +1118,10 @@ void writeScene(Writer& out, const Scene& s) {
         out.word(q.id);out.real(q.x);out.real(q.y);out.word(unsigned(q.trigger));out.word(q.count);
         out.blob(q.speaker);out.blob(q.text);out.word(unsigned(q.prize));out.word(q.next);out.word(q.alt);
     }
+    // Keep the v15 tail position for spatial objects and their prototypes.
+    out.word(m.scripted);
+    for (const auto* list : {&m.objects, &m.prototypes})
+        for (const auto& obj : *list) writeComponents(out, obj.behaviors);
 }
 
 std::string encode(const Project& p) {
@@ -728,6 +1178,7 @@ void readEntities(Reader& in, std::vector<Entity>& entities, unsigned limit, uns
             e.lifetime=in.real();e.spread=in.real();e.particleColor=in.word();
         }
         if(format>=4)e.parent=in.integer();
+        if(format>=16)readComponents(in,e.behaviors,format);
     }
 }
 
@@ -784,6 +1235,12 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
                 auto bytes=in.blob(t.heights.size());
                 require(bytes.size()==t.heights.size(),"地形图层长度不匹配");
                 t.paint.assign(bytes.begin(),bytes.end());
+                if(format>=20){
+                    t.deformable=in.flag();t.softness=in.real();t.maxRut=in.real();t.flow=in.real();
+                    auto soil=in.blob(t.heights.size());
+                    require(soil.empty()||soil.size()==t.heights.size(),"泥地数据长度错误");
+                    t.mud.assign(soil.begin(),soil.end());
+                }
             }
         }
     }
@@ -837,6 +1294,12 @@ void readScene(Reader& in, Scene& s, unsigned& left,unsigned format) {
             q.id=in.integer();q.x=in.real();q.y=in.real();q.trigger=Trigger(in.count(7));q.count=in.count(1000000);
             q.speaker=in.blob(64);q.text=in.blob(360);q.prize=Prize(in.count(5));q.next=in.integer();q.alt=in.integer();
         }
+    }
+    if (format >= 15) {
+        auto& m = s.space;
+        m.scripted = in.flag();
+        for (auto* list : {&m.objects, &m.prototypes})
+            for (auto& obj : *list) readComponents(in, obj.behaviors, format);
     }
     left -= static_cast<unsigned>(s.entities.size());
 }
@@ -957,10 +1420,19 @@ void prepareStreamAsset(Asset& asset, std::size_t& remaining) {
     checkAsset(asset,&asset,&remaining);
 }
 
+fs::path importedAssetName(const fs::path& source) {
+    auto name = source.filename();
+    if (imageContainer(name)) name.replace_extension(L".png");
+    else if (!_wcsicmp(name.extension().c_str(), L".mp3")) name.replace_extension(L".wav");
+    else if (!_wcsicmp(name.extension().c_str(), L".fbx")) name.replace_extension(L".obj");
+    return name;
+}
+
 bool importAsset(Project& p, const fs::path& source, std::string& error) {
     return attempt(error, [&] {
         require(p.assets.size() < maxFiles, "单个项目最多包含 4096 个资源");
-        const auto name = source.filename();
+        const auto name = importedAssetName(source);
+        safeLeaf(source.filename().wstring());
         safeLeaf(name.wstring());
         require(source.native().find(L'\0') == std::wstring::npos, "资源路径包含空字符");
         Asset asset{utf8(name), fileKind(name), {}};
@@ -972,7 +1444,14 @@ bool importAsset(Project& p, const fs::path& source, std::string& error) {
             require(a.data.size() <= left, "资源总量超过 512 MiB");
             left -= a.data.size();
         }
-        asset.data = readFile(source, std::min(left, limitFor(asset.kind)));
+        const auto limit = std::min(left, limitFor(asset.kind));
+        auto data = readFile(source, limitFor(asset.kind));
+        if (const auto* container = imageContainer(source)) asset.data = encodePng(data, *container, limit);
+        else if (!_wcsicmp(source.extension().c_str(), L".mp3")) asset.data = decodeMp3(data, limit);
+        else if (!_wcsicmp(source.extension().c_str(), L".fbx")) asset.data = fbxToObj(data);
+        else if (!_wcsicmp(source.extension().c_str(), L".gltf")) asset.data = localGltf(source,std::move(data),limit);
+        else asset.data = std::move(data);
+        require(asset.data.size() <= limit, "资源超过单文件限制或项目剩余容量");
         checkAsset(asset);
         p.assets.push_back(std::move(asset));
     });
@@ -985,7 +1464,8 @@ bool saveProject(const Project& p, const fs::path& document, std::string& error)
         const auto dir = path.parent_path() / L"assets";
         fs::create_directories(path.parent_path());
         const bool replace = present(path);
-        if (replace) decode(readFile(path, maxDocument)); // Protect unrelated or newer files.
+        const auto previous=replace?readFile(path,maxDocument):std::string{};
+        if(replace)decode(previous); // Reject unrelated, malformed and newer files before any writes.
         if (!p.assets.empty() && !present(dir, true))
             require(fs::create_directory(dir), "无法创建 assets 目录");
         std::vector<const Asset*> missing;
@@ -998,6 +1478,10 @@ bool saveProject(const Project& p, const fs::path& document, std::string& error)
 
         Staged next(path);
         next.write(manifest);
+        if(replace){
+            const auto revision=readLE(previous,4);
+            if(revision<version)retainManifest(path,revision,previous);
+        }
         // Assets are additive. Commit the document last, after all required files exist.
         for (const auto* a : missing) {
             const auto file = dir / leaf(a->name);
@@ -1005,6 +1489,8 @@ bool saveProject(const Project& p, const fs::path& document, std::string& error)
             asset.write(a->data);
             asset.commit(file, false);
         }
+        if(replace)require(readFile(path,maxDocument)==previous,
+                           "保存期间磁盘上的工程已发生变化，请重新载入或另存");
         next.commit(path, replace);
     });
 }

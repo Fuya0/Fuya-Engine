@@ -1,9 +1,50 @@
 #include "editor.hpp"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include <fstream>
 #include <stdexcept>
 
 namespace studio {
+void App::smokeGallery(const fs::path& dir){
+    fs::create_directories(dir);
+    const auto run=std::to_string(GetTickCount64());
+    const auto folder=dir/run;
+    fs::create_directories(folder);
+    const auto doc=folder/L"暮光石庭"/L"暮光石庭.fuya";
+    auto check=[&](bool ok,const char* action){
+        if(!ok)throw std::runtime_error(std::string(action)+" / "+utf8(s.message)+" / "+hub.error);
+    };
+    auto draw=[&](int count){for(int i=0;i<count;++i){current.frame=16.67f;artClock+=.01667f;paint();}};
+    check(createProject(Op::Gallery,doc,false),"Create castle");
+    check(openProject(doc)&&s.project.scenes.size()==1,"Reopen castle");
+    check(s.project.asset("wanderer.glb")&&s.project.asset("fort.glb"),"Imported models");
+    check(s.project.space.marks==s.project.scenes[0].space.marks,"Matched cameras");
+    setup=0;select3D(0);resetOrbit();check(recallView(0),"Camera");
+    revealPanel(Resources);draw(8);paint(dir/"editor.png");
+    previewProjectAsset(*this,0);draw(9);paint(dir/"preview.png");
+    check(ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopup),"Preview opened");
+    auto& io=ImGui::GetIO();io.AddKeyEvent(ImGuiKey_Escape,true);draw(2);
+    io.AddKeyEvent(ImGuiKey_Escape,false);draw(3);
+    check(!ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopup),"Preview closed");
+    go(Op::Play);draw(4);check(s.running,"Launch");
+    for(int i=0;i<88;++i){pad.up=true;tick();}
+    pad={};draw(5);paint(dir/"run.png");
+    check(s.game.world().space.find(1)&&s.game.world().space.find(1)->pos.z>1,"Hero moves");
+    go(Op::Stop);go(Op::Export);
+    check(!s.exported.empty()&&fs::is_regular_file(s.exported),"Export");
+    fs::create_directories(dir/"solo");
+    fs::copy_file(s.exported,dir/"solo"/"Court.exe",fs::copy_options::overwrite_existing);
+    std::ofstream(dir/"run.txt")<<run;
+    auto png=home/"assets"/"gallery"/"ground.png";
+    auto jpg=folder/"material.jpeg";
+    std::ofstream(jpg,std::ios::binary)<<"invalid";
+    auto extra=folder/L"院墙.png";
+    fs::copy_file(png,extra);
+    const auto original=s.project.assets.size();
+    importProjectFiles(*this,{extra,jpg});draw(6);paint(dir/"report.png");
+    check(s.project.assets.size()==original+1&&library.imports.size()==2,"Partial import report");
+}
+
 void App::smoke3D(const fs::path& dir){
     auto test=[&](bool ok,const char* action){if(!ok)throw std::runtime_error(std::string(action)+" / "+utf8(s.message));};
     auto frame=[&](int n){for(int i=0;i<n;++i){current.frame=16.67f;artClock+=.01667f;paint();}};
@@ -325,6 +366,32 @@ void App::smokeHighlands(const fs::path& dir){
     defaults();setup=0;selectedLayout=0;messages.clear();select3D(0);resetOrbit();draw(4);
     check(s.project.space.temporal&&s.project.space.virtualGeometry&&s.project.space.virtualTextures,"v14 fields");
     revealPanel(Properties);check(recallView(0),"summit bookmark");draw(18);paint(dir/"world20.png");
+    setup=1;draw(5);
+    check(gameVisible&&sceneArea.w>190&&gameArea.w>190,"3D dual view");
+    paint(dir/"split-3d.png");
+    setup=0;draw(5);revealPanel(Properties);
+    // Switching from the catalog must reveal the correct tile even if a filter was active.
+    library.folder=1;library.filter="not-a-match";
+    showProjectAsset(*this,0);draw(4);
+    check(library.folder==0&&library.filter==s.project.assets.front().name&&library.index==0,"catalog to Project selection");
+    library.filter.clear();draw(3);
+    auto* projectPanel=ImGui::FindWindowByName(panels[Resources]);
+    check(projectPanel&&projectPanel->DockTabIsVisible,"project tab active");
+    auto& input=ImGui::GetIO();
+    // Batch and import-history actions change the position of the recipe button.
+    // Confirm the actual hovered control before clicking it.
+    const auto tileId=ImHashStr("制作贴图",0,projectPanel->ID);
+    for(float x=150;x<410;x+=28){
+        input.AddMousePosEvent(projectPanel->InnerRect.Min.x+x,projectPanel->InnerRect.Min.y+23);draw(2);
+        if(ImGui::GetCurrentContext()->HoveredId==tileId)break;
+    }
+    check(ImGui::GetCurrentContext()->HoveredId==tileId,"Locate texture action in project toolbar");
+    input.AddMouseButtonEvent(0,true);draw(1);input.AddMouseButtonEvent(0,false);draw(6);
+    bool recipe=false;
+    for(auto* win:ImGui::GetCurrentContext()->Windows)
+        if(win->WasActive&&std::string_view(win->Name).find("##recipe")!=std::string_view::npos)recipe=true;
+    check(recipe,"Project texture action opens recipe tab");
+    paint(dir/"tile-editor.png");revealPanel(Resources);draw(4);
     check(recallView(1),"portrait");draw(14);paint(dir/"portrait20.png");
     check(recallView(3),"granite");draw(22);paint(dir/"detail20.png");
     recallView(0);go(Op::PlayHere);draw(6);pad={};pad.interact=true;tick();pad={};tick();

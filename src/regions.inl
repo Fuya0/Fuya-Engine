@@ -115,13 +115,15 @@ struct Region {
     unsigned added{},removed{};
 };
 using Sizes=std::map<std::string,std::size_t>;
-Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Sizes& have,const TerrainView& oldPages={},V3 offset={}){
+Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Sizes& have,const TerrainView& oldPages={},V3 offset={},std::size_t left=StreamBudget{}.decodedBytes,std::stop_token stop={}){
+    if(stop.stop_requested())return {};
     Region next;next.x=x;next.z=z;next.offset=offset;
     next.pages=makeLand(atlas,x,z,oldPages,false,offset);
     const int r=atlas.settings.radius;
     auto draw=std::make_shared<Props>();
     for(int j=std::max(-atlas.edge,z-r);j<=std::min(atlas.edge-1,z+r);++j)
     for(int i=std::max(-atlas.edge,x-r);i<=std::min(atlas.edge-1,x+r);++i){
+        if(stop.stop_requested())return {};
         Cell k{i,j};
         auto& page=next.cells[k];
         if(auto it=previous.find(k);it!=previous.end())page=it->second;
@@ -146,12 +148,14 @@ Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Si
     }
     next.removed=unsigned(previous.size())+next.added-unsigned(next.cells.size());
     next.flat=std::move(draw);
-    auto left=pixelBudget;
-    for(const auto& [key,size]:have)if(!atlas.files.contains(key)||next.needed.contains(key)){
+    // The previous generation remains alive throughout the asynchronous
+    // build. Charge outgoing images too until publish actually retires them.
+    for(const auto& [key,size]:have){
         if(size>left)throw std::runtime_error("分区图像超过解码预算");
         left-=size;
     }
     for(const auto& name:next.needed)if(!have.contains(name)){
+        if(stop.stop_requested())return {};
         auto asset=atlas.files.at(name);
         prepareStreamAsset(asset,left);
         next.imports.push_back(std::move(asset));
@@ -162,7 +166,50 @@ struct RegionStream {
     std::shared_ptr<Atlas> atlas;
     Region current;
     TerrainView landing;
+    // The queue owns only a weak ticket. Unloading a scene immediately
+    // releases an unstarted request, even when all workers are busy.
+    struct Request {
+        std::shared_ptr<const Atlas> data;
+        int x{},z{};
+        V3 offset;
+        std::stop_token token;
+        std::size_t limit{};
+        Cells old;
+        TerrainView pages;
+        Sizes have;
+        Region build() const {
+            return buildRegion(*data,x,z,old,have,pages,offset,limit,token);
+        }
+    };
+    std::shared_ptr<const Request> pending;
     std::future<Region> task;
+    std::stop_source stop;
+    std::optional<Cell> failed;
+    std::string error;
+    // Request::data owns an immutable directory. Retry only replaces the
+    // failed sources after the previous future has finished. Source geometry
+    // and already published assets still require reset after a content edit.
+    bool retry(const Project& p){
+        if(!failed||task.valid())return false;
+        // A cancelled worker may still be inside the old decoder.
+        auto repaired=std::make_shared<Atlas>(*atlas);
+        for(auto& [name,a]:repaired->files)
+            if(!current.needed.contains(name))a=snapshot(p,name);
+        atlas=std::move(repaired);
+        failed.reset();error.clear();
+        return true;
+    }
+    void cancel(StreamProfile& stats){
+        stop.request_stop();
+        pending.reset();
+        task={}; // futures are backed by packaged tasks, not std::async
+        ++stats.regionCancelled;
+        stats.streaming=false;
+    }
+    ~RegionStream(){
+        stop.request_stop();
+        pending.reset(); // an executing worker retains its own strong snapshot
+    }
     RegionStream(const Project& p,const Space& s,const Names& base):atlas(std::make_shared<Atlas>(s)){
         for(auto& [key,items]:atlas->authored)for(auto& o:items)
             for(auto* name:{&o.mesh,&o.body.source,&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})
@@ -170,7 +217,17 @@ struct RegionStream {
                     atlas->files.emplace(*name,snapshot(p,*name));
     }
     void publish(Region result,Batch& batch,StreamProfile& stats){
-        auto dropped=std::erase_if(batch,[&](const Asset& a){return atlas->files.contains(a.name)&&!result.needed.contains(a.name);});
+        // recordLand allocates a set and can fail. Do it before retiring
+        // the outgoing assets; everything after reserve is a nothrow move.
+        auto updated=stats;
+        recordLand(updated,current.pages,result.pages);
+        batch.reserve(batch.size()+result.imports.size());
+        stats=updated;
+        auto dropped=std::erase_if(batch,[&](const Asset& a){
+            if(!atlas->files.contains(a.name)||result.needed.contains(a.name))return false;
+            stats.evictedBytes+=sizeOf(a);
+            return true;
+        });
         stats.cellDrops+=unsigned(dropped);stats.evicted+=unsigned(dropped);
         stats.cellImports+=unsigned(result.imports.size());
         for(auto& a:result.imports)batch.emplace_back(std::move(a));
@@ -183,18 +240,20 @@ struct RegionStream {
         stats.built+=result.added;stats.retired+=result.removed;
         stats.cells=int(result.cells.size());stats.instances=int(result.flat->size());
         stats.cellX=result.x;stats.cellZ=result.z;
-        recordLand(stats,current.pages,result.pages);
         current=std::move(result);
+        failed.reset();error.clear();
     }
     // Immutable pages can still be referenced by another rendering view or
     // an outstanding job. Publish a translated snapshot exactly once per shift.
     void relocate(Region& view,V3 offset){
         if(view.offset==offset)return;
-        V3 delta=offset-view.offset;view.offset=offset;
+        V3 delta=offset-view.offset;
+        Page props=view.flat;
+        TerrainView pages=view.pages;
         if(view.flat){
             auto moved=std::make_shared<Props>(*view.flat);
             for(auto& o:*moved)o.pos=o.pos-delta;
-            view.flat=std::move(moved);
+            props=std::move(moved);
         }
         if(view.pages){
             auto moved=std::make_shared<std::vector<LandPtr>>();
@@ -204,20 +263,38 @@ struct RegionStream {
                 for(auto& v:page->vertices)v.pos=v.pos-delta;
                 moved->push_back(std::move(page));
             }
-            view.pages=std::move(moved);
+            pages=std::move(moved);
         }
+        view.flat=std::move(props);
+        view.pages=std::move(pages);
+        view.offset=offset;
     }
     void update(V3 focus,const Space& live,Batch& batch,StreamProfile& stats){
         V3 offset{float(live.terrain.offsetX),0,float(live.terrain.offsetZ)};
         int x=atlas->index(live.terrain.offsetX+focus.x),z=atlas->index(live.terrain.offsetZ+focus.z);
         if(current.offset!=offset){landing.reset();relocate(current,offset);}
+        const Cell requested{x,z};
+        auto relevant=[&](int ix,int iz){
+            const int distance=std::max(std::abs(ix-x),std::abs(iz-z));
+            return distance==0||(distance==1&&atlas->ground.endless);
+        };
+        if(failed&&*failed!=requested){failed.reset();error.clear();}
+        // Teleports supersede the previous request immediately. Even if its
+        // future contains an exception, do not deliver it into a new cell.
+        if(pending&&!relevant(pending->x,pending->z))cancel(stats);
+        auto fault=[&](const std::runtime_error& ex) {
+            failed=requested;error=ex.what();
+            ++stats.regionFailures;
+            stats.streaming=false;
+        };
         if(task.valid()&&task.wait_for(std::chrono::seconds(0))==std::future_status::ready){
-            auto result=task.get();
-            // Teleports, restoring a save and rapid reversals may obsolete a job.
-            bool local=atlas->ground.endless&&std::max(std::abs(result.x-x),std::abs(result.z-z))<=1;
-            if(local||(result.x==x&&result.z==z)){
-                relocate(result,offset);publish(std::move(result),batch,stats);
-            }
+            pending.reset();
+            stats.streaming=false;
+            try{
+                auto result=task.get();
+                relocate(result,offset);
+                publish(std::move(result),batch,stats);
+            }catch(const std::runtime_error& ex){fault(ex);}
         }
         // Wait for the asynchronous decoration/texture batch on a small
         // resident patch, including the very first frame after a distant load.
@@ -234,14 +311,29 @@ struct RegionStream {
             if(covers(current.pages))landing.reset();
             else if(!covers(landing))landing=makeLand(*atlas,x,z,{},true,offset);
         }
-        if(!task.valid()&&(!current.flat||x!=current.x||z!=current.z)){
+        if(!failed&&!task.valid()&&(!current.flat||x!=current.x||z!=current.z)){
+            if(stop.stop_requested())stop=std::stop_source{};
             Sizes have;
             for(auto& a:batch)have.emplace(a.name,a.decoded?a.decoded->rgba.size():0);
-            auto work=[data=atlas,x,z,offset,old=current.cells,pages=landing?landing:current.pages,have=std::move(have)](){
-                return buildRegion(*data,x,z,old,have,pages,offset);
+            auto input=std::make_shared<Request>(Request{atlas,x,z,offset,stop.get_token(),
+                stats.budget.decodedBytes,current.cells,landing?landing:current.pages,std::move(have)});
+            auto work=[ticket=std::weak_ptr<const Request>(input)]() -> Region {
+                if(auto snapshot=ticket.lock())return snapshot->build();
+                return {}; // owner discarded this queued job and its future
             };
-            try{task=std::async(std::launch::async,work);}
-            catch(const std::system_error&){publish(work(),batch,stats);}
+            // The job owns immutable page inputs and publishes only when
+            // update() accepts the result. Saturation leaves the current
+            // generation visible for another frame rather than blocking.
+            auto& pool=taskPool();
+            if(!pool.workerCount()){
+                try{publish(input->build(),batch,stats);}
+                catch(const std::runtime_error& ex){fault(ex);}
+            }
+            else if(auto queued=pool.trySubmit(std::move(work),TaskPriority::Background)){
+                pending=std::move(input);
+                task=std::move(*queued);
+                ++stats.asyncTasks;
+            }else ++stats.asyncRejected;
         }
         stats.streaming=task.valid();
         live.scenery=landing?nullptr:current.flat;
