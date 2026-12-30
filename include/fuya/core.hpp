@@ -112,13 +112,53 @@ struct TaskStats {
     std::size_t workers{}, capacity{}, queued{}, running{}, peakQueued{};
     std::uint64_t submitted{}, completed{}, inlined{}, failed{}, rejected{};
     std::array<std::uint64_t, 3> byPriority{};
+    // helpers counts admitted jobs until completion, including dispatch.
+    std::size_t helperLimit{}, helpers{}, peakHelpers{};
+    std::uint64_t assists{}, assistDenied{}, assistYields{}, assistedLocally{};
+};
+
+// Reusable rendezvous for a finite series of parallel phases. The producer
+// owns its phase data. Stop interrupts sleeping helpers, but cannot withdraw
+// a callback already in progress. Always join entered callbacks before reuse.
+class AssistGroup {
+    static constexpr unsigned closed=1u<<31;
+    std::atomic<unsigned> phase_{};
+public:
+    unsigned phase()const noexcept{return phase_.load(std::memory_order_acquire);}
+    static constexpr bool stopped(unsigned value)noexcept{return (value&closed)!=0;}
+    bool stopped()const noexcept{return stopped(phase());}
+    void wait(unsigned seen)const noexcept{
+        if(!stopped(seen))phase_.wait(seen,std::memory_order_acquire);
+    }
+    bool advance()noexcept{
+        auto current=phase();
+        if(stopped(current))return false;
+        // A concurrent stop wins. A phase is never republished after stop.
+        if(!phase_.compare_exchange_strong(current,current+1,std::memory_order_release,
+                                          std::memory_order_relaxed))return false;
+        phase_.notify_all();
+        return !stopped(current+1);
+    }
+    bool stop()noexcept{
+        if(stopped(phase_.fetch_or(closed,std::memory_order_acq_rel)))return false;
+        phase_.notify_all();
+        return true;
+    }
 };
 
 // Portable CPU-only scheduler. No graphics context or thread-affine API is
 // propagated to a worker. Transfer ownership of inputs or join before reuse.
 class TaskPool {
     using Job = std::function<void()>;
+    struct AssistJob {
+        Job job;
+        std::shared_ptr<AssistGroup> group;
+    };
     std::array<std::deque<Job>, 3> queues_;
+    std::deque<AssistJob> helpers_;
+    // Protected by mutex_. The worker retains a strong reference until
+    // deregistration so a group can never be destroyed inside the lock.
+    std::vector<AssistGroup*> parked_;
     std::vector<std::thread> threads_;
     mutable std::mutex mutex_;
     std::condition_variable ready_, idle_;
@@ -126,6 +166,27 @@ class TaskPool {
     std::size_t renderRun_{}, foregroundRun_{};
     bool closed_{};
     inline static thread_local TaskPool* current_{};
+    inline static thread_local bool inRange_{};
+    struct RangeScope {
+        bool previous{inRange_};
+        RangeScope(){inRange_=true;}
+        ~RangeScope(){inRange_=previous;}
+    };
+
+    void withdrawLocked(){
+        auto interrupt=[this](AssistGroup* group){
+            if(group&&group->stop())++stats_.assistYields;
+        };
+        for(auto* group:parked_)interrupt(group);
+        for(auto& task:helpers_)interrupt(task.group.get());
+    }
+    bool availableLocked(bool resident)const{
+        // A grant consumes an idle worker, not a place behind unrelated jobs.
+        // Keep one lane available for rendering/import if helpers can park.
+        const auto reserve=std::size_t(resident&&stats_.workers>1);
+        return stats_.helpers<stats_.helperLimit&&stats_.queued==helpers_.size()&&
+               stats_.running+stats_.queued+reserve<stats_.workers;
+    }
 
     Job takeLocked() {
         // Reserve service for waiting lower priorities even during a long
@@ -143,23 +204,40 @@ class TaskPool {
         return job;
     }
 
-    void run(Job job) {
+    void run(Job job, std::size_t helper = (std::numeric_limits<std::size_t>::max)()) {
         auto* previous = current_;
         current_ = this;
         job(); // packaged_task forwards user exceptions to its future
         job = {}; // allow captured owners to release outside the queue lock
         current_ = previous;
         std::lock_guard lock(mutex_);
+        if(helper<parked_.size()){
+            parked_[helper]=nullptr;
+            --stats_.helpers;
+        }
         ++stats_.completed;
         --stats_.running;
         if (!stats_.running && !stats_.queued) idle_.notify_all();
     }
 
-    void worker() {
+    void worker(std::size_t id) {
         for (;;) {
             std::unique_lock lock(mutex_);
             ready_.wait(lock, [this]{ return closed_ || stats_.queued; });
             if (!stats_.queued) return;
+            // Accepted helpers were granted real idle slots. Run them
+            // before later arrivals. While clients queue, further grants
+            // are disabled, bounding overtakes by the worker count.
+            if(!helpers_.empty()){
+                auto item=std::move(helpers_.front());
+                helpers_.pop_front();
+                parked_[id]=item.group.get();
+                --stats_.queued;
+                ++stats_.running;
+                lock.unlock();
+                run(std::move(item.job),id);
+                continue;
+            }
             Job job = takeLocked();
             lock.unlock();
             run(std::move(job));
@@ -170,7 +248,8 @@ class TaskPool {
     using Result = std::invoke_result_t<std::decay_t<F>&>;
 
     template<class F>
-    auto dispatch(F&& fn, TaskPriority priority, bool allowInline)
+    auto dispatch(F&& fn, TaskPriority priority, bool allowInline,
+                  bool helper=false, std::shared_ptr<AssistGroup> group={})
         -> std::optional<std::future<Result<F>>> {
         const auto slot = static_cast<std::size_t>(priority);
         if (slot >= queues_.size()) throw std::invalid_argument("Invalid task priority");
@@ -197,13 +276,34 @@ class TaskPool {
         std::unique_lock lock(mutex_);
         // An executing task must not enqueue work behind itself then block
         // waiting for it. This includes a chain through another pool.
-        const bool immediate = current_ || !stats_.workers || stats_.queued >= stats_.capacity;
+        // The initiating lane is also part of the join. Required child
+        // work must run inline in case every helper is waiting for it.
+        // Independent speculative children can still use an idle slot,
+        // but must never wait in the queue behind a member of this range.
+        if(inRange_&&!current_&&!allowInline)helper=true;
+        const bool immediate = current_ || (inRange_&&allowInline) ||
+                               !stats_.workers || stats_.queued >= stats_.capacity;
+        if(helper&&(closed_||immediate||!availableLocked(bool(group))||(group&&group->stopped()))){
+            ++stats_.assistDenied;
+            return std::nullopt;
+        }
         if (closed_ || (immediate && !allowInline)) {
             ++stats_.rejected;
             if (allowInline) throw std::logic_error("Task pool closed");
             return std::nullopt;
         }
-        if (!immediate) queues_[slot].push_back(std::move(job));
+        if(helper){
+            // Allocate before moving captured state: an allocation failure
+            // must not destroy arbitrary captures while holding mutex_.
+            helpers_.emplace_back();
+            helpers_.back()={std::move(job),std::move(group)};
+            ++stats_.assists;
+            ++stats_.helpers;
+            stats_.peakHelpers=(std::max)(stats_.helpers,stats_.peakHelpers);
+        }else{
+            if(!immediate)queues_[slot].push_back(std::move(job));
+            if(stats_.helpers&&stats_.running+stats_.queued>=stats_.workers)withdrawLocked();
+        }
         ++stats_.byPriority[slot];
         ++stats_.submitted;
         if (immediate) {
@@ -229,10 +329,11 @@ public:
     explicit TaskPool(std::size_t workers = defaultWorkers(), std::size_t capacity = 256) {
         if (!capacity) throw std::invalid_argument("Empty task queue");
         stats_.capacity = capacity;
+        parked_.resize(workers);
         threads_.reserve(workers);
         for (std::size_t i = 0; i < workers; ++i) {
             try {
-                threads_.emplace_back([this]{ worker(); });
+                threads_.emplace_back([this,i]{ worker(i); });
             } catch (const std::system_error&) {
                 // Keep any workers already started. A pool with none can
                 // still execute required submissions on the calling thread.
@@ -243,7 +344,7 @@ public:
                 throw;
             }
         }
-        stats_.workers = threads_.size();
+        stats_.helperLimit = stats_.workers = threads_.size();
     }
     TaskPool(const TaskPool&) = delete;
     TaskPool& operator=(const TaskPool&) = delete;
@@ -274,6 +375,23 @@ public:
         return dispatch(std::forward<F>(fn), priority, false);
     }
 
+    // Atomic admission for short, parallel work. A refusal never invokes
+    // the callable. Pass a group only when the callback cooperatively parks
+    // between phases and exits after a stop notification.
+    template<class F>
+    auto tryAssist(F&& fn,TaskPriority priority=TaskPriority::Render,
+                   std::shared_ptr<AssistGroup> group={})
+        -> std::optional<std::future<Result<F>>> {
+        return dispatch(std::forward<F>(fn),priority,false,true,std::move(group));
+    }
+    // Applies to future grants. Existing tasks finish their current
+    // callback. Mandatory work always remains available.
+    void setHelperLimit(std::size_t limit){
+        std::lock_guard lock(mutex_);
+        stats_.helperLimit=(std::min)(limit,stats_.workers);
+        if(stats_.helperLimit<stats_.helpers)withdrawLocked();
+    }
+
     // fn(first, last) may run concurrently on disjoint half-open chunks.
     // Launch at most one helper per worker; the caller handles a share. Join
     // even on failure so a borrowed input is always safe to reuse on return.
@@ -287,11 +405,15 @@ public:
         {
             std::lock_guard lock(mutex_);
             if (closed_) throw std::logic_error("Task pool closed");
-            if (!current_ && stats_.running < stats_.workers)
-                helpers = (std::min)(chunks - 1, stats_.workers - stats_.running);
+            const auto desired=(std::min)(chunks-1,stats_.workers);
+            if(!current_&&!inRange_&&availableLocked(false))
+                helpers=(std::min)({desired,stats_.workers-stats_.running-stats_.queued,
+                                    stats_.helperLimit-stats_.helpers});
+            stats_.assistedLocally+=desired-helpers;
         }
         const auto lanes = helpers + 1;
         auto process = [&](std::size_t lane) {
+            RangeScope scope;
             for (auto chunk = lane; chunk < chunks;) {
                 const auto begin = chunk * grain;
                 std::invoke(fn, begin, begin + (std::min)(grain, count - begin));
@@ -303,8 +425,16 @@ public:
         pending.reserve(helpers);
         std::exception_ptr error;
         try {
-            for (std::size_t i = 1; i < lanes; ++i)
-                pending.push_back(submit([&, i]{ process(i); }, priority));
+            for (std::size_t i = 1; i < lanes; ++i){
+                // A competing producer may have occupied an idle worker
+                // since planning. Complete the same lane on this thread.
+                auto task=tryAssist([&,i]{ process(i); },priority);
+                if(task)pending.push_back(std::move(*task));
+                else{
+                    {std::lock_guard lock(mutex_);++stats_.assistedLocally;}
+                    process(i);
+                }
+            }
             process(0);
         } catch (...) {
             error = std::current_exception();
@@ -319,11 +449,12 @@ public:
     void close() {
         std::lock_guard lock(mutex_);
         closed_ = true;
+        withdrawLocked();
         ready_.notify_all();
     }
 
     void waitIdle() {
-        if (current_) throw std::logic_error("Cannot drain a pool from a task");
+        if (current_||inRange_) throw std::logic_error("Cannot drain a pool from a task");
         std::unique_lock lock(mutex_);
         idle_.wait(lock, [this]{ return !stats_.queued && !stats_.running; });
     }

@@ -1557,6 +1557,12 @@ void concurrent(const Trial& test,const World& initial,const std::vector<Frame>&
         }
         return peak;
     };
+    auto& pool=fuya::taskPool();
+    pool.waitIdle();
+    auto initialPool=pool.stats();
+    pool.setHelperLimit(0);
+    expect(task(false)==1,"solver ignored the shared zero helper limit");
+    pool.setHelperLimit(initialPool.helperLimit);
     std::vector<std::future<unsigned>> pending;
     pending.reserve(7);
     unsigned peak=1;
@@ -1571,6 +1577,12 @@ void concurrent(const Trial& test,const World& initial,const std::vector<Frame>&
         for(auto& run:pending)if(run.valid())run.wait();
         throw;
     }
+    pool.waitIdle();
+    auto finalPool=pool.stats();
+    expect(!finalPool.helpers&&finalPool.peakHelpers<=finalPool.workers,
+           "solver leaked helper slots or oversubscribed the pool");
+    if(finalPool.workers)expect(finalPool.assistDenied>initialPool.assistDenied,
+                              "concurrent solver bypassed admission control");
     std::cout<<test.label<<": 3 competing + 4 nested worlds matched, nested serial steps="
              <<steps*4<<", peak lanes per world="<<peak<<'\n';
 }

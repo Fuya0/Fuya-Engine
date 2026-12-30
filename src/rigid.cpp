@@ -680,7 +680,7 @@ struct StepTimer {
 class ContactTeam {
     static constexpr unsigned sealed=0x80000000u;
     struct Shared {
-        alignas(64) std::atomic<unsigned> epoch{0};
+        alignas(64) fuya::AssistGroup epoch;
         alignas(64) std::atomic<uint64_t> tickets{0};
         alignas(64) std::atomic<unsigned> finished{0};
         void* context{};
@@ -700,13 +700,13 @@ class ContactTeam {
         StepEnvironment env;
         unsigned last=0;
         for(;;){
-            unsigned next=s.epoch.load(std::memory_order_acquire);
+            unsigned next=s.epoch.phase();
             for(unsigned spin=0;next==last&&spin<384;++spin){
                 pause();
-                next=s.epoch.load(std::memory_order_acquire);
+                next=s.epoch.phase();
             }
-            if(next==last){s.epoch.wait(last,std::memory_order_acquire);continue;}
-            if(next==sealed)return;
+            if(next==last){s.epoch.wait(last);continue;}
+            if(fuya::AssistGroup::stopped(next))return;
             last=next;
             const auto bit=uint64_t{1}<<lane;
             auto available=s.tickets.load(std::memory_order_acquire);
@@ -724,35 +724,40 @@ public:
     void recruit(unsigned limit,size_t work){
         if(state_||work<256||limit==1)return;
         auto& pool=fuya::taskPool();
-        const auto st=pool.stats();
-        const auto available=st.workers>st.running+st.queued?st.workers-st.running-st.queued:0;
-        const auto count=std::min<size_t>(available,(limit?limit:4u)-1);
+        // The pooled admission check is atomic with insertion. An earlier
+        // snapshot of idle lanes could have gone stale while another world
+        // launched its own solve, a render pass or a streaming job.
+        const auto count=std::min<size_t>({pool.workerCount(),(limit?limit:4u)-1,work/256});
         if(!count)return;
         state_=std::make_shared<Shared>();
+        std::shared_ptr<fuya::AssistGroup> wake(state_,&state_->epoch);
         for(unsigned i=1;i<=count;++i){
-            if(!pool.trySubmit([s=state_,i]{help(*s,i);},fuya::TaskPriority::Normal))break;
+            if(!pool.tryAssist([s=state_,i]{help(*s,i);},fuya::TaskPriority::Normal,wake))break;
             ++state_->lanes;
         }
     }
     ~ContactTeam(){
         if(!state_)return;
-        state_->epoch.store(sealed,std::memory_order_release);
-        state_->epoch.notify_all();
+        state_->epoch.stop();
     }
     template<class F>
     void run(size_t count,F fn,SolverStats& stats){
-        if(!state_||count<64||stalls_>=3){fn(0,1);stats.serialRows+=unsigned(count);return;}
+        if(!state_||count<64||state_->epoch.stopped()){
+            fn(0,1);stats.serialRows+=unsigned(count);return;
+        }
         auto& s=*state_;
         if(s.lanes==1){fn(0,1);stats.serialRows+=unsigned(count);return;}
         const auto target=s.lanes-1;
-        const unsigned next=s.epoch.load(std::memory_order_relaxed)+1;
+        const unsigned next=s.epoch.phase()+1;
         s.context=&fn;
         s.call=[](void* ctx,unsigned i,unsigned n){(*static_cast<F*>(ctx))(i,n);};
         s.finished.store(0,std::memory_order_relaxed);
         const auto mask=(1u<<s.lanes)-2u;
         s.tickets.store((uint64_t(next)<<32)|mask,std::memory_order_release);
-        s.epoch.store(next,std::memory_order_release);
-        s.epoch.notify_all();
+        // A competing client can stop this group at any point. In that
+        // case the caller reclaims unused tickets below, and still joins
+        // every helper that entered a callback before the interruption.
+        s.epoch.advance();
         fn(0,s.lanes);
         // Once closed, no late worker (even one from an older epoch) can
         // enter this stack frame. Same-colour rows have disjoint writes.
@@ -785,7 +790,7 @@ public:
                 value=s.finished.load(std::memory_order_acquire);
             }
             ++stats.blockingBarriers;
-            ++stalls_;
+            if(++stalls_>=2)s.epoch.stop();
             break;
         }
         stats.workers=std::max(stats.workers,s.lanes-stolen);
@@ -2574,7 +2579,7 @@ void Simulation::reset(const World& world){
     StepEnvironment environment;
     std::string error;
     if(!checkCapacity(world,error))throw std::length_error(error);
-    stats_={};supports_.clear();workerCooldown_=0;
+    stats_={};supports_.clear();workerCooldown_=workerBackoff_=0;
     contacts_.clear();events.clear();bodies_.clear();jumpHeld_=false;
     spatial_=world.space.enabled;
     joints_.clear();gravity_.clear();soil_={};
@@ -3390,7 +3395,8 @@ void Simulation::stepImpl(World& world,const Pad& pad,float dt,bool boundParamet
     // projection refreshes. Never retain dense-scene scratch in snapshots.
     ContactPlan plan;
     // A stalled helper can be preempted through multiple barriers. Finish
-    // such steps on the caller and probe again after two single-lane ticks.
+    // such steps on the caller. Back off after repeated incidents and
+    // reduce the penalty after each successful parallel step.
     // Colour order and all rows stay identical, even with tracing disabled.
     const auto lanes=workerCooldown_?1u:workerLimit_;
     if(workerCooldown_)--workerCooldown_;
@@ -3455,10 +3461,11 @@ void Simulation::stepImpl(World& world,const Pad& pad,float dt,bool boundParamet
             ++stats_.warmStarts;
         }
         // Reuse leases for both velocity warm-up and the final contact
-        // pass. Idle helpers park on the epoch while we integrate and sort.
+        // pass. Parked helpers are interruptible even during integration
+        // and collision sorting, when no solver pass can wake them.
         ContactTeam team;
         if(!rows.empty()){
-            team.recruit(stats_.blockingBarriers>=3?1u:lanes,rows.size());
+            team.recruit(stats_.blockingBarriers>=2?1u:lanes,rows.size());
             plan.prepare(bodies_,rows,stats_);
             for(int pass=0;pass<8;++pass)
                 if(plan.solve(team,stats_,bodies_,rows,spatial_,h,-1).delta<1e-5f)break;
@@ -3571,7 +3578,7 @@ void Simulation::stepImpl(World& world,const Pad& pad,float dt,bool boundParamet
         timer.mark(stats_.trace.collision);
         supports_.clear();
         {
-            team.recruit(stats_.blockingBarriers>=3?1u:lanes,rows.size());
+            team.recruit(stats_.blockingBarriers>=2?1u:lanes,rows.size());
             plan.prepare(bodies_,rows,stats_);
             if(links.empty()&&!onTerrain)solveColumns(bodies_,rows);
             stats_.contacts=unsigned(now.size());
@@ -3703,7 +3710,10 @@ void Simulation::stepImpl(World& world,const Pad& pad,float dt,bool boundParamet
         }
         for(auto& b:bodies_)bound(b,spatial_);
     }
-    if(stats_.blockingBarriers>=3)workerCooldown_=2;
+    if(stats_.blockingBarriers>=2){
+        workerBackoff_=std::min(workerBackoff_+1,4u);
+        workerCooldown_=1u<<workerBackoff_;
+    }else if(stats_.parallelBatches&&workerBackoff_)--workerBackoff_;
     for(auto& b:bodies_)if(b.mode==1){
         if(b.rotate)b.angles=readAngles(b,spatial_);
         if(spatial_){

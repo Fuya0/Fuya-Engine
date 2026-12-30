@@ -11,6 +11,7 @@
 #include <functional>
 #include <span>
 #include <string_view>
+#include <vector>
 #include <string>
 
 namespace fuya {
@@ -228,8 +229,19 @@ struct FramePacing {
     unsigned temporaryTextures{},fieldCopies{};
     // D3D11On12 FinishCommandList calls. Native D3D12 lists do not count.
     unsigned bridgeLists{};
+    // A directly composed spatial frame may subsequently need a 2D HUD.
+    // Track those operations independently from swap-chain presentation.
+    unsigned nativePresent{},nativeTiming{},bridgeFlushes{},bridgeTargets{};
+    // An exact positive axis-aligned mapping is required. Leave letterbox,
+    // partial clips, rotation and all editor sub-views to the 2D compositor.
+    static bool covers(unsigned width,unsigned height,float x,float y,float w,float h,
+                       float sx,float sy,float skewX,float skewY,float tx,float ty){
+        return width&&height&&sx>0&&sy>0&&skewX==0&&skewY==0&&
+            x*sx+tx==0&&y*sy+ty==0&&w*sx==float(width)&&h*sy==float(height);
+    }
     std::uint64_t nativeResidentBytes{};
     int uma{-1},dedicatedMiB{-1};
+    unsigned adapterIndex{~0u},adapterVendor{},adapterDevice{};
     unsigned prepassDraws{},prepassTriangles{},earlyDraws{},vrsTier{},vrsDraws{};
     unsigned gpuMaterials{},materialTables{},tableReuse{},poolHits{};
     std::uint64_t poolBytes{};
@@ -272,6 +284,9 @@ struct FramePacing {
 struct GpuTiming {
     std::uint64_t frame{};
     GpuHealth health;
+    // For direct output, total spans the first scene command through any
+    // overlays. Spatial phases describe the primary view. In a mixed frame
+    // containing a later compatibility view the UI split is unavailable.
     float totalMs{-1}, viewMs{-1}, spatialMs{-1}, uiMs{-1};
     float prepareMs{-1},shadowMs{-1},opaqueMs{-1},postMs{-1};
     float solidMs{-1},occlusionMs{-1},foliageMs{-1},overlayMs{-1};
@@ -539,6 +554,13 @@ class Canvas {
 public:
     Canvas();
     ~Canvas();
+    struct Adapter {
+        unsigned index{},vendor{},device{},subsystem{},revision{};
+        std::uint64_t dedicatedMiB{};
+        bool software{},dx12{};
+    };
+    // DXGI indices are local to this adapter enumeration, not stable IDs.
+    static std::vector<Adapter> adapters();
     Canvas(const Canvas&) = delete;
     Canvas& operator=(const Canvas&) = delete;
 

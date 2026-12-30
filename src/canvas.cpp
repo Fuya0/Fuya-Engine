@@ -542,9 +542,9 @@ struct Surface {
         return true;
     }
 
-    void present(bool vsync) {
+    void present(bool vsync,ID3D12GraphicsCommandList* tail) {
         const UINT options = !vsync && flags ? DXGI_PRESENT_ALLOW_TEARING : 0;
-        if(dx)dx->release();
+        if(dx)dx->release(tail);
         check(chain->Present(vsync ? 1 : 0, options), "DXGI Present");
     }
 
@@ -671,6 +671,24 @@ struct Canvas::Impl {
     unsigned spatialLimit{};
     SpatialOptions spatialOverrides{};
     unsigned clips{};
+    struct PendingClip {D2D1_RECT_F box;D2D1_MATRIX_3X2_F transform;};
+    std::vector<PendingClip> pendingClips;
+    Color clearColor{};
+    bool painting{};
+    bool covers(float viewWidth,float viewHeight) const{
+        auto full=[&](const D2D1_MATRIX_3X2_F& tr,float x,float y,float w,float h){
+            return FramePacing::covers(surface->width,surface->height,x,y,w,h,
+                tr._11,tr._22,tr._12,tr._21,tr._31,tr._32);
+        };
+        D2D1_MATRIX_3X2_F tr;
+        surface->painter->GetTransform(&tr);
+        if(!full(tr,0,0,viewWidth,viewHeight))return false;
+        for(auto& clip:pendingClips){
+            auto b=clip.box;
+            if(!full(clip.transform,b.left,b.top,b.right-b.left,b.bottom-b.top))return false;
+        }
+        return true;
+    }
     std::vector<D2D1_MATRIX_3X2_F> transforms;
     std::unique_ptr<Surface,SurfaceRetirement> surface;
     Labels labels;
@@ -689,6 +707,8 @@ struct Canvas::Impl {
                 OutputDebugStringA(e.what());legacy=true;
             }
         }
+        // An explicit device selection must never silently benchmark another GPU.
+        if(DxBridge::requestedAdapter()!=~0u)throw std::runtime_error("Requested DX12 adapter unavailable");
         try {
             surface.reset(new Surface(window,width,height,D3D_DRIVER_TYPE_HARDWARE));
         } catch (const GraphicsError& gpu) {
@@ -700,14 +720,53 @@ struct Canvas::Impl {
         }
     }
 
-    Surface& frame() {
+    Surface& frame(bool paint=true) {
         if (!drawing) throw std::logic_error("Canvas drawing requires a successful begin()");
+        if(paint&&!painting){
+            // Delay acquiring the wrapped back buffer until a real 2D draw.
+            // A full, opaque native view needs neither the clear nor DrawBitmap.
+            auto& f=*surface;
+            if(f.dx)f.dx->acquire(f.painter.Get());
+            f.counters.compatibility(f.immediate.Get(),f.device.Get());
+            auto* dc=f.painter.Get();
+            D2D1_MATRIX_3X2_F tr;
+            dc->GetTransform(&tr);
+            dc->BeginDraw();
+            if(!f.dx||!f.dx->pacing.nativePresent)dc->Clear(rgba(clearColor));
+            for(auto& clip:pendingClips){
+                dc->SetTransform(clip.transform);
+                dc->PushAxisAlignedClip(clip.box,D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            pendingClips.clear();
+            dc->SetTransform(tr);
+            painting=true;
+        }
         return *surface;
     }
 };
 
 Canvas::Canvas() : impl_(std::make_unique<Impl>()) {}
 Canvas::~Canvas() = default;
+
+std::vector<Canvas::Adapter> Canvas::adapters(){
+    ComPtr<IDXGIFactory4> factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"Probe graphics adapters");
+    std::vector<Adapter> result;
+    for(UINT i=0;;++i){
+        ComPtr<IDXGIAdapter1> adapter;
+        auto hr=factory->EnumAdapters1(i,&adapter);
+        if(hr==DXGI_ERROR_NOT_FOUND)break;
+        check(hr,"Enumerate graphics adapters");
+        DXGI_ADAPTER_DESC1 desc{};
+        check(adapter->GetDesc1(&desc),"Probe graphics adapter");
+        const bool software=(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0;
+        const bool native=!software&&SUCCEEDED(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,
+                                                                 __uuidof(ID3D12Device),nullptr));
+        result.push_back({i,desc.VendorId,desc.DeviceId,desc.SubSysId,desc.Revision,
+                          desc.DedicatedVideoMemory>>20,software,native});
+    }
+    return result;
+}
 
 void Canvas::open(void* hwnd, int width, int height) {
     if (!hwnd) throw std::invalid_argument("Canvas::open requires a window handle");
@@ -760,7 +819,7 @@ FrameStart Canvas::tryBegin(Color clear,unsigned waitMs) {
     if (!state.surface) state.rebuild();
     try {
         if(!state.surface->prepare(state.width,state.height,waitMs))return FrameStart::Deferred;
-        if(state.surface->dx)state.surface->dx->begin(state.surface->painter.Get(),state.serial+1);
+        if(state.surface->dx)state.surface->dx->begin(state.serial+1);
     } catch (const GraphicsError& error) {
         if (!deviceLost(error.code)) throw;
         if(state.surface->dx)state.legacy=true;
@@ -768,28 +827,38 @@ FrameStart Canvas::tryBegin(Color clear,unsigned waitMs) {
     }
     auto* dc = state.surface->painter.Get();
     auto& f=*state.surface;
-    f.counters.begin(f.device.Get(),f.immediate.Get(),++state.serial,state.profile,f.software);
+    const bool defer=f.dx&&!f.dx->blocked&&f.dx->allowDirect;
+    f.counters.begin(f.device.Get(),f.immediate.Get(),++state.serial,state.profile,f.software,
+                     defer,f.dx?f.dx->pacing.fenceAfter:0);
     f.materials.begin();
-    dc->BeginDraw();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
-    dc->Clear(rgba(clear));
-    state.drawing = true;
+    state.clearColor=clear;
+    state.painting=false;
+    state.drawing=true;
+    if(!defer)state.frame();
     return FrameStart::Ready;
 }
 
 void Canvas::end(bool vsync) {
-    auto& frame = impl_->frame();
+    auto& frame=impl_->frame(false);
+    if(!impl_->painting&&(!frame.dx||!frame.dx->pacing.nativePresent))impl_->frame();
     while (impl_->clips) unclip();
     impl_->transforms.clear();
     impl_->drawing = false;
     try {
-        check(frame.painter->EndDraw(), "Direct2D EndDraw");
-        frame.counters.end(frame.immediate.Get());
+        if(impl_->painting)check(frame.painter->EndDraw(),"Direct2D EndDraw");
+        ID3D12GraphicsCommandList* tail=nullptr;
+        if(frame.counters.directActive()){
+            auto& dx=*frame.dx;
+            tail=dx.slot->record(dx.device.Get(),4);
+            frame.counters.end(frame.immediate.Get(),tail,dx.sequence+1);
+            check(tail->Close(),"Close native timestamp resolve");
+        }else frame.counters.end(frame.immediate.Get());
         if (frame.lost) {
             if(frame.dx)impl_->legacy=true;
             impl_->surface.reset();
         }
-        else frame.present(vsync);
+        else frame.present(vsync,tail);
     } catch (const GraphicsError& error) {
         // A failed Signal can leave submitted work without a slot fence.
         // Never admit another frame on this surface, even after a caller
@@ -805,11 +874,11 @@ void Canvas::end(bool vsync) {
 }
 
 void Canvas::transform(float scale, float dx, float dy) {
-    impl_->frame().painter->SetTransform(D2D1::Matrix3x2F(scale, 0, 0, scale, dx, dy));
+    impl_->frame(false).painter->SetTransform(D2D1::Matrix3x2F(scale, 0, 0, scale, dx, dy));
 }
 
 void Canvas::pushTransform(float x, float y, float degrees, float sx, float sy) {
-    auto* dc = impl_->frame().painter.Get();
+    auto* dc = impl_->frame(false).painter.Get();
     D2D1::Matrix3x2F parent;
     dc->GetTransform(&parent);
     impl_->transforms.push_back(parent);
@@ -819,19 +888,26 @@ void Canvas::pushTransform(float x, float y, float degrees, float sx, float sy) 
 
 void Canvas::popTransform() {
     if (impl_->transforms.empty()) throw std::logic_error("Missing Canvas::pushTransform");
-    impl_->frame().painter->SetTransform(impl_->transforms.back());
+    impl_->frame(false).painter->SetTransform(impl_->transforms.back());
     impl_->transforms.pop_back();
 }
 
 void Canvas::clip(float x, float y, float w, float h) {
-    impl_->frame().painter->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h),
-                                                D2D1_ANTIALIAS_MODE_ALIASED);
+    auto* dc=impl_->frame(false).painter.Get();
+    auto box=D2D1::RectF(x,y,x+w,y+h);
+    if(impl_->painting)dc->PushAxisAlignedClip(box,D2D1_ANTIALIAS_MODE_ALIASED);
+    else{
+        D2D1_MATRIX_3X2_F tr;
+        dc->GetTransform(&tr);
+        impl_->pendingClips.push_back({box,tr});
+    }
     ++impl_->clips;
 }
 
 void Canvas::unclip() {
     if (!impl_->clips) throw std::logic_error("Canvas::unclip without matching clip");
-    impl_->frame().painter->PopAxisAlignedClip();
+    if(impl_->painting)impl_->frame().painter->PopAxisAlignedClip();
+    else impl_->pendingClips.pop_back();
     --impl_->clips;
 }
 
@@ -1059,12 +1135,18 @@ std::span<const GpuTiming> Canvas::resolvedTimings() const {
 }
 
 void Canvas::spatial(const studio::Project& project,const studio::Space& space,float time,int selected) {
-    auto& f=impl_->frame();
+    auto& f=impl_->frame(false);
     if(f.lost||project.width<=0||project.height<=0)return;
     try {
+        bool direct=f.dx&&f.dx->allowDirect&&!impl_->painting&&!f.dx->pacing.nativePresent&&
+            impl_->covers(float(project.width),float(project.height));
+        if(!direct)impl_->frame();
+        if(f.dx)f.dx->directOutput=direct;
         RayScope scope(f.dx.get());
         auto* bitmap=f.spatial.render(f.device.Get(),f.drawStream,f.painter.Get(),f.counters,
                                       project,space,time,selected,f.software,impl_->spatialLimit,impl_->spatialOverrides);
+        if(!bitmap&&direct&&f.dx->pacing.nativePresent)return;
+        impl_->frame();
         const auto box=D2D1::RectF(0,0,float(project.width),float(project.height));
         f.painter->DrawBitmap(bitmap,&box,1.f,D2D1_INTERPOLATION_MODE_LINEAR,nullptr,nullptr);
     } catch(const GraphicsError& error) {

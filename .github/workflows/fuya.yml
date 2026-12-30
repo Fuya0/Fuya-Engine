@@ -16,7 +16,11 @@ concurrency:
 
 jobs:
   portable:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -27,12 +31,21 @@ jobs:
           cmake -S . -B .codex/linux -DFUYA_DESKTOP=OFF -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
           cmake --build .codex/linux --parallel 2
           ctest --test-dir .codex/linux --no-tests=error --output-on-failure --output-junit core.xml
+      - name: Measure portable scheduling on the current CPU
+        shell: bash
+        run: |
+          .codex/linux/fuya_tests --benchmark > .codex/linux/hardware.csv
+          cat .codex/linux/hardware.csv
+          awk -F, 'NR>1 {if ($7!=65536 || $8!=120 || $9!=149455 || $10<=0 || $12<$10) exit 1} END {if(NR!=4)exit 1}' .codex/linux/hardware.csv
+          lscpu | grep -E 'Architecture|Model name|CPU.s.:' > .codex/linux/cpu.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
-          name: portable-reports
+          name: portable-${{ matrix.runner }}-reports
           path: |
             .codex/linux/core.xml
+            .codex/linux/hardware.csv
+            .codex/linux/cpu.txt
             .codex/linux/.codex/qa/modules/*.csv
           include-hidden-files: true
           retention-days: 14
@@ -64,6 +77,11 @@ jobs:
             if ($total -ne [long]$row.qpc_end - [long]$row.qpc_begin -or [long]$row.qpc_freq -le 0) { throw 'Invalid physics timeline' }
           }
           Write-Host "Verified $expected physics samples"
+          & .codex/build-headless/Release/fuya_tests.exe --benchmark | Tee-Object -FilePath .codex/build-headless/hardware.csv
+          if ($LASTEXITCODE) { throw 'Portable workload failed' }
+          $rows = @(Import-Csv .codex/build-headless/hardware.csv)
+          if ($rows.Count -ne 3 -or ($rows | Where-Object { $_.visible -ne 149455 -or [double]$_.median_ms -le 0 })) { throw 'Missing hardware data' }
+          (Get-CimInstance Win32_Processor).Name | Set-Content .codex/build-headless/cpu.txt
       - name: Build both hosts and run noninteractive editor regressions
         if: matrix.profile == 'desktop'
         run: |
@@ -86,6 +104,8 @@ jobs:
           retention-days: 14
           path: |
             .codex/acceptance/headless.xml
+            .codex/build-headless/hardware.csv
+            .codex/build-headless/cpu.txt
             .codex/build/desktop.xml
             .codex/build*/.codex/qa/modules/*.csv
             .codex/build-headless/.codex/qa/physics/metrics.csv

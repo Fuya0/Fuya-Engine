@@ -1,9 +1,10 @@
-// Only the interior phases of a native scene use D3D12 ticks. A later
-// D3D11On12 frame query on the *same direct queue* owns readiness. No
-// query wait, CPU fence or frame-based guess at readback completion.
+// The primary render path records the scene, composition and frame-end
+// timestamps directly on the graphics queue. Its submission fence protects
+// the readback slot. Mixed editor views keep the D3D11 query envelope.
 class NativeStamps {
     static constexpr UINT count=12, marks=8;
-    using Ticks=std::array<UINT64,marks>;
+    static constexpr UINT stride=marks+1;
+    using Ticks=std::array<UINT64,stride>;
     struct Slot {std::uint64_t serial{};UINT next{};};
     std::array<Slot,count> slots_{};
     UINT active_=count,cursor_{};
@@ -20,7 +21,7 @@ class NativeStamps {
         queries_.Reset();results_.Reset();
         if(queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT||
            FAILED(queue->GetTimestampFrequency(&frequency_))||!frequency_)return false;
-        D3D12_QUERY_HEAP_DESC h{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,count*marks,0};
+        D3D12_QUERY_HEAP_DESC h{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,count*stride,0};
         if(FAILED(device->CreateQueryHeap(&h,IID_PPV_ARGS(&queries_))))return false;
         D3D12_HEAP_PROPERTIES mem{};
         mem.Type=D3D12_HEAP_TYPE_READBACK;
@@ -50,11 +51,21 @@ public:
         auto& s=slots_[active_];
         // Resolving a partially initialized query range is invalid. Retain
         // any issued queries until the enclosing frame retires.
-        if(!list||index!=s.next||index>=marks){s.next=marks+1;return;}
-        list->EndQuery(queries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,active_*marks+index);
+        if(!list||index!=s.next||index>=marks){s.next=stride+1;return;}
+        list->EndQuery(queries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,active_*stride+index);
         if(++s.next==marks)
-            list->ResolveQueryData(queries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,active_*marks,
+            list->ResolveQueryData(queries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,active_*stride,
                                    marks,results_.Get(),active_*sizeof(Ticks));
+    }
+    void frameEnd(ID3D12GraphicsCommandList* list){
+        if(active_==count||slots_[active_].next!=marks||!list)return;
+        // This list is submitted after any HUD flush, before the slot fence.
+        // Never resolve an uninitialized query if recording was interrupted.
+        const UINT index=active_*stride+marks;
+        list->EndQuery(queries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);
+        list->ResolveQueryData(queries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index,1,
+                               results_.Get(),SIZE_T(index)*sizeof(UINT64));
+        ++slots_[active_].next;
     }
     void cancel(){ // Only when the owning list is discarded before submission.
         if(active_!=count)slots_[active_]={};
@@ -64,18 +75,20 @@ public:
     void retire(std::uint64_t serial){
         for(auto& s:slots_)if(s.serial==serial){s={};return;}
     }
-    bool durations(std::uint64_t serial,std::array<float,marks-1>& phases) const{
+    bool durations(std::uint64_t serial,std::array<float,marks-1>& phases,float* full=nullptr) const{
         for(UINT i=0;i<count;++i){
             auto& slot=slots_[i];
-            if(slot.serial!=serial||slot.next!=marks)continue;
-            D3D12_RANGE range{i*sizeof(Ticks),(i+1)*sizeof(Ticks)};
+            const UINT n=full?stride:marks;
+            if(slot.serial!=serial||slot.next!=n)continue;
+            D3D12_RANGE range{i*sizeof(Ticks),i*sizeof(Ticks)+n*sizeof(UINT64)};
             void* memory{};
             if(FAILED(results_->Map(0,&range,&memory)))return false;
             Ticks t{};
-            std::memcpy(t.data(),static_cast<const unsigned char*>(memory)+range.Begin,sizeof(t));
+            std::memcpy(t.data(),static_cast<const unsigned char*>(memory)+range.Begin,n*sizeof(UINT64));
             D3D12_RANGE empty{};
             results_->Unmap(0,&empty);
-            if(t.back()<=t.front()||!std::is_sorted(t.begin(),t.end()))return false;
+            if(t[marks-1]<=t.front()||!std::is_sorted(t.begin(),t.begin()+n))return false;
+            if(full)*full=float(double(t.back()-t.front())*1000./double(frequency_));
             for(UINT j=0;j<marks-1;++j)
                 phases[j]=float(double(t[j+1]-t[j])*1000./double(frequency_));
             return true;
@@ -248,13 +261,14 @@ class GpuQueries {
         std::array<ComPtr<ID3D11Query>,queryCount> stamp;
         unsigned recorded{};
         bool live{},hasUI{};
+        UINT64 directFence{};
     };
     std::array<Record,ring> pool_{};
     std::array<GpuTiming,ring> completed_{};
     GpuTiming current_{};
     Record* active_{};
     unsigned count_{};
-    bool unsupported_{};
+    bool unsupported_{},deferred_{},direct_{};
 
     static bool init(ID3D11Device* device, Record& r) {
         if(r.interval)return true;
@@ -264,7 +278,28 @@ class GpuQueries {
         for(auto& q:r.stamp)if(FAILED(device->CreateQuery(&desc,&q)))return false;
         return true;
     }
-    bool resolve(ID3D11DeviceContext* gpu,Record& r) {
+    bool resolve(ID3D11DeviceContext* gpu,Record& r,UINT64 completed) {
+        if(r.directFence){
+            if(completed<r.directFence)return false;
+            auto& value=r.value;
+            std::array<float,7> phases{};
+            if(completed==UINT64_MAX||!native.durations(value.frame,phases,&value.totalMs)){
+                value.status=GpuStatus::Disjoint;
+                return true;
+            }
+            value.status=GpuStatus::Valid;
+            value.spatialMs=0;
+            for(float part:phases)value.spatialMs+=part;
+            // A second compatibility view after a direct primary frame
+            // shares the tail with the HUD. Never bill that work as UI.
+            value.viewMs=value.passes==1?value.spatialMs:value.totalMs;
+            if(value.passes==1)value.uiMs=std::max(0.f,value.totalMs-value.spatialMs);
+            value.prepareMs=phases[0];value.shadowMs=phases[1];
+            value.solidMs=phases[2];value.occlusionMs=phases[3];
+            value.foliageMs=phases[4];value.overlayMs=phases[5];
+            value.opaqueMs=phases[2]+phases[3]+phases[4]+phases[5];value.postMs=phases[6];
+            return true;
+        }
         constexpr auto async=D3D11_ASYNC_GETDATA_DONOTFLUSH;
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT info{};
         auto hr=gpu->GetData(r.interval.Get(),&info,sizeof(info),async);
@@ -335,31 +370,48 @@ public:
     NativeStamps native;
     GpuTiming current() const{return current_;}
     std::span<const GpuTiming> results() const{return {completed_.data(),count_};}
-    void begin(ID3D11Device* device,ID3D11DeviceContext* gpu,std::uint64_t serial,bool enabled,bool software) {
+    void begin(ID3D11Device* device,ID3D11DeviceContext* gpu,std::uint64_t serial,bool enabled,bool software,
+               bool defer=false,UINT64 completed=0) {
         count_=0;active_=nullptr;current_={};current_.frame=serial;
+        direct_=false;deferred_=defer;
         current_.health=monitor.read(enabled&&!software);
-        for(auto& r:pool_)if(r.live&&resolve(gpu,r)){
+        for(auto& r:pool_)if(r.live&&resolve(gpu,r,completed)){
             native.retire(r.value.frame);
             completed_[count_++]=r.value;
             r.live=false;
         }
         if(!enabled)return;
         if(software){current_.status=GpuStatus::Software;return;}
-        if(unsupported_){current_.status=GpuStatus::Unsupported;return;}
         for(auto& r:pool_)if(!r.live){
-            if(!init(device,r)){
-                unsupported_=true;
-                current_.status=GpuStatus::Unsupported;
-                return;
-            }
             current_.status=GpuStatus::Pending;
-            r.hasUI=false;r.recorded=9u;active_=&r;
-            gpu->Begin(r.interval.Get());
-            gpu->End(r.stamp[0].Get());
+            r.hasUI=false;r.recorded=0;r.directFence=0;active_=&r;
+            if(!defer)compatibility(gpu,device);
             return;
         }
         current_.status=GpuStatus::Busy;
     }
+    // Pick the timer when the first actual pass is known. A 2D or editor
+    // frame still has the complete compatibility query set available.
+    void compatibility(ID3D11DeviceContext* gpu,ID3D11Device* device=nullptr){
+        if(!active_||direct_||active_->recorded)return;
+        deferred_=false;
+        ComPtr<ID3D11Device> owner;
+        if(!device&&!active_->interval){gpu->GetDevice(&owner);device=owner.Get();}
+        if(unsupported_||!init(device,*active_)){
+            unsupported_=true;active_=nullptr;
+            current_.status=GpuStatus::Unsupported;
+            return;
+        }
+        active_->recorded=9u;
+        gpu->Begin(active_->interval.Get());
+        gpu->End(active_->stamp[0].Get());
+    }
+    bool direct(){
+        if(!deferred_||!active_)return false;
+        direct_=true;deferred_=false;
+        return true;
+    }
+    bool directActive()const{return direct_&&active_;}
     void temporal(unsigned age,unsigned edge,unsigned taps){
         current_.reconstructedEdge=std::max(current_.reconstructedEdge,edge);
         current_.ambientSamples=std::max(current_.ambientSamples,taps);
@@ -408,6 +460,7 @@ public:
     }
     void cache(const RenderCacheStats& stats){current_.cache=stats;}
     void stamp(ID3D11DeviceContext* gpu,unsigned index){
+        if(direct_)return;
         active_->recorded|=1u<<index;
         gpu->End(active_->stamp[index].Get());
     }
@@ -419,6 +472,7 @@ public:
             stamp(scene,offset(current_.passes)+1+boundary);
     }
     void beginSpatial(ID3D11DeviceContext* gpu) {
+        compatibility(gpu);
         if(active_&&current_.passes<maxPasses)stamp(gpu,offset(current_.passes));
     }
     void endSpatial(ID3D11DeviceContext* gpu,unsigned draws,unsigned triangles) {
@@ -431,10 +485,18 @@ public:
         active_->hasUI=true;
         stamp(gpu,start?1:2);
     }
-    void end(ID3D11DeviceContext* gpu) {
+    void end(ID3D11DeviceContext* gpu,ID3D12GraphicsCommandList* tail=nullptr,UINT64 ready=0) {
         if(!active_)return;
-        gpu->End(active_->stamp[3].Get());
-        gpu->End(active_->interval.Get());
+        if(direct_){
+            if(!tail||!ready)throw std::logic_error("Missing native timestamp retirement");
+            native.frameEnd(tail);
+            active_->directFence=ready;
+        }else{
+            compatibility(gpu);
+            if(!active_)return;
+            gpu->End(active_->stamp[3].Get());
+            gpu->End(active_->interval.Get());
+        }
         native.seal();
         active_->value=current_;active_->live=true;active_=nullptr;
     }

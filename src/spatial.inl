@@ -913,6 +913,7 @@ struct MapPool {
         check(device->CreateShaderResourceView(tex.Get(),nullptr,&t.view),"Create material view");
         // Texture preparation is on the owning render thread. Feeding the
         // immediate uploader avoids a second full mip chain in a deferred list.
+        if(currentBridge)currentBridge->uploads=true;
         auto* upload=currentBridge?currentBridge->immediate.Get():commands;
         upload->UpdateSubresource(tex.Get(),0,nullptr,pixels,w*4,0);
         if(cutoff>0&&cutoff<=1)ColorSource::maskMips(upload,tex.Get(),pixels,w,h,cutoff);
@@ -1019,6 +1020,7 @@ struct NativeMesh {
         check(dx.bridge->CreateWrappedResource(target.Get(),&flags,D3D12_RESOURCE_STATE_COPY_DEST,
               D3D12_RESOURCE_STATE_GENERIC_READ,IID_PPV_ARGS(&wrapped)),"Import native geometry");
         dx.bridge->AcquireWrappedResources(wrapped.GetAddressOf(),1);
+        dx.uploads=true;
         dx.immediate->CopySubresourceRegion(wrapped.Get(),0,0,0,0,vb,0,nullptr);
         if(ib)dx.immediate->CopySubresourceRegion(wrapped.Get(),0,indexStart,0,0,ib,0,nullptr);
         dx.bridge->ReleaseWrappedResources(wrapped.GetAddressOf(),1);
@@ -2472,7 +2474,7 @@ struct View {
     void to(List* cmd,UINT i,State state){
         barrier(cmd,textures[i].Get(),states[i],state);states[i]=state;
     }
-    void init(DxBridge& dx,ID2D1DeviceContext* painter,Size s){
+    void init(DxBridge& dx,Size s){
         size=s;
         auto* d=dx.device.Get();
         targets.init(d,D3D12_DESCRIPTOR_HEAP_TYPE_RTV,Count);
@@ -2512,10 +2514,15 @@ struct View {
         for(UINT i=0;i<2;++i){create(Past0+i,s.fw,s.fh,bgra);create(Depth0+i,s.fw,s.fh,linearZ);}
         if(s.glow){create(Light,s.fw/4,s.fh/4,bgra);create(Temp,s.fw/4,s.fh/4,bgra);}
         create(Final,s.fw,s.fh,bgra);
+    }
+    // Only offscreen, transformed and clipped views ever expose Final to 11.
+    void forOverlay(DxBridge& dx,ID2D1DeviceContext* painter){
+        if(bitmap)return;
         D3D11_RESOURCE_FLAGS flags{};flags.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
         check(dx.bridge->CreateWrappedResource(textures[Final].Get(),&flags,read,common,IID_PPV_ARGS(&shared)),"Wrap display");
         // A newly created wrapped resource is acquired. Release it before native use.
         dx.bridge->ReleaseWrappedResources(shared.GetAddressOf(),1);
+        dx.uploads=true;
         ComPtr<IDXGISurface> surface;
         check(shared.As(&surface),"Native viewport surface");
         auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
@@ -2548,7 +2555,17 @@ struct Programs {
         auto& code=shaders[key];
         if(!code){
             std::string_view n=entry;
-            const char* src=(n=="ambient"||n=="temporal"||n=="temporalVertex")?TemporalPass::code:
+            // A standard clamp/linear presentation pass preserves the
+            // composed BGRA8 image when reconstruction and output differ.
+            static constexpr char present[]=R"fuya(
+                Texture2D image:register(t0);
+                SamplerState edge:register(s0);
+                float4 finalDisplay(float4 pos:SV_Position,float2 uv:TEXCOORD0):SV_Target {
+                    return image.SampleLevel(edge,uv,0);
+                }
+            )fuya";
+            const char* src=n=="finalDisplay"?present:
+                (n=="ambient"||n=="temporal"||n=="temporalVertex")?TemporalPass::code:
                 (n=="horizontal"||n=="vertical"||n=="extract"||n=="grade")?FilmChain::hlsl:source;
             D3D_SHADER_MACRO defs[4]{};
             unsigned macros=0;
@@ -2957,17 +2974,20 @@ struct Recorder {
     void effects(TemporalHistory& history,const studio::PostFX& fx,float focus){
         const auto& s=target.size;
         auto screen=[&](const char* ps,UINT out,UINT w,UINT h,std::initializer_list<UINT> inputs,bool z=false){
+            const bool swap=out==Count;
             UINT tableBase=table(),idx=0;
             for(auto i:inputs){
                 if(i!=Count){target.to(cmd,i,read);view(tableBase+idx,i);}
                 ++idx;
             }
-            target.to(cmd,out,rt);
-            D3D12_CPU_DESCRIPTOR_HANDLE color[]{target.targets.at(out),target.targets.at(Depth0+history.next)};
+            if(swap)barrier(cmd,dx.active->target12.Get(),common,rt);
+            else target.to(cmd,out,rt);
+            D3D12_CPU_DESCRIPTOR_HANDLE color[]{swap?dx.active->rtv:target.targets.at(out),target.targets.at(Depth0+history.next)};
             if(z)target.to(cmd,Depth0+history.next,rt);
             cmd->OMSetRenderTargets(z?2:1,color,FALSE,nullptr);
             viewport(w,h);program("temporalVertex",ps,Programs::Screen,tableBase);
             cmd->DrawInstanced(3,1,0,0);++draws;++triangles;
+            if(swap)barrier(cmd,dx.active->target12.Get(),rt,common);
         };
         camera=constant(history.params);
         if(s.ao)screen("ambient",AO,s.w/2,s.h/2,{Count,Z});
@@ -2982,8 +3002,15 @@ struct Recorder {
             screen("horizontal",Temp,s.fw/4,s.fh/4,{Light});
             screen("vertical",Light,s.fw/4,s.fh/4,{Temp});
         }
-        screen("grade",Final,s.fw,s.fh,{now,s.glow?Light:Count,lens?Depth0+index:Count});
-        target.to(cmd,Final,read);
+        // Grade directly into a same-size swap image. A scaled window
+        // instead samples the exact same graded result as the 2D path.
+        const bool exact=dx.directOutput&&s.fw==dx.width&&s.fh==dx.height;
+        screen("grade",exact?Count:Final,s.fw,s.fh,{now,s.glow?Light:Count,lens?Depth0+index:Count});
+        if(!dx.directOutput)target.to(cmd,Final,read);
+        else if(!exact){
+            screen("finalDisplay",Count,dx.width,dx.height,{Final});
+            target.to(cmd,Final,common);
+        }
     }
 };
 } // namespace native
@@ -3035,7 +3062,7 @@ class Renderer {
     };
     std::vector<CachedView> cachedViews_;
     UINT64 viewFrame_{};
-    void useView(DxBridge& dx,ID2D1DeviceContext* painter,const native::View::Size& size){
+    void useView(DxBridge& dx,const native::View::Size& size){
         // Outstanding slots also own their views until their fence completes.
         // Never wait for a cache hit and never reuse prior temporal history.
         ++viewFrame_;
@@ -3061,7 +3088,7 @@ class Renderer {
             }
             if(!next){
                 next=std::make_shared<native::View>();
-                next->init(dx,painter,size);
+                next->init(dx,size);
             }
             view_=std::move(next);
             nativeLast_=false;
@@ -3104,7 +3131,8 @@ class Renderer {
         View::Size size{plan.width,plan.height,plan.outputWidth,plan.outputHeight,tileEdge,
             fog?UINT(camera.fogGrid.x):0u,fog?UINT(camera.fogGrid.y)*12:0u,camera.transport.x>0,
             grade.bloom>0,history.params.intensity>0,HiZPlan::choose(plan.width,plan.height,UINT_MAX)};
-        useView(dx,painter,size);
+        useView(dx,size);
+        if(!dx.directOutput)view_->forOverlay(dx,painter);
         if(!nativeLast_){history.params.settings.z=history.params.stationary=0;history.next=0;}
         slot.owners.emplace_back(view_);
         auto& v=*view_;
@@ -3120,7 +3148,7 @@ class Renderer {
         // before borrowing textures, without finishing a D3D11 command list.
         // A pre-submit retry can still consume the current bindings.
         image.instances.onNative();
-        dx.immediate->Flush();
+        if(dx.uploads||!nativeLast_||!dx.persistent)dx.flush();
         Recorder r(dx,p,v);
         r.materialSources(list_.images);
         r.sources.emplace(noiseField_.Get(),&list_.images.noise);
@@ -3425,6 +3453,8 @@ class Renderer {
         auto work=list_.work;
         work.mergedDraws+=r.merged;work.mergedShadows+=r.mergedShadow;
         work.commandLists=asynchronous?4u:1u;
+        const bool directTicks=dx.directOutput&&tracing&&timer.direct();
+        if(directTicks)++work.commandLists;
         work.hiZLevels=hz.rows?2u:0u;work.hiZTexels=hz.texels();
         work.indirectDraws=indirect.draws;work.occlusionCandidates=n;
         timer.schedule(work);
@@ -3433,7 +3463,11 @@ class Renderer {
         timer.temporal(history.age,displayEdge,size.ao?history.params.samples:0u);
         timer.geometry(list_.instances,0,list_.instances*UINT(sizeof(Instance)),r.draws-geometry);
         timer.beginSpatial(dx.immediate.Get());
-        dx.immediate->Flush();
+        // Hand back imported textures only after their native reads. The
+        // steady-state direct path has no compatibility commands to publish.
+        if(!dx.directOutput||dx.pacing.temporaryTextures||dx.pacing.textureImports||
+           (!directTicks&&timer.current().status==GpuStatus::Pending))dx.flush();
+        dx.pacing.nativeTiming=directTicks;
         dx.pacing.nativeDraws=r.draws;
         for(auto& [_,t]:list_.images.textures)if(t.resident)dx.pacing.nativeResidentBytes+=t.gpuBytes;
         r.lease.submitted=true;
@@ -3442,14 +3476,17 @@ class Renderer {
         check(dx.queue->Signal(dx.fence.Get(),++dx.sequence),"Return graphics resources");
         r.lease.retireAt=dx.sequence;
         check(r.lease.release(),"Return native textures");
-        dx.display=v.shared;
-        dx.bridge->AcquireWrappedResources(dx.display.GetAddressOf(),1);
-        v.states[Final]=common;
+        if(dx.directOutput)dx.pacing.nativePresent=1;
+        else{
+            dx.display=v.shared;
+            dx.bridge->AcquireWrappedResources(dx.display.GetAddressOf(),1);
+            v.states[Final]=common;
+        }
         timer.endSpatial(dx.immediate.Get(),r.draws,r.triangles);
         history.next=1-history.next;
         nativeLast_=true;textureCount=r.textured;
         timer.cache(cacheSnapshot());
-        return v.bitmap.Get();
+        return dx.directOutput?nullptr:v.bitmap.Get();
     }
     void init(ID3D11Device* d,bool software,DrawStream& stream){
         if(sceneContext_)return;
@@ -3982,8 +4019,8 @@ public:
         RecordingFence recordings;
         // With no worker or under pressure, append effects to the main list.
         // Small previews do not warrant a second context or queue submission.
-        if(effectsContext_&&resolution>=640&&(resolve||post)&&taskPool().stats().running<taskPool().workerCount()){
-            recordings.task=taskPool().trySubmit([&]{
+        if(effectsContext_&&resolution>=640&&(resolve||post)){
+            recordings.task=taskPool().tryAssist([&]{
                 auto* context=effectsContext_.Get();
                 context->RSSetState(state_.Get());
                 context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

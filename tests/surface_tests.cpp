@@ -56,6 +56,14 @@ int main()try{
         // Same gate while the host pumps messages. Never recycle a slot on
         // timeout, a stale event or the device-removal sentinel.
         using Status=fuya::FenceStatus;
+        using Coverage=fuya::FramePacing;
+        check(Coverage::covers(1440,810,0,0,1440,810,1,1,0,0,0,0));
+        check(Coverage::covers(1440,810,0,0,960,540,1.5f,1.5f,0,0,0,0));
+        check(!Coverage::covers(1440,810,0,0,960,540,1.5f,1.5f,0,0,1,0));
+        check(!Coverage::covers(1440,810,0,0,720,810,1,1,0,0,0,0));
+        check(!Coverage::covers(1440,810,0,0,1440,810,1,1,.01f,0,0,0));
+        check(!Coverage::covers(1440,810,0,0,1440,810,-1,1,0,0,1440,0));
+        check(!Coverage::covers(0,0,0,0,0,0,1,1,0,0,0,0));
         fuya::FramePacing wait;
         wait.planFence(52,108084,48,108083,48);
         check(wait.fenceTarget==52&&wait.fenceFrame==108084&&wait.fenceReason==1);

@@ -9,6 +9,8 @@ struct DxBridge {
         return length>0&&length<std::size(buf)&&_wcsicmp(buf,value)==0;
     }
     struct Frame {
+        ComPtr<ID3D12Resource> target12;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
         ComPtr<ID3D11Texture2D> back;
         ComPtr<ID2D1Bitmap1> target;
         ComPtr<ID3D11RenderTargetView> overlay;
@@ -19,7 +21,8 @@ struct DxBridge {
     struct Slot {
         UINT64 pending{},frame{};
         ComPtr<ID3D12CommandAllocator> allocator,computeAllocator;
-        std::array<ComPtr<ID3D12GraphicsCommandList>,4> lists;
+        // The last list resolves timestamps after any interop overlay.
+        std::array<ComPtr<ID3D12GraphicsCommandList>,5> lists;
         ComPtr<ID3D12DescriptorHeap> tables,scratch;
         ComPtr<ID3D12Resource> upload;
         BYTE* cpu{};
@@ -104,6 +107,19 @@ struct DxBridge {
     unsigned fixedLimit{};
     bool persistent{true},gpuBinding{true};
     int uma{-1},dedicatedMiB{-1};
+    unsigned adapterIndex{~0u},adapterVendor{},adapterDevice{};
+    static unsigned requestedAdapter(){
+        wchar_t value[12]{};
+        auto n=GetEnvironmentVariableW(L"FUYA_DXGI_ADAPTER",value,12);
+        if(!n)return ~0u;
+        if(n>5)throw std::invalid_argument("Invalid DXGI adapter index");
+        unsigned index=0;
+        for(DWORD i=0;i<n;++i){
+            if(value[i]<L'0'||value[i]>L'9')throw std::invalid_argument("Invalid DXGI adapter index");
+            index=index*10u+static_cast<unsigned>(value[i]-L'0');
+        }
+        return index;
+    }
     UINT rateTier{},rateTile{},rateMode{};
     PipelineCache cache;
     ComPtr<ID3D11Resource> display;
@@ -136,6 +152,24 @@ struct DxBridge {
     ComPtr<ID3D11On12Device> bridge;
     ComPtr<ID3D11DeviceContext> immediate;
     std::array<Frame,2> frames;
+    ComPtr<ID3D12DescriptorHeap> swapViews;
+    bool acquired{},directOutput{},uploads{};
+    const bool allowDirect=!setting(L"FUYA_NATIVE_PRESENT",L"0");
+    UINT width{},height{};
+    void flush(){
+        immediate->Flush();
+        ++pacing.bridgeFlushes;
+        uploads=false;
+    }
+    void acquire(ID2D1DeviceContext* painter){
+        if(acquired)return;
+        const auto start=Clock::now();
+        ID3D11Resource* r=active->back.Get();
+        bridge->AcquireWrappedResources(&r,1);
+        painter->SetTarget(active->target.Get());
+        acquired=true;++pacing.bridgeTargets;
+        pacing.acquireMs+=elapsed(start);
+    }
     Frame* active{};
     UINT64 sequence{};
     bool supported{},dxr{},compute{},reuse{};
@@ -148,6 +182,7 @@ struct DxBridge {
     void init(ID3D11Device** legacy,ID3D11DeviceContext** dc){
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"Create D3D12 factory");
+        const auto requested=requestedAdapter();
         // Prefer a DXR adapter when available; otherwise retain DXGI display
         // order to avoid a discrete/integrated cross-adapter present.
         for(UINT i=0;;++i){
@@ -157,6 +192,7 @@ struct DxBridge {
             check(hr,"Enumerate D3D12 adapters");
             DXGI_ADAPTER_DESC1 desc{};check(adapter->GetDesc1(&desc),"Read D3D12 adapter");
             if(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;
+            if(requested!=~0u&&requested!=i)continue;
             ComPtr<ID3D12Device> candidate;
             if(FAILED(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&candidate))))continue;
             D3D12_FEATURE_DATA_D3D12_OPTIONS5 caps{};
@@ -165,6 +201,7 @@ struct DxBridge {
             if(!device||ray){
                 device=candidate;
                 dedicatedMiB=static_cast<int>(desc.DedicatedVideoMemory>>20);
+                adapterIndex=i;adapterVendor=desc.VendorId;adapterDevice=desc.DeviceId;
             }
             if(ray){supported=true;break;}
         }
@@ -281,6 +318,7 @@ struct DxBridge {
         if(admissionStart==Clock::time_point{}){
             const double priorWait=pacing.fenceMs;
             pacing={};warned=false;
+            pacing.adapterIndex=adapterIndex;pacing.adapterVendor=adapterVendor;pacing.adapterDevice=adapterDevice;
             pacing.uma=uma;pacing.dedicatedMiB=dedicatedMiB;pacing.vrsTier=rateTier;
             admissionStart=entered;
             for(const auto& s:pool)if(s.pending>done)++pacing.depth;
@@ -320,21 +358,26 @@ struct DxBridge {
         admissionStart={};
         return true;
     }
-    void release(){
+    void release(ID3D12GraphicsCommandList* tail=nullptr){
         if(!active)return;
+        bool dirty=acquired||display||uploads;
 #ifdef FUYA_RAY_SHADERS
         for(auto& pass:slot->probes)if(pass.acquired){
             bridge->ReleaseWrappedResources(pass.wrapped.GetAddressOf(),1);
-            pass.acquired=false;
+            pass.acquired=false;dirty=true;
         }
 #endif
         if(display){
             bridge->ReleaseWrappedResources(display.GetAddressOf(),1);
             display.Reset();
         }
-        ID3D11Resource* r=active->back.Get();
-        bridge->ReleaseWrappedResources(&r,1);
-        immediate->Flush();
+        if(acquired){
+            ID3D11Resource* r=active->back.Get();
+            bridge->ReleaseWrappedResources(&r,1);
+            acquired=false;
+        }
+        if(dirty)flush();
+        if(tail)submit(tail);
         active=nullptr;
         pacing.psoHits=cache.hits;pacing.psoMisses=cache.misses;
         check(queue->Signal(fence.Get(),++sequence),"Finish D3D12 frame");
@@ -356,6 +399,7 @@ struct DxBridge {
     void finishDrain(){
         if(!draining||completedValue()<draining)throw std::logic_error("Incomplete D3D12 drain");
         for(auto& frame:frames){
+            frame.target12.Reset();
             frame.target.Reset();
             frame.overlay.Reset();
             frame.back.Reset();
@@ -389,21 +433,35 @@ struct DxBridge {
     }
     void bind(IDXGISwapChain1* swap,ID3D11Device* legacy,ID2D1DeviceContext* painter,const D2D1_BITMAP_PROPERTIES1& props){
         if(!chain)check(swap->QueryInterface(IID_PPV_ARGS(&chain)),"Query D3D12 swap chain");
+        if(!swapViews){
+            D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,UINT(frames.size()),
+                D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
+            check(device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&swapViews)),"Create native swap descriptors");
+        }
+        const auto stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         for(UINT i=0;i<frames.size();++i){
             auto& frame=frames[i];
-            ComPtr<ID3D12Resource> buffer;
+            auto& buffer=frame.target12;
             check(swap->GetBuffer(i,IID_PPV_ARGS(&buffer)),"Get D3D12 back buffer");
+            auto size=buffer->GetDesc();width=UINT(size.Width);height=size.Height;
+            frame.rtv={swapViews->GetCPUDescriptorHandleForHeapStart().ptr+SIZE_T(i)*stride};
+            device->CreateRenderTargetView(buffer.Get(),nullptr,frame.rtv);
             D3D11_RESOURCE_FLAGS flags{};flags.BindFlags=D3D11_BIND_RENDER_TARGET;
-            check(bridge->CreateWrappedResource(buffer.Get(),&flags,D3D12_RESOURCE_STATE_RENDER_TARGET,
+            // Both ends of the interop interval are PRESENT. The native
+            // pass does its own PRESENT -> RTV -> PRESENT transitions.
+            check(bridge->CreateWrappedResource(buffer.Get(),&flags,D3D12_RESOURCE_STATE_PRESENT,
                 D3D12_RESOURCE_STATE_PRESENT,IID_PPV_ARGS(&frame.back)),"Wrap D3D12 swap target");
+            ID3D11Resource* initial=frame.back.Get();
+            bridge->ReleaseWrappedResources(&initial,1);
             check(legacy->CreateRenderTargetView(frame.back.Get(),nullptr,&frame.overlay),"Create D3D12 overlay");
             ComPtr<IDXGISurface> surface;
             check(frame.back.As(&surface),"Get D3D12 HUD surface");
             check(painter->CreateBitmapFromDxgiSurface(surface.Get(),&props,&frame.target),"Wrap D3D12 HUD");
-
         }
+        // A new wrapped resource is initially acquired by D3D11On12.
+        immediate->Flush();
     }
-    void begin(ID2D1DeviceContext* painter,UINT64 frameNumber){
+    void begin(UINT64 frameNumber){
         auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
         slot=&pool[cursor];
         slot->frame=frameNumber;
@@ -413,11 +471,8 @@ struct DxBridge {
         const auto opened=Clock::now();
         auto& frame=frames[chain->GetCurrentBackBufferIndex()];
         active=&frame;dxr=compute=reuse=false;
-        ID3D11Resource* r=frame.back.Get();
-        bridge->AcquireWrappedResources(&r,1);
-        painter->SetTarget(frame.target.Get());
+        directOutput=false;
         pacing.allocatorMs=ms(ready,opened);
-        pacing.acquireMs=ms(opened,Clock::now());
     }
 #ifdef FUYA_RAY_SHADERS
     bool trace(ID3D11Device* legacy,ID3D11DeviceContext* deferred,const NativeRays::Vec& grid,
@@ -441,7 +496,7 @@ struct DxBridge {
                 check(commands->Close(),"Record D3D12 ray commands");
                 // Ordered after the frame timestamp and before the shared raster
                 // pass. The hit cache remains acquired through ExecuteCommandList.
-                immediate->Flush();
+                flush();
                 ID3D12CommandList* lists[]{commands.Get()};
                 queue->ExecuteCommandLists(1,lists);
                 probe.ready=true;probe.grid=grid;probe.config=config;

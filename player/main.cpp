@@ -701,8 +701,8 @@ struct FrameBudget {
 // Test instrumentation must not stall Present on writes to a busy disk.
 // The consumer never touches the scene, renderer or live sample streams.
 class RuntimeLog {
-    using Batch=std::array<std::string,4>;
-    std::array<std::ofstream,4> files_;
+    using Batch=std::array<std::string,5>;
+    std::array<std::ofstream,5> files_;
     std::mutex lock_;
     std::condition_variable changed_;
     std::deque<Batch> queue_;
@@ -748,19 +748,19 @@ public:
     double longestMs{};
     size_t highWater{};
     void start(const fs::path& dir){
-        constexpr const char* names[]{"frames.csv","gpu.csv","physics.csv","memory.csv"};
+        constexpr const char* names[]{"frames.csv","gpu.csv","physics.csv","memory.csv","stalls.csv"};
         for(size_t i=0;i<files_.size();++i){
             files_[i].exceptions(std::ios::failbit|std::ios::badbit);
             files_[i].open(dir/names[i],std::ios::binary|std::ios::trunc);
         }
         writer_=std::thread([this]{consume();});
     }
-    void push(std::string frames,std::string gpu,std::string steps,std::string memory){
+    void push(std::string frames,std::string gpu,std::string steps,std::string memory,std::string stalls){
         {
             std::lock_guard guard(lock_);
             if(failure_)std::rethrow_exception(failure_);
             if(queue_.size()>=32)throw std::runtime_error("Trace writer exceeded its bounded backlog");
-            queue_.push_back({std::move(frames),std::move(gpu),std::move(steps),std::move(memory)});
+            queue_.push_back({std::move(frames),std::move(gpu),std::move(steps),std::move(memory),std::move(stalls)});
             highWater=std::max(highWater,queue_.size());
         }
         changed_.notify_one();
@@ -807,7 +807,10 @@ FrameTimeStats runtimeDurations(std::size_t expected){
 struct RuntimeTrace {
     RuntimeStress load;
     RuntimeLog log;
-    std::ostringstream frames,gpu,memory;
+    std::ostringstream frames,gpu,memory,stalls;
+    // A fence can reference an older submission. Never borrow timings from
+    // the same-numbered CPU frame or wait for a not-yet-ready query.
+    std::array<GpuTiming,16> recentGpu{};
 #ifdef FUYA_ALLOCATION_AUDIT
     static constexpr bool auditing=true;
 #else
@@ -839,6 +842,8 @@ struct RuntimeTrace {
     ULONG64 cycleBegin{},cycleUpdate{},cycleDraw{},cyclePresent{};
     std::uint64_t count{},valid{},wins{},reloads{},requests{},loaded{},totalTicks{},totalSteps{},calls{},rpSteps{};
     std::uint64_t nativeFrames{},temporaryTextures{},fieldCopies{},bridgeLists{},deferred{},overruns{};
+    std::uint64_t nativeOutput{},nativeTiming{},bridged{},flushes{},over50{},over100{},runtimeDelays{};
+    unsigned adapterIndex{~0u},renderEdge{},resolveEdge{};
     std::unique_ptr<Stage> incoming;
     bool swapped{},started{};
     double elapsed{},dropped{},lastDropped{},waitBefore{},loadMs{};
@@ -854,7 +859,9 @@ struct RuntimeTrace {
             f.setf(std::ios::fixed,std::ios::floatfield);
             f.precision(6);
         };
-        format(summary);format(frames);format(gpu);format(memory);
+        format(summary);format(frames);format(gpu);format(memory);format(stalls);
+        stalls<<"frame,wall_ms,update_ms,physics_ms,begin_ms,record_ms,present_ms,fence_ms,deferrals,source_frame,"
+                "source_valid,source_ms,solid_ms,foliage_ms,post_ms,queued,helpers,assist_yields,thread_cycles,reload\n";
         memory<<"frame,active_s,tag,live_bytes,peak_bytes,growth_bytes,allocations,frees,failures,cpp_audit,private_bytes,handles\n";
         summary.open(dir/"summary.csv",std::ios::trunc);
         log.start(dir);
@@ -870,9 +877,11 @@ struct RuntimeTrace {
                 "asset_wait_ms,texture_uploads,model_uploads,texture_bytes,mesh_bytes,target_bytes,"
                 "memory_sample,private_bytes,working_bytes,handles,win,tour,scene,score,"
                 "cold,active_s,texture_hits,model_hits,pipeline_init_ms,shader_hits,shader_misses,pso_hits,pso_misses,thread_priority,temporary_textures,field_copies,"
-                "fence_target,fence_before,fence_after,fence_source,fence_deferrals,fence_progress,fence_reason,fence_max_gap_ms,fence_overshoots,bridge_lists,prepass_draws,prepass_triangles\n";
+                "fence_target,fence_before,fence_after,fence_source,fence_deferrals,fence_progress,fence_reason,fence_max_gap_ms,fence_overshoots,bridge_lists,prepass_draws,prepass_triangles,"
+                "native_output,native_timing,bridge_targets,bridge_flushes,adapter_index,task_active,task_pending,"
+                "helpers,assists,assist_denied,assist_yields,local_slices\n";
         gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
-             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms\n";
+             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms,gpu_process_pct,gpu_age_ms,health_sample\n";
     }
     void start(){
         previous=origin=now();
@@ -934,6 +943,23 @@ struct RuntimeTrace {
         const auto cycleEnd=cycles();
         const auto t=canvas.gpuTiming();
         const auto pacing=canvas.framePacing();
+        const auto tasks=taskPool().stats();
+        if(!count){
+            adapterIndex=pacing.adapterIndex;
+            renderEdge=canvas.spatialResolution();
+            resolveEdge=t.reconstructedEdge;
+        }else{
+            if(adapterIndex!=pacing.adapterIndex||renderEdge!=canvas.spatialResolution()||resolveEdge!=t.reconstructedEdge)
+                throw std::runtime_error("Runtime adapter or render dimensions changed");
+            const auto duration=ms(end-previous);
+            over50+=duration>50.;
+            over100+=duration>100.;
+            runtimeDelays+=pacing.fenceMs>=50.;
+        }
+        nativeOutput+=pacing.nativePresent!=0;
+        nativeTiming+=pacing.nativeTiming!=0;
+        bridged+=pacing.bridgeTargets;
+        flushes+=pacing.bridgeFlushes;
         nativeFrames+=pacing.nativeDraws!=0;
         temporaryTextures+=pacing.temporaryTextures;
         fieldCopies+=pacing.fieldCopies;
@@ -988,12 +1014,28 @@ struct RuntimeTrace {
         // Query completion is asynchronous. Use the GPU's submission ID,
         // never the current frame or a zero substituted for a missing value.
         for(const auto& v:canvas.resolvedTimings()){
-            if(v.status==GpuStatus::Valid&&v.passes&&v.totalMs>0)++valid;
+            if(v.status==GpuStatus::Valid&&v.passes&&v.totalMs>0){
+                ++valid;
+                recentGpu[v.frame%recentGpu.size()]=v;
+            }
             gpu<<v.frame<<','<<t.frame<<','<<int(v.status)<<','<<v.totalMs<<','<<v.spatialMs<<','
                <<v.prepareMs<<','<<v.shadowMs<<','<<v.opaqueMs<<','<<v.postMs<<','
                <<v.health.busyPct<<','<<v.health.clockMHz<<','<<v.health.temperatureC<<','
                <<v.health.localUsedMiB<<','<<v.health.localBudgetMiB<<','
-               <<v.solidMs<<','<<v.occlusionMs<<','<<v.foliageMs<<','<<v.overlayMs<<'\n';
+               <<v.solidMs<<','<<v.occlusionMs<<','<<v.foliageMs<<','<<v.overlayMs<<','
+               <<v.health.processBusyPct<<','<<v.health.ageMs<<','<<v.health.sample<<'\n';
+        }
+        if(count>1&&ms(end-previous)>50.){
+            const auto source=pacing.fenceReason?pacing.fenceFrame:0;
+            const auto& prior=recentGpu[source%recentGpu.size()];
+            const bool matched=source&&prior.frame==source&&source<t.frame;
+            stalls<<t.frame<<','<<ms(end-previous)<<','<<ms(draw-update)<<','<<s.physicsMs<<','
+                  <<ms(record-draw)<<','<<ms(present-record)<<','<<ms(end-present)<<','<<pacing.fenceMs<<','
+                  <<pacing.fenceDeferrals<<','<<source<<','<<matched<<',';
+            if(matched)stalls<<prior.totalMs<<','<<prior.solidMs<<','<<prior.foliageMs<<','<<prior.postMs;
+            else stalls<<",,,";
+            stalls<<','<<tasks.queued<<','<<tasks.helpers<<','<<tasks.assistYields<<','
+                  <<cycleEnd-cycleBegin<<','<<swapped<<'\n';
         }
         const auto pending=incoming?incoming->streaming().pendingBytes:0;
         // Consecutive end-of-Present boundaries include instrumentation.
@@ -1024,9 +1066,12 @@ struct RuntimeTrace {
               <<pacing.fenceTarget<<','<<pacing.fenceBefore<<','<<pacing.fenceAfter<<','<<pacing.fenceFrame<<','
               <<pacing.fenceDeferrals<<','<<pacing.fenceProgress<<','<<pacing.fenceReason<<','
               <<pacing.fenceMaxGapMs<<','<<pacing.fenceOvershoots<<','<<pacing.bridgeLists<<','
-              <<pacing.prepassDraws<<','<<pacing.prepassTriangles<<'\n';
+              <<pacing.prepassDraws<<','<<pacing.prepassTriangles<<','
+              <<pacing.nativePresent<<','<<pacing.nativeTiming<<','<<pacing.bridgeTargets<<','<<pacing.bridgeFlushes<<','
+              <<adapterIndex<<','<<tasks.running<<','<<tasks.queued<<','<<tasks.helpers<<','<<tasks.assists<<','
+              <<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<'\n';
         if(sample||count%128==0||elapsed>=requested)
-            log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows(),std::move(memory).str());
+            log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows(),std::move(memory).str(),std::move(stalls).str());
         previous=end;
         if(elapsed<requested)return false;
         load.finishRuntimeSamples();
@@ -1035,14 +1080,20 @@ struct RuntimeTrace {
         if(!totalTicks||!calls||!rpSteps||(requested>=10&&!reloads)||(requested>=60&&!wins))
             throw std::runtime_error("Runtime coverage incomplete");
         summary<<"seconds,frames,ticks,physics_steps,rp_steps,lua_calls,wins,requests,reloads,async_assets,"
-                 "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms,cpp_audit,fence_deferrals,fence_overshoots,bridge_lists,mean_fps,p99_ms,low_fps,over_60,bursts_60,longest_60,peak_ms\n"
+                 "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms,cpp_audit,fence_deferrals,fence_overshoots,bridge_lists,mean_fps,p99_ms,low_fps,over_60,bursts_60,longest_60,peak_ms,"
+                 "render_edge,resolve_edge,adapter_index,gpu_vendor,gpu_device,uma,dedicated_mib,native_output,native_timing,"
+                 "bridge_targets,bridge_flushes,over50,over100,fences50,workers,helper_limit,peak_helpers,assists,assist_denied,assist_yields,local_slices\n"
                <<elapsed<<','<<count<<','<<totalTicks<<','<<totalSteps<<','<<rpSteps<<','<<calls<<','
                <<wins<<','<<requests<<','<<reloads<<','<<loaded<<','<<valid<<','<<dropped<<','
                <<freq<<','<<thread<<','<<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','
                <<count-1<<','<<ms(firstPresent-origin)<<','<<ms(end-origin)*.001<<','
                <<nativeFrames<<','<<temporaryTextures<<','<<fieldCopies<<','<<log.highWater<<','<<log.longestMs<<','<<auditing<<','<<deferred<<','<<overruns<<','<<bridgeLists<<','
                <<1000./distribution.mean<<','<<distribution.p99<<','<<distribution.lowFps<<','
-               <<distribution.overBudget<<','<<distribution.bursts<<','<<distribution.longest<<','<<distribution.peak<<'\n';
+               <<distribution.overBudget<<','<<distribution.bursts<<','<<distribution.longest<<','<<distribution.peak<<','
+               <<renderEdge<<','<<resolveEdge<<','<<adapterIndex<<','<<pacing.adapterVendor<<','<<pacing.adapterDevice<<','
+               <<pacing.uma<<','<<pacing.dedicatedMiB<<','<<nativeOutput<<','<<nativeTiming<<','<<bridged<<','<<flushes<<','
+               <<over50<<','<<over100<<','<<runtimeDelays<<','<<tasks.workers<<','<<tasks.helperLimit<<','<<tasks.peakHelpers<<','
+               <<tasks.assists<<','<<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<'\n';
         summary.close();
         // This court uses a ground contact texture on every native pass.
         // Repeated short checkouts accumulate return-fence work in 11on12.
@@ -1472,7 +1523,7 @@ int run(HINSTANCE instance, const Options& options) {
             }
             if(window.quit)break;
             GetClientRect(window.handle,&client);
-            if(window.minimized||GetForegroundWindow()!=window.handle)scheduling.active(false);
+            if(window.minimized||(!smoke&&GetForegroundWindow()!=window.handle))scheduling.active(false);
             if(window.minimized||client.right<=0||client.bottom<=0){
                 canvas.resize(0,0);
             }else{
@@ -1932,8 +1983,24 @@ int run(HINSTANCE instance, const Options& options) {
 }
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     fuya::diagnostics::install(fuya::diagnostics::Host::Player);
+#if FUYA_TEST_ROUTES
+    if(arguments&&std::wstring_view(arguments)==L"--probe-adapters"){
+        try{
+            std::filesystem::create_directories(".codex/qa");
+            std::ofstream out(".codex/qa/adapters.csv");
+            out<<"index,vendor,device,subsystem,revision,dedicated_mib,software,dx12\n";
+            for(auto a:fuya::Canvas::adapters())
+                out<<a.index<<','<<a.vendor<<','<<a.device<<','<<a.subsystem<<','<<a.revision<<','
+                   <<a.dedicatedMiB<<','<<a.software<<','<<a.dx12<<'\n';
+            out.close();
+            return out?0:1;
+        }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
+    }
+#else
+    (void)arguments;
+#endif
     const Options options;
     if(options.invalid){std::fputs("Invalid route arguments (court 1..1800 s, runtime 1..7200 s).\n",stderr);return 2;}
 #if !FUYA_TEST_ROUTES

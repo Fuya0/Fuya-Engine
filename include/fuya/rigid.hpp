@@ -186,7 +186,7 @@ struct Simulation {
     void setStepTracing(bool enabled){traceSteps_=enabled;}
     // 0 = automatic. The calling thread participates. This is an upper
     // bound, never a requirement for making forward progress.
-    void setWorkers(unsigned limit){workerLimit_=std::min(limit,8u);workerCooldown_=0;}
+    void setWorkers(unsigned limit){workerLimit_=std::min(limit,8u);workerCooldown_=workerBackoff_=0;}
     unsigned workerLimit()const{return workerLimit_;}
     const auto& touching()const{return contacts_;}
     bool impulse(int id,V3 momentum);
@@ -219,7 +219,7 @@ private:
     bool spatial_{},jumpHeld_{},canSleep_{true},traceSteps_{};
     SolverStats stats_{};
     unsigned workerLimit_{};
-    unsigned workerCooldown_{};
+    unsigned workerCooldown_{},workerBackoff_{};
     // Value semantics are deliberate. Rewind must restore the same impulses,
     // sleep timers and connectivity as the original simulation.
     using Key=std::pair<int,int>;

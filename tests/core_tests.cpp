@@ -1,6 +1,8 @@
 #include "fuya/core.hpp"
 
 #include <cmath>
+#include <chrono>
+#include <string_view>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -249,6 +251,126 @@ void testTasks() {
         } catch (const std::logic_error&) {}
     }
     check(finalResult.get() == 29, "pool destruction drains accepted tasks");
+    // A helper may borrow a worker for several barriers. Once demand
+    // reaches that worker, a parked helper must yield even without a
+    // subsequent barrier. No pool lock may be held during a callback.
+    {
+        TaskPool limited(2);
+        auto lease=std::make_shared<AssistGroup>();
+        std::promise<void> helperStarted,keepBusy;
+        auto busy=keepBusy.get_future().share();
+        auto assist=limited.tryAssist([lease,&helperStarted]{
+            helperStarted.set_value();
+            lease->wait(0);
+            return lease->stopped();
+        },Priority::Normal,lease);
+        check(assist.has_value(),"idle lease rejected");
+        helperStarted.get_future().get();
+        auto second=limited.tryAssist([]{},Priority::Normal,std::make_shared<AssistGroup>());
+        std::promise<void> occupying;
+        auto heldLane=limited.submit([busy,&occupying]{occupying.set_value();busy.wait();});
+        occupying.get_future().get();
+        auto render=limited.submit([]{return 7;},Priority::Render);
+        // Submitting the waiting client synchronously signals the group.
+        // The worker may be descheduled for an arbitrary time afterwards.
+        const bool signalled=lease->stopped();
+        keepBusy.set_value();
+        lease->stop();
+        auto interrupted=assist->get();
+        heldLane.get();
+        limited.waitIdle();
+        const auto st=limited.stats();
+        check(!second&&signalled&&render.get()==7&&interrupted&&st.assists==1&&st.assistDenied==1&&
+              st.assistYields==1&&!st.helpers&&st.peakHelpers==1&&st.submitted==st.completed,
+              "leased workers must leave a free lane and return under pressure");
+    }
+    {
+        TaskPool limited(2);
+        limited.setHelperLimit(0);
+        check(!limited.tryAssist([]{}),"disabled helper accepted");
+        std::size_t chunks{};
+        limited.parallelFor(127,3,[&](auto,auto){
+            check(std::this_thread::get_id()==caller,"disabled helper ran on worker");
+            ++chunks;
+        });
+        check(chunks==43&&limited.stats().assistedLocally==2&&
+              limited.submit([]{return 7;}).get()==7,"required jobs survive helper ceiling");
+        // A future can become ready before its worker returns the slot.
+        limited.waitIdle();
+        limited.setHelperLimit(42);
+        auto lease=std::make_shared<AssistGroup>();
+        auto task=limited.tryAssist([lease]{
+            lease->wait(0);
+            return lease->stopped();
+        },Priority::Normal,lease);
+        limited.setHelperLimit(0);
+        const bool signalled=lease->stopped();
+        lease->stop(); // also release the callback on a failed assertion
+        check(task&&signalled&&task->get(),
+              "changing the limit did not interrupt a parked helper");
+        limited.waitIdle();
+        check(!limited.stats().helpers&&limited.stats().helperLimit==0,
+              "lowering the limit left stale permits");
+    }
+    {
+        TaskPool limited(1);
+        auto lease=std::make_shared<AssistGroup>();
+        auto task=limited.tryAssist([lease]{lease->wait(0);},Priority::Normal,lease);
+        limited.close();
+        check(task&&lease->stopped(),"close must wake a pending or running lease");
+        task->get();
+        limited.waitIdle();
+        check(!limited.stats().helpers,"helper count leaked on close");
+    }
+    {
+        // Keep both queues nonempty before releasing the single worker.
+        TaskPool fair(1,64);
+        std::promise<void> startedFair, releaseFair;
+        auto gateFair=releaseFair.get_future().share();
+        auto hold=fair.submit([gateFair,&startedFair]{startedFair.set_value();gateFair.wait();});
+        startedFair.get_future().get();
+        int executed=0;
+        auto bg=fair.submit([&]{return executed;},Priority::Background);
+        auto normalJob=fair.submit([&]{return executed;},Priority::Normal);
+        for(int i=0;i<40;++i)fair.submit([&]{++executed;},Priority::Render);
+        releaseFair.set_value();hold.get();
+        fair.waitIdle();
+        check(bg.get()<=16&&normalJob.get()<=8&&executed==40,"background starvation");
+    }
+    // The initiating thread executes a lane too. Nested required work
+    // must not queue behind a helper waiting on that same lane.
+    {
+        TaskPool ranges(1);
+        std::promise<void> releaseLane;
+        auto gateLane=releaseLane.get_future().share();
+        bool local=false;
+        ranges.parallelFor(2,1,[&](std::size_t first,std::size_t){
+            if(first){gateLane.wait_for(std::chrono::seconds(4));return;}
+            auto nestedLane=ranges.submit([]{return std::this_thread::get_id();});
+            auto status=nestedLane.wait_for(std::chrono::seconds(1));
+            releaseLane.set_value();
+            local=status==std::future_status::ready&&nestedLane.get()==caller;
+        });
+        ranges.waitIdle();
+        check(local&&ranges.stats().inlined==1,"parallel caller queued behind its own helper");
+    }
+    {
+        // A spare slot still permits speculative async work. Neither
+        // throwing from the range nor cancelling it leaves a stale scope.
+        TaskPool ranges(2);
+        bool asyncChild=false,blockedDrain=false;
+        try{
+            ranges.parallelFor(1,1,[&](auto first,auto){
+                auto child=ranges.trySubmit([]{return std::this_thread::get_id();});
+                asyncChild=child&&child->get()!=caller;
+                try{ranges.waitIdle();}catch(const std::logic_error&){blockedDrain=true;}
+                if(!first)throw std::range_error("owner lane failed");
+            });
+        }catch(const std::range_error&){}
+        ranges.waitIdle();
+        check(asyncChild&&blockedDrain&&ranges.submit([]{return std::this_thread::get_id();}).get()!=caller,
+              "asynchronous child refused despite spare capacity or range context leaked");
+    }
     check(&taskPool() == &taskPool(), "shared scheduler identity");
 }
 
@@ -393,8 +515,73 @@ void testSweep() {
 }
 } // namespace
 
-int main() {
+// A deterministic broad-phase workload shared by hosted CI and developer
+// machines. Report measurements independently of renderer acceptance.
+void benchmarkHardware() {
+    using namespace fuya;
+#if defined(_WIN32)
+    constexpr auto platform="windows";
+#elif defined(__linux__)
+    constexpr auto platform="linux";
+#elif defined(__APPLE__)
+    constexpr auto platform="macos";
+#else
+    constexpr auto platform="other";
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr auto arch="arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    constexpr auto arch="x64";
+#else
+    constexpr auto arch="other";
+#endif
+    constexpr std::size_t count=65536, rounds=120;
+    std::vector<unsigned> hits(count), reference(count);
+    auto advance=[](std::size_t id){
+        // All positions are bounded integers, independent of FP contraction.
+        int x=int(id%256)*32-4096,z=int(id/256)*32-4096;
+        int vx=int(id%37)-18,vz=int(id%43)-21,r=int(id%17)+1;
+        unsigned visible=0;
+        for(int tick=0;tick<16;++tick){
+            x+=vx;z+=vz;
+            if(x+r>=4096||x-r<=-4096)vx=-vx;
+            if(z+r>=4096||z-r<=-4096)vz=-vz;
+            visible+=z+r>0&&z-r<3072&&x-r<z&&x+r>-z;
+        }
+        return visible;
+    };
+    std::uint64_t expected=0;
+    for(std::size_t i=0;i<count;++i)expected+=(reference[i]=advance(i));
+    if(expected!=149455u)throw std::runtime_error("Incorrect reference culling");
+    std::cout<<"schema,platform,arch,logical,mode,workers,items,rounds,visible,median_ms,p95_ms,p99_ms,max_ms,submitted,inlined\n";
+    for(unsigned mode=0;mode<3;++mode){
+        const auto workers=mode<2?std::size_t(mode):TaskPool::defaultWorkers();
+        TaskPool pool(workers);
+        std::array<double,rounds> sample{};
+        for(std::size_t n=0;n<rounds+10;++n){
+            std::fill(hits.begin(),hits.end(),~0u);
+            auto start=std::chrono::steady_clock::now();
+            pool.parallelFor(count,1024,[&](std::size_t a,std::size_t b){
+                for(auto i=a;i<b;++i)hits[i]=advance(i);
+            });
+            auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            if(n>=10)sample[n-10]=ms;
+            if(hits!=reference)throw std::runtime_error("Hardware sweep changed the simulation");
+        }
+        const auto timings=summarizeFrames(sample);
+        auto state=pool.stats();
+        if(timings.count!=rounds||state.failed||state.workers!=workers)
+            throw std::runtime_error("Hardware sweep incomplete");
+        std::cout<<"1,"<<platform<<','<<arch<<','<<std::thread::hardware_concurrency()<<','
+                 <<(mode==0?"serial":mode==1?"one":"auto")<<','<<state.workers<<','<<count<<','
+                 <<rounds<<','<<expected<<','<<timings.p50<<','<<timings.p95<<','<<timings.p99
+                 <<','<<timings.peak<<','<<state.submitted<<','<<state.inlined<<'\n';
+    }
+}
+
+int main(int argc,char** argv) {
     try {
+        if(argc==2&&std::string_view(argv[1])=="--benchmark"){benchmarkHardware();return 0;}
         using E=fuya::LifecycleEvent;
         std::vector<E> seen;
         auto capture=[&](E e){seen.push_back(e);return true;};

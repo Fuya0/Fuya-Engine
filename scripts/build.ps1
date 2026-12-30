@@ -1,9 +1,13 @@
-param([ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,[switch]$TraceAllocations,[switch]$RequireStable60,
+param([switch]$HardwareMatrix,[ValidateRange(-1,99999)][int]$AdapterIndex=-1,[string[]]$HardwareReports,[switch]$RequireNativeOutput,
+    [ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,[switch]$TraceAllocations,[switch]$RequireStable60,
     [switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
     [ValidateRange(0,7200)][int]$BudgetSoakSeconds=0,[long]$CpuMask=15,[ValidateRange(0,8)][int]$LoadThreads=3,
     [switch]$MemoryCheck,[ValidateRange(0,7200)][int]$StabilitySeconds=0,[switch]$SkipTests,[switch]$CoreOnly,[switch]$Headless,[switch]$PlayerOnly,[switch]$Acceptance,[switch]$Performance,[string]$ReferenceCourt,[ValidateSet(3,5,7,9)][int]$Pairs=7,
     [ValidateRange(0,1800)][int]$SoakSeconds=0,[ValidateSet('Auto','Integrated','Discrete','High')][string]$GpuTier='Auto')
 $ErrorActionPreference='Stop'
+if($args.Count){throw "Unexpected arguments: $args"}
+if($HardwareMatrix -and $AdapterIndex -ge 0){throw 'Select one adapter or the full matrix'}
+if($HardwareMatrix -or $AdapterIndex -ge 0 -or $RequireNativeOutput){$RequireNative=[switch]$true}
 if($RuntimeSeconds -and ($RuntimeSeconds -lt 20 -or $CpuBudget -or $CoreOnly -or $Headless -or $PlayerOnly -or $Acceptance -or $MemoryCheck)){
     throw 'RuntimeSeconds requires a FULL desktop build and 20 to 7200 seconds'
 }
@@ -24,6 +28,137 @@ if($ReferenceCourt -or $SoakSeconds){$Performance=$true}
 if($Performance -and !$SoakSeconds){$SoakSeconds=240}
 # Match every first-party build, test and packaging input, including shaders,
 # resources and licenses. Generated outputs and third-party trees live in .codex.
+# Stable, path-free export for comparing equivalent workloads on other hosts.
+function Get-FuyaMachine([int]$vendor,[int]$device) {
+    $cpu=[ordered]@{arch=[string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture;logical=[Environment]::ProcessorCount;model='unknown';cores=0}
+    $gpu=[ordered]@{vendor=$vendor;device=$device;model='unknown';driver='unknown'}
+    try {
+        $processors=@(Get-CimInstance Win32_Processor -ErrorAction Stop)
+        if($processors.Count){
+            $cpu.model=($processors.Name|Sort-Object -Unique) -join ' + '
+            $cpu.cores=[int](($processors|Measure-Object NumberOfCores -Sum).Sum)
+        }
+        # Display order in WMI is not DXGI order. Never pick the first entry
+        # as the renderer, especially on a hybrid or remote display.
+        $match='VEN_{0:X4}&DEV_{1:X4}' -f $vendor,$device
+        $found=@(Get-CimInstance Win32_VideoController -ErrorAction Stop|Where-Object {$_.PNPDeviceID -match $match})
+        if($found.Count -eq 1){$gpu.model=$found[0].Name;$gpu.driver=$found[0].DriverVersion}
+    }catch{Write-Verbose "Optional host inventory unavailable"}
+    [pscustomobject]@{platform=[Environment]::OSVersion.Version.ToString();cpu=$cpu;gpu=$gpu}
+}
+
+function Get-FuyaContentId {
+    $folder=Join-Path $build 'Release/assets/gallery'
+    $parts=foreach($file in Get-ChildItem -LiteralPath $folder -File -Recurse|Sort-Object FullName){
+        $file.FullName.Substring($folder.Length+1).Replace('\','/')+' '+(Get-FileHash -LiteralPath $file.FullName).Hash
+    }
+    if(!$parts){throw 'No gallery assets'}
+    $parts+=@((Get-FileHash -LiteralPath "$root/studio/ruins.cpp").Hash)
+    $digest=[Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes(($parts -join "|")))).Replace('-','') }
+    finally {$digest.Dispose()}
+}
+
+function Export-FuyaHardwareComparison([string[]]$paths) {
+    if(!$paths.Count){throw 'Supply hardware.json reports'}
+    $key=$null
+    $rows=foreach($file in $paths){
+        $d=Get-Content -LiteralPath $file -Encoding UTF8 -Raw|ConvertFrom-Json
+        $s=$d.metrics
+        if($d.schema -cne 'fuya.runtime.1' -or $d.protocol.scene -cne 'Court' -or $d.valid -ne $true -or
+           !$d.host.cpu.model -or [int]$d.host.gpu.vendor -le 0 -or [int]$d.host.gpu.device -le 0 -or
+           $d.protocol.content -notmatch '^[0-9A-Fa-f]{64}$' -or $d.game -notmatch '^[0-9A-Fa-f]{64}$' -or
+           [int]$d.protocol.backend -ne 12 -or [int]$d.protocol.render -le 0 -or [int]$d.protocol.resolve -le 0 -or
+           [int]$d.protocol.seconds -lt 20 -or [int]$s.frames -lt 2 -or [int]$s.native -ne [int]$s.frames){
+            throw "Incomplete or incompatible hardware result $file"
+        }
+        foreach($name in 'mean','p99','low','peak'){
+            $value=[double]$s.$name
+            if([double]::IsNaN($value) -or [double]::IsInfinity($value) -or $value -le 0){throw "Invalid measurement $name"}
+        }
+        $fields='scene','content','seconds','bodies','steps','audit','render','resolve','backend','preset'
+        $current=($fields|ForEach-Object {
+            if($null -eq $d.protocol.$_){throw "Missing test condition $_"}
+            "$_=$($d.protocol.$_)"
+        }) -join ';'
+        if($key -and $key -cne $current){throw 'Cannot compare different scenes, dimensions, durations, workloads or profiling modes'}
+        $key=$current
+        [pscustomobject]@{version=$d.version;cpu=$d.host.cpu.model;logical=$d.host.cpu.logical;gpu=$d.host.gpu.model
+            vendor=$d.host.gpu.vendor;device=$d.host.gpu.device;driver=$d.host.gpu.driver;uma=$d.uma
+            frames=$s.frames;fps=$s.mean;p99_ms=$s.p99;low_fps=$s.low;peak_ms=$s.peak;bursts=$s.bursts;over100=$s.over100
+            dropped_ms=$s.dropped;fences50=$s.fences50;native_output=$s.output;timing_frames=$s.timing
+            bridge_targets=$s.bridgeTargets;bridge_flushes=$s.bridgeFlushes;private_drift_mib=$s.drift
+            worker_limit=$s.limit;peak_helpers=$s.peakHelpers;stable60=$d.stable60;binary=$d.game}
+    }
+    $folder=Join-Path $work ('hardware/'+[datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))
+    [void][IO.Directory]::CreateDirectory($folder)
+    $rows|Export-Csv "$folder/comparison.csv" -NoTypeInformation -Encoding UTF8
+    $key|Set-Content "$folder/protocol.txt" -Encoding UTF8
+    Write-Host "Hardware comparison $folder"
+}
+if($HardwareReports){
+    if($RuntimeSeconds -or $CpuBudget -or $Acceptance -or $StabilitySeconds -or $MemoryCheck){throw 'Compare saved hardware results separately'}
+    Export-FuyaHardwareComparison $HardwareReports
+    return
+}
+function Write-FuyaHardwareSnapshot($s,[string]$dir,[string]$hash,[bool]$valid,[bool]$stable,[double]$drift) {
+    if([int]$s.backend -ne 12 -or [int]$s.software -or [long]$s.native_frames -ne [long]$s.frames){return}
+    $machine=Get-FuyaMachine ([int]$s.gpu_vendor) ([int]$s.gpu_device)
+    $profile=foreach($name in 'PREPASS','VRS','ASYNC','GPU_MATERIALS','RESIDENT','QUEUE_LIMIT','FRAME_PRIORITY','LOD','NATIVE_PRESENT'){
+        $value=[Environment]::GetEnvironmentVariable("FUYA_$name")
+        if($null -ne $value){
+            if($value -notmatch '^(auto|[0-9]{1,8})$'){throw "Unsupported hardware profile switch FUYA_$name"}
+            "$name=$value"
+        }
+    }
+    $profile='fixed-v1,'+($profile -join ',')
+    $protocol=[ordered]@{scene='Court';content=(Get-FuyaContentId);seconds=$RuntimeSeconds;bodies=$RuntimeBodies
+        steps=[bool]$TraceSteps;audit=[bool]$TraceAllocations;render=[int]$s.render_edge;resolve=[int]$s.resolve_edge
+        backend=[int]$s.backend;preset=$profile}
+    $metrics=[ordered]@{frames=[long]$s.frames;native=[long]$s.native_frames;output=[long]$s.native_output
+        timing=[long]$s.native_timing;bridgeTargets=[long]$s.bridge_targets;bridgeFlushes=[long]$s.bridge_flushes
+        mean=[double]$s.mean_fps;p99=[double]$s.p99_ms;low=[double]$s.low_fps;peak=[double]$s.peak_ms
+        bursts=[long]$s.bursts_60;over100=[long]$s.over100;dropped=[double]$s.dropped_ms;fences50=[long]$s.fences50
+        drift=$drift;limit=[int]$s.helper_limit;peakHelpers=[int]$s.peak_helpers}
+    $path=Join-Path $dir 'hardware.json'
+    [ordered]@{schema='fuya.runtime.1';version=$version;game=$hash;protocol=$protocol;host=$machine;adapter=[int]$s.adapter_index
+        uma=[int]$s.uma;dedicatedMiB=[int]$s.dedicated_mib;stable60=$stable;valid=$valid;metrics=$metrics}|
+        ConvertTo-Json -Depth 6|Set-Content -LiteralPath $path -Encoding UTF8
+    return $path
+}
+function Invoke-FuyaHardwareTrials {
+    $inventory=Join-Path $work ('hardware/'+[datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')+'-probe')
+    [void][IO.Directory]::CreateDirectory($inventory)
+    $app=Join-Path $build 'Release/FuyaPlayer.exe'
+    $probe=Start-Process -FilePath $app -WindowStyle Hidden -PassThru -WorkingDirectory $inventory -ArgumentList '--probe-adapters'
+    if(!$probe.WaitForExit(60000)){$probe.Kill();throw 'DXGI probe timeout'}
+    if($probe.ExitCode){throw 'DXGI probe failed'}
+    $available=@(Import-Csv "$inventory/.codex/qa/adapters.csv"|Where-Object {[int]$_.dx12 -eq 1 -and [int]$_.software -eq 0})
+    if($AdapterIndex -ge 0){$available=@($available|Where-Object {[int]$_.index -eq $AdapterIndex})}
+    if(!$available.Count){throw 'No supported physical DX12 adapter selected'}
+    # Virtual displays may expose the same GPU multiple times. One run per
+    # device configuration by default, with explicit index selection for twins.
+    $devices=@($available|Group-Object vendor,device,subsystem,revision,dedicated_mib|ForEach-Object {$_.Group[0]})
+    $previousDevice=$env:FUYA_DXGI_ADAPTER
+    $reports=@();$issues=@()
+    try{
+        foreach($gpu in $devices){
+            $env:FUYA_DXGI_ADAPTER=$gpu.index
+            Write-Host "Testing DXGI $($gpu.index) vendor $($gpu.vendor) device $($gpu.device)"
+            try {
+                $trial=Invoke-FuyaRuntimeStress
+                if(!$trial){throw 'Missing hardware report'}
+                $reports+=$trial
+            }catch{
+                $issues+="DXGI $($gpu.index) - $($_.Exception.Message)"
+                Write-Warning $issues[-1]
+            }
+        }
+    }finally{$env:FUYA_DXGI_ADAPTER=$previousDevice}
+    if($reports.Count){Export-FuyaHardwareComparison $reports}
+    if($issues.Count){throw ($issues -join ' / ')}
+}
+
 function Get-FuyaAcceptanceInputs {
     $files=@(Get-Item -LiteralPath "$root/CMakeLists.txt")
     foreach($path in 'include','src','studio','tests','player','examples','scripts','assets','.github/workflows'){
@@ -60,6 +195,9 @@ namespace Fuya {
     [DllImport("kernel32.dll")] static extern IntPtr CreateWaitableTimerExW(IntPtr sa,IntPtr name,uint flags,uint access);
     [DllImport("kernel32.dll")] static extern bool SetWaitableTimer(IntPtr timer,ref long due,int period,IntPtr cb,IntPtr arg,bool resume);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")] static extern UIntPtr SetThreadAffinityMask(IntPtr h,UIntPtr mask);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentProcessorNumber();
     readonly string path;
     readonly int pid;
     readonly Thread worker;
@@ -67,14 +205,22 @@ namespace Fuya {
     Exception fault;
     public int Tid {get;private set;}
     public long Samples {get;private set;}
-    public ThreadSampler(int processID,string file){
-        path=file;pid=processID;
+    public readonly long RequestedMask;
+    public long ObservedMask {get;private set;}
+    public long GapsOver10Ms {get;private set;}
+    public double MaxGapMs {get;private set;}
+    public double MeanGapMs {get;private set;}
+    public ThreadSampler(int processID,string file) : this(processID,file,0){}
+    public ThreadSampler(int processID,string file,long mask){
+        path=file;pid=processID;RequestedMask=mask;
         worker=new Thread(Run){IsBackground=true};
         worker.Start();
     }
     void Run(){
         IntPtr timer=IntPtr.Zero, handle=IntPtr.Zero;
         try {
+            if(RequestedMask!=0&&SetThreadAffinityMask(GetCurrentThread(),(UIntPtr)unchecked((ulong)RequestedMask))==UIntPtr.Zero)
+                throw new InvalidOperationException("Cannot bind observer thread");
             using(var proc=Process.GetProcessById(pid))
             using(var log=new StreamWriter(path,false,System.Text.Encoding.ASCII,65536)){
                 DateTime first=DateTime.MaxValue;
@@ -88,11 +234,17 @@ namespace Fuya {
                 log.WriteLine("tid,qpc_before,qpc_after,cycles,state,wait_reason,state_end");
                 long hz=Stopwatch.Frequency, flat=0, lastProbe=0;
                 ulong prior=0;
+                long lastSample=0;
                 while(!end){
                     long tick=Stopwatch.GetTimestamp();
                     ulong cycles;
                     if(!QueryThreadCycleTime(handle,out cycles))throw new Exception("Thread clock unavailable");
                     long sampled=Stopwatch.GetTimestamp();
+                    if(RequestedMask!=0){
+                        long bit=1L<<(int)GetCurrentProcessorNumber();
+                        if((RequestedMask&bit)==0)throw new InvalidOperationException("Observer left its CPU mask");
+                        ObservedMask|=bit;
+                    }
                     string state="", reason="";
                     long stateEnd=0;
                     if(cycles!=prior){flat=sampled;prior=cycles;}
@@ -110,6 +262,17 @@ namespace Fuya {
                         }
                         stateEnd=Stopwatch.GetTimestamp();
                     }
+                    // Measure the unsampled interval. OS delays and the cost of
+                    // probing ThreadState both contribute to this blind spot.
+                    // A probe may see process exit and abandon this last
+                    // row. Count only gaps represented in the CSV below.
+                    if(lastSample!=0){
+                        double gap=1000.0*(tick-lastSample)/hz;
+                        if(gap>10)GapsOver10Ms++;
+                        MaxGapMs=Math.Max(MaxGapMs,gap);
+                        MeanGapMs+=(gap-MeanGapMs)/Samples;
+                    }
+                    lastSample=sampled;
                     log.WriteLine(Tid+","+tick+","+sampled+","+cycles+","+state+","+reason+","+stateEnd);
                     Samples++;
                     long due=-20000;
@@ -206,34 +369,41 @@ function Invoke-FuyaRuntimeStress {
         [long]$samples[-1].allocations -gt 0 -and [long]$samples[-1].private_bytes -gt 0 -and
         !($memory|Where-Object {[long]$_.failures -gt 0 -or [int]$_.cpp_audit -ne [int]$TraceAllocations.IsPresent}|Select-Object -First 1) -and
         (!$TraceAllocations -or ($memory|Where-Object { $_.tag -eq 'graphics' -and [long]$_.allocations -gt 0 }|Select-Object -First 1)))
-    $valid=($accounted -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
+    $pinned=$null -eq $env:FUYA_DXGI_ADAPTER -or [long]$s.adapter_index -eq [int]$env:FUYA_DXGI_ADAPTER
+    $direct=[long]$s.native_output -eq [long]$s.frames -and [long]$s.native_timing -eq [long]$s.frames
+    $stalls=[IO.File]::ReadLines("$data/stalls.csv")
+    $slow=0
+    foreach($line in $stalls){if($slow -or !$line.StartsWith('frame,')){$slow++}}
+    $valid=($slow -eq [long]$s.over50 -and $accounted -and $pinned -and (!$RequireNativeOutput -or $direct) -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
         [long]$s.physics_steps -eq $steps -and [long]$s.lua_calls -eq [long]$s.ticks -and
         [long]$s.rp_steps -gt 0 -and [long]$s.reloads -gt 0 -and [long]$s.async_assets -gt 0 -and
         [long]$s.gpu_valid -gt 0 -and [int]$s.software -eq 0 -and
         (!$TraceSteps -or $sampler.Tid -eq [int]$s.thread_id))
-    $files=foreach($name in 'frames','gpu','physics','memory','summary'){Get-FileHash -LiteralPath "$data/$name.csv"}
+    $files=foreach($name in 'frames','gpu','physics','memory','stalls','summary'){Get-FileHash -LiteralPath "$data/$name.csv"}
     if($TraceSteps){$files+=Get-FileHash -LiteralPath "$dir/scheduler.csv"}
     $runtimeInputs|Export-Csv -LiteralPath "$dir/inputs.csv" -Encoding UTF8 -NoTypeInformation
     [pscustomobject]@{version=$version;started=$started.ToString('o');requested=$RuntimeSeconds;
         bodies=$RuntimeBodies;sampled=$TraceSteps.IsPresent;summary=$s;files=$files;executables=$check;
         stable60=$stable;requireStable60=$RequireStable60.IsPresent;privateDriftMiB=$drift;risingIntervals=$rises;sustainedGrowth=$growth;
         game=$hash;allocationAudit=$TraceAllocations.IsPresent;requireNative=$RequireNative.IsPresent;nativeCoverage=$native;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
+    $report=Write-FuyaHardwareSnapshot $s $dir $hash ($valid -and !$growth) $stable $drift
     if(!$valid){throw "Incomplete hardware runtime coverage $dir"}
     if($growth){throw "Sustained private memory growth $dir"}
     if($RequireStable60 -and !$stable){throw "60 Hz budget failed $dir"}
     Write-Host "Verified coverage: $($s.frames) frames, $($s.ticks) game ticks, $($s.reloads) imports"
+    if($report){return $report}
 }
 
 # Run the exact archived Release binary under controlled, process-local
 # contention. No changes to the system scheduler, power policy or priorities.
 function Invoke-FuyaPressureTrial([string]$exe,[string]$qa,[int]$seconds,[long]$mask,[int]$load) {
-    if(!('Fuya.CpuLoad37' -as [type])){
+    if(!('Fuya.CpuLoad40' -as [type])){
         Add-Type -TypeDefinition @"
 using System;
 using System.Threading;
 using System.Runtime.InteropServices;
 namespace Fuya {
-    public sealed class CpuLoad37 : IDisposable {
+    public sealed class CpuLoad40 : IDisposable {
         [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
         [DllImport("kernel32.dll")] static extern UIntPtr SetThreadAffinityMask(IntPtr h,UIntPtr affinity);
         [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out ulong idle,out ulong kernel,out ulong user);
@@ -243,16 +413,29 @@ namespace Fuya {
             return new ulong[]{i,k+u};
         }
         readonly Thread[] workers;
-        readonly CountdownEvent ready;
+        [DllImport("kernel32.dll")] static extern uint GetCurrentProcessorNumber();
+        readonly CountdownEvent ready,rebound;
+        volatile bool restore;
+        readonly long[] observed;
+        public long[] ObservedMasks {get{return (long[])observed.Clone();}}
+        public void Rebind(){
+            // Expanding process affinity can reset thread affinity. Each
+            // worker confirms its original single-processor assignment.
+            restore=true;
+            if(!rebound.Wait(5000)||failed!=0)throw new InvalidOperationException("Cannot restore load placement");
+        }
+        public bool PlacementValid {get{return failed==0;}}
         readonly long[] counts;
         volatile bool stop;
         int failed;
         public const int BlocksPerSecond=8000;
         public long[] Counts {get{return (long[])counts.Clone();}}
-        public CpuLoad37(long mask,int count) {
+        public CpuLoad40(long mask,int count) {
             workers=new Thread[count];
             counts=new long[count];
+            observed=new long[count];
             ready=new CountdownEvent(count);
+            rebound=new CountdownEvent(count);
             try {
                 for(int i=0;i<count;i++) {
                     long bit=mask & -mask;
@@ -264,14 +447,27 @@ namespace Fuya {
                             Interlocked.Increment(ref failed);ready.Signal();return;
                         }
                         ready.Signal();
+                        bool pinned=false;
                         long work=0;
                         ulong v=(ulong)(n+5);
                         // Release a fixed batch every 20 ms. Late batches are
                         // caught up, never silently dropped or scaled by CPU speed.
                         var clock=System.Diagnostics.Stopwatch.StartNew();
                         while(!stop) {
+                            if(!pinned&&restore){
+                                if(SetThreadAffinityMask(GetCurrentThread(),(UIntPtr)(ulong)bit)==UIntPtr.Zero){
+                                    Interlocked.Increment(ref failed);rebound.Signal();return;
+                                }
+                                pinned=true;
+                                rebound.Signal();
+                            }
                             long due=(clock.ElapsedMilliseconds/20+1)*(BlocksPerSecond/50);
                             if(work>=due){Thread.Sleep(1);continue;}
+                            if(pinned&&(work&31)==0){
+                                long actual=1L<<(int)GetCurrentProcessorNumber();
+                                observed[n]|=actual;
+                                if(actual!=bit){Interlocked.Increment(ref failed);return;}
+                            }
                             for(int j=0;j<8192;j++){
                                 v=unchecked(v*6364136223846793005UL+1UL);
                                 v^=v>>25;
@@ -291,7 +487,7 @@ namespace Fuya {
         public void Dispose(){
             stop=true;
             foreach(var w in workers)if(w!=null&&w.IsAlive)w.Join();
-            ready.Dispose();
+            ready.Dispose();rebound.Dispose();
         }
     }
 }
@@ -307,25 +503,33 @@ namespace Fuya {
     $expected=(Get-FileHash -LiteralPath $exe).Hash
     Copy-Item -LiteralPath $exe -Destination $app
     if((Get-FileHash -LiteralPath $app).Hash -ne $expected){throw 'Snapshot mismatch'}
+    $observerMask=$oldMask.ToInt64() -band (-bnot $mask)
+    $placement=if($observerMask){'disjoint'}else{'shared'}
+    if(!$observerMask){$observerMask=$mask}
     $loadSession=$null;$child=$null;$sampler=$null
+    $observer=$null
     try {
         $hostProcess.ProcessorAffinity=[IntPtr]$mask
-        $loadSession=[Fuya.CpuLoad37]::new($mask,$load)
+        $loadSession=[Fuya.CpuLoad40]::new($mask,$load)
         Start-Sleep -Milliseconds 600
         $started=[datetime]::UtcNow
         $hostProcess.Refresh();$cpu0=$hostProcess.TotalProcessorTime.TotalSeconds
         $prior=$loadSession.Counts
-        $previous=[Fuya.CpuLoad37]::SampleSystem()
+        $previous=[Fuya.CpuLoad40]::SampleSystem()
         $samples=[Collections.Generic.List[object]]::new()
         $timer=[Diagnostics.Stopwatch]::StartNew()
         $child=Start-Process -FilePath $app -ArgumentList @('--stability',"$seconds") -PassThru -WindowStyle Hidden -WorkingDirectory $qa -RedirectStandardOutput "$qa/run.log" -RedirectStandardError "$qa/error.log"
-        if($TraceSteps){$sampler=[Fuya.ThreadSampler]::new($child.Id,"$qa/scheduler.csv")}
         if($child.ProcessorAffinity.ToInt64() -ne $mask){throw 'Child affinity not inherited'}
+        # Only the child keeps the constrained mask. The observer can then
+        # run independently, even when every solver CPU is saturated.
+        $hostProcess.ProcessorAffinity=$oldMask
+        $loadSession.Rebind()
+        if($TraceSteps){$sampler=[Fuya.ThreadSampler]::new($child.Id,"$qa/scheduler.csv",$observerMask)}
         # Sample the machine as a whole without inspecting other applications
         # or making the solver thread perform instrumentation or file I/O.
         do {
             $exited=$child.WaitForExit(5000)
-            $sample=[Fuya.CpuLoad37]::SampleSystem()
+            $sample=[Fuya.CpuLoad40]::SampleSystem()
             $total=$sample[1]-$previous[1]
             if($total -gt 0){
                 $samples.Add([pscustomobject]@{seconds=$timer.Elapsed.TotalSeconds
@@ -341,10 +545,18 @@ namespace Fuya {
         $done=$loadSession.Counts
         $status=$child.ExitCode
     }finally{
-        if($loadSession){$loadSession.Dispose()}
-        $hostProcess.ProcessorAffinity=$oldMask
-        if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
-        if($sampler){$sampler.Dispose()}
+        try{
+            if($loadSession){
+                $loadSession.Dispose()
+                $loadMasks=$loadSession.ObservedMasks
+            }
+        }finally{
+            try{$hostProcess.ProcessorAffinity=$oldMask}
+            finally{
+                try{if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}}
+                finally{if($sampler){$sampler.Dispose()}}
+            }
+        }
     }
     Get-Content "$qa/run.log" | Write-Host
     if(!(Test-Path "$qa/stability.csv")){Get-Content "$qa/error.log";throw "Missing trace $qa"}
@@ -357,15 +569,20 @@ namespace Fuya {
     $samples | Export-Csv -NoTypeInformation -LiteralPath "$qa/system.csv" -Encoding UTF8
     $files=foreach($f in 'steps.csv','cycles.csv','stability.csv','system.csv'){Get-FileHash -LiteralPath "$qa/$f"}
     if($TraceSteps){
+        $observer=[pscustomobject]@{placement=$placement;requestedMask=$observerMask;observedMask=$sampler.ObservedMask
+            samples=$sampler.Samples;meanGapMs=$sampler.MeanGapMs;maxGapMs=$sampler.MaxGapMs;gapsOver10Ms=$sampler.GapsOver10Ms}
+        $valid=$valid -and $sampler.Samples -gt 1 -and $sampler.ObservedMask -ne 0
         $first=Get-Content "$qa/phases.csv" -TotalCount 2|ConvertFrom-Csv
         if(!$first -or [int]$first.tid -ne $sampler.Tid){throw "Thread ID mismatch $qa"}
         $files+=Get-FileHash -LiteralPath "$qa/phases.csv","$qa/scheduler.csv"
     }
     $cpu=$used/$timer.Elapsed.TotalSeconds
     $rates=@(for($i=0;$i -lt $load;$i++){($done[$i]-$prior[$i])/$timer.Elapsed.TotalSeconds})
-    $valid=$valid -and (!$load -or ($cpu -gt 0 -and !@($rates|Where-Object {[Math]::Abs($_/[Fuya.CpuLoad37]::BlocksPerSecond-1) -gt .025}).Count))
+    $valid=$valid -and $loadSession.PlacementValid -and !@($loadMasks|Where-Object {$_ -eq 0}).Count
+    $valid=$valid -and (!$load -or ($cpu -gt 0 -and !@($rates|Where-Object {[Math]::Abs($_/[Fuya.CpuLoad40]::BlocksPerSecond-1) -gt .025}).Count))
     $info=[pscustomobject]@{started=$started.ToString('o');requested=$seconds;exe=$expected;cpuMask=$mask;logicalCPUs=$bits;loadThreads=$load
-       loadCoreSeconds=$used;averageCpuLoad=$cpu;workPerSecond=$rates;targetPerSecond=[Fuya.CpuLoad37]::BlocksPerSecond;elapsed=$timer.Elapsed.TotalSeconds;exitCode=$status
+       observer=$observer;loadObservedMasks=$loadMasks
+       loadCoreSeconds=$used;averageCpuLoad=$cpu;workPerSecond=$rates;targetPerSecond=[Fuya.CpuLoad40]::BlocksPerSecond;elapsed=$timer.Elapsed.TotalSeconds;exitCode=$status
        summary=$s;files=$files;valid=$valid;passed=($valid -and $status -eq 0);path=$qa}
     $info | ConvertTo-Json -Depth 6|Set-Content "$qa/trial.json" -Encoding UTF8
     if(!$valid){throw "Invalid workload or correctness failure $qa"}
@@ -781,7 +998,8 @@ try {
         Assert-FuyaHeadlessBuild $receipt $testExe
         $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$build/tested.json" -Encoding UTF8
     }
-    if($RuntimeSeconds){Invoke-FuyaRuntimeStress}
+    if($HardwareMatrix -or $AdapterIndex -ge 0){Invoke-FuyaHardwareTrials}
+    elseif($RuntimeSeconds){Invoke-FuyaRuntimeStress}
     if(!$TraceAllocations -and $buildKind -in 'full','player'){
         $folder=if($PlayerOnly){"player-$version"}else{"bin-$version"}
         & $cmake --install $build --config Release --prefix (Join-Path $work $folder)
