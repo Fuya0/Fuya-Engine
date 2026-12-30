@@ -223,6 +223,7 @@ struct FramePacing {
     unsigned shaderHits{},shaderMisses{};
     unsigned depth{},nativeDraws{},asyncDispatches{},psoHits{},psoMisses{};
     unsigned limit{},after{},changes{},textureReuse{},textureImports{};
+    unsigned temporaryTextures{},fieldCopies{};
     std::uint64_t nativeResidentBytes{};
     int uma{-1},dedicatedMiB{-1};
     unsigned prepassDraws{},prepassTriangles{},earlyDraws{},vrsTier{},vrsDraws{};

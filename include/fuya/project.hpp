@@ -548,6 +548,7 @@ public:
     void tick(Game&,float seconds,const Pad&);
     void endRuntimeSample(std::uint64_t frame);
     RuntimeSample runtimeSample() const;
+    std::string takeRuntimeRows();
     void finishRuntimeSamples();
 private:
     struct Impl;

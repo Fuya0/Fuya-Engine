@@ -3224,7 +3224,7 @@ struct RuntimeStress::Impl {
         double ms{};
     };
     std::vector<Step> pending;
-    std::ofstream csv;
+    std::ostringstream csv;
 
     Impl(){
         LARGE_INTEGER hz{};
@@ -3249,10 +3249,7 @@ struct RuntimeStress::Impl {
         if(count){
             sim.setWorkers(4);sim.reset(load);sim.allowSleep(false);sim.setStepTracing(true);
         }
-        const auto dir=fs::path(".codex")/"qa"/"runtime";
-        fs::create_directories(dir);
         csv.exceptions(std::ios::failbit|std::ios::badbit);
-        csv.open(dir/"physics.csv");
         csv<<std::setprecision(12)
            <<"step,tid,qpc_begin,qpc_end,qpc_freq,thread_cycles,sync_qpc,prepare_qpc,warm_qpc,collision_qpc,solve_qpc,finish_qpc,"
              "sync_cycles,prepare_cycles,warm_cycles,collision_cycles,solve_cycles,finish_cycles,"
@@ -3341,16 +3338,20 @@ void RuntimeStress::tick(Game& game,float seconds,const Pad& pad){
 void RuntimeStress::endRuntimeSample(std::uint64_t frame){
     if(!impl_||!impl_->open)throw std::logic_error("No runtime sample open");
     for(const auto& row:impl_->pending)impl_->write(row,frame);
-    if(++impl_->frames%120==0)impl_->csv.flush();
+    ++impl_->frames;
     impl_->open=false;
 }
 RuntimeSample RuntimeStress::runtimeSample()const{
     return impl_?impl_->frame:RuntimeSample{};
 }
+std::string RuntimeStress::takeRuntimeRows(){
+    if(!impl_||impl_->open||impl_->finished)throw std::logic_error("No complete runtime rows");
+    return std::move(impl_->csv).str();
+}
 void RuntimeStress::finishRuntimeSamples(){
     if(!impl_||!impl_->frames||impl_->open||impl_->finished||(impl_->count&&!impl_->tickIndex))
         throw std::runtime_error("Incomplete runtime samples");
-    impl_->csv.close();
+    if(!impl_->csv.view().empty())throw std::runtime_error("Unpublished runtime rows");
     impl_->finished=true;
 }
 #endif

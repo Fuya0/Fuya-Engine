@@ -179,7 +179,7 @@ if(CMAKE_SCRIPT_MODE_FILE)
   return()
 endif()
 
-project(FuyaEngine VERSION 3.17.0 LANGUAGES CXX)
+project(FuyaEngine VERSION 3.17.1 LANGUAGES CXX)
 include(CTest)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)

@@ -749,9 +749,9 @@ struct MapPool {
         }else throw GraphicsError("Unsupported native material dimension",E_NOTIMPL);
         device->CreateShaderResourceView(texture,&srv,handle);
     }
-    // Static material assets are private to this pool. Check out their real
-    // D3D12 storage once; dynamic lighting and editor views still use short
-    // leases. A replaced/evicted asset returns after its last direct signal.
+    // Static materials and immutable fields stay checked out on D3D12.
+    // Replacement, eviction and compatibility rendering hand back the
+    // resource with the last direct-queue signal that could read it.
     struct Resident {
         ComPtr<ID3D11On12Device2> bridge;
         ComPtr<ID3D12Fence> fence;
@@ -776,21 +776,30 @@ struct MapPool {
         }
         ~Resident(){release();}
     };
-    struct Texture {
+    struct Binding {
+        std::unique_ptr<Resident> resident;
+        void giveBack(){
+            if(!resident)return;
+            check(resident->release(),"Return texture to compatibility renderer");
+            resident.reset();
+        }
+    };
+    struct Texture:Binding {
         std::string bytes;
         ComPtr<ID3D11ShaderResourceView> view;
         unsigned seen{};
         std::shared_ptr<ColorSource> virtualMap;
-        std::unique_ptr<Resident> resident;
         size_t accounted{},gpuBytes{};
         std::weak_ptr<const void> owner;
     };
     std::map<std::string,Texture> textures;
+    // Immutable fields have no D3D11 reader while the main view is native.
+    // Keep the checkout alive, so only the final read needs a return fence.
+    Binding noise,cloud;
     void returnMaterials(){
-        for(auto& [_,t]:textures)if(t.resident){
-            check(t.resident->release(),"Return material to compatibility renderer");
-            t.resident.reset();
-        }
+        for(auto& [_,t]:textures)t.giveBack();
+        noise.giveBack();
+        cloud.giveBack();
     }
     ComPtr<IWICImagingFactory> wic;
     ID3D11Device* device{};
@@ -2431,7 +2440,7 @@ struct Heap {
         return {heap->GetCPUDescriptorHandleForHeapStart().ptr+SIZE_T(step)*i};
     }
 };
-enum Image:UINT { Color, Sun, Z, Flux, Probes, Fog, AO, Past0, Past1, Depth0, Depth1, Light, Temp, Final, HiZ, Count };
+enum Image:UINT { Color, Sun, Z, Flux, Probes, Fog, AO, Past0, Past1, Depth0, Depth1, Light, Temp, Final, HiZ, Contacts, LightBins, Count };
 struct View {
     std::array<ComPtr<Resource>,Count> textures;
     std::array<State,Count> states{};
@@ -2754,7 +2763,7 @@ struct Recorder {
     template<typename T>D3D12_GPU_VIRTUAL_ADDRESS constant(const T& value){
         return slot.upload->GetGPUVirtualAddress()+slot.write(&value,sizeof(value));
     }
-    std::unordered_map<ID3D11ShaderResourceView*,MapPool::Texture*> sources;
+    std::unordered_map<ID3D11ShaderResourceView*,MapPool::Binding*> sources;
     void materialSources(MapPool& pool){
         if(!dx.persistent)return;
         for(auto& [_,t]:pool.textures)if(t.view&&!t.virtualMap)
@@ -2784,6 +2793,7 @@ struct Recorder {
                     else {scratch.heap=slot.scratch;scratch.step=stride;}
                 }
                 if(lease.all.size()>1024)throw GraphicsError("Scene view budget",E_OUTOFMEMORY);
+                ++dx.pacing.temporaryTextures;
                 item.id=UINT(lease.all.size()-1);
                 view->GetResource(&item.owner);
                 check(dx.sharing->UnwrapUnderlyingResource(item.owner.Get(),dx.queue.Get(),IID_PPV_ARGS(&item.texture)),"Import scene texture");
@@ -2794,6 +2804,40 @@ struct Recorder {
         }
         auto descriptor=item.resident?item.resident->table->GetCPUDescriptorHandleForHeapStart():scratch.at(item.id);
         d->CopyDescriptorsSimple(1,cpu(dst),descriptor,type);
+    }
+    // The slot remains in flight until its fence passes. Only this direct
+    // queue uses the destination, in submission order. Do not return a
+    // resource to 11on12 every frame with another queued fence dependency.
+    void field(UINT image,DXGI_FORMAT format,UINT side,const void* data,UINT rowBytes){
+        auto& dst=target.textures[image];
+        if(!dst){
+            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width=desc.Height=side;
+            desc.DepthOrArraySize=desc.MipLevels=1;
+            desc.SampleDesc.Count=1;
+            desc.Format=format;
+            check(d->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,common,nullptr,
+                IID_PPV_ARGS(&dst)),"Create camera field");
+            d->CreateShaderResourceView(dst.Get(),nullptr,target.views.at(image));
+        }
+        constexpr UINT pitch=D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+        UINT strideBytes=(rowBytes+pitch-1)&~(pitch-1);
+        UINT offset=slot.reserveUpload(size_t(strideBytes)*side,D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        for(UINT row=0;row<side;++row)
+            std::memcpy(slot.cpu+offset+row*strideBytes,static_cast<const BYTE*>(data)+row*rowBytes,rowBytes);
+        D3D12_TEXTURE_COPY_LOCATION src{},out{};
+        src.pResource=slot.upload.Get();
+        src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset=offset;
+        src.PlacedFootprint.Footprint={format,side,side,1,strideBytes};
+        out.pResource=dst.Get();
+        out.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        target.to(cmd,image,D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyTextureRegion(&out,0,0,0,&src,nullptr);
+        ++dx.pacing.fieldCopies;
+        target.to(cmd,image,read);
     }
     void view(UINT dst,UINT src){
         if(target.textures[src])d->CopyDescriptorsSimple(1,cpu(dst),target.views.at(src),type);
@@ -3083,6 +3127,8 @@ class Renderer {
         dx.immediate->Flush();
         Recorder r(dx,p,v);
         r.materialSources(list_.images);
+        r.sources.emplace(noiseField_.Get(),&list_.images.noise);
+        if(atmosphere)r.sources.emplace(clouds_.texture.Get(),&list_.images.cloud);
         const bool tracing=timer.current().status==GpuStatus::Pending&&
             timer.native.start(dx.device.Get(),dx.queue.Get(),timer.current().frame);
         auto mark=[&](UINT i){if(tracing)timer.native.mark(r.cmd,i);};
@@ -3095,6 +3141,8 @@ class Renderer {
         const UINT pose=list_.stream.empty()?0u:slot.write(list_.stream.data(),list_.stream.size()*sizeof(studio::GltfBone));
         const auto upload=slot.upload->GetGPUVirtualAddress();
         const bool hasLights=camera.scene.x>=4&&camera.scene.y>=.5f;
+        if(space.terrain.valid())r.field(Contacts,DXGI_FORMAT_R8_UNORM,contactSide,footprints_.data(),contactSide);
+        if(hasLights)r.field(LightBins,DXGI_FORMAT_R32G32B32A32_UINT,gridSide,lights_.data(),gridSide*sizeof(Cell));
         if(camera.splits.w>0)camera.shadowVP=camera.atlasVP[0];
         r.camera=r.constant(camera);
         auto surface=[](const Section& sec){
@@ -3156,8 +3204,8 @@ class Renderer {
             for(UINT k=0;k<5;++k)r.texture(base+k+1,maps[k]);
             if(!shadow){
                 r.view(base,Sun);
-                if(space.terrain.valid())r.texture(base+7,contactView_.Get());
-                if(hasLights)r.texture(base+8,lightGridView_.Get());
+                if(space.terrain.valid())r.view(base+7,Contacts);
+                if(hasLights)r.view(base+8,LightBins);
                 r.texture(base+9,noiseField_.Get());
                 if(atmosphere)r.texture(base+10,clouds_.texture.Get());
                 if(size.flux){
@@ -3539,22 +3587,16 @@ class Renderer {
     }
     // A 256 m square in XZ, packed as 16 four-bit indices and a count.
     // Conservative sphere-to-cell overlap preserves vertical light shafts.
+    static constexpr UINT gridSide=64,contactSide=192;
+    using Cell=std::array<unsigned,4>;
+    std::array<Cell,gridSide*gridSide> lights_{};
+    std::array<unsigned char,contactSide*contactSide> footprints_{};
     ComPtr<ID3D11Texture2D> lightGrid_;
     ComPtr<ID3D11ShaderResourceView> lightGridView_;
-    void binLights(ID3D11Device* device,const Camera& c){
+    void binLights(const Camera& c){
         if(c.scene.x<4||c.scene.y<.5f)return;
-        constexpr int side=64;
-        if(!lightGrid_){
-            D3D11_TEXTURE2D_DESC d{};
-            d.Width=d.Height=side;
-            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
-            d.Format=DXGI_FORMAT_R32G32B32A32_UINT;
-            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-            check(device->CreateTexture2D(&d,nullptr,&lightGrid_),"Create light grid");
-            check(device->CreateShaderResourceView(lightGrid_.Get(),nullptr,&lightGridView_),"Create light grid view");
-        }
-        using Cell=std::array<unsigned,4>;
-        std::array<Cell,side*side> grid{};
+        constexpr int side=gridSide;
+        auto& grid=lights_;grid.fill({});
         float x0=c.contactOrigin.x-104,z0=c.contactOrigin.y-104;
         for(unsigned i=0;i<unsigned(c.scene.x);++i){
             const auto& lamp=c.lights[i];
@@ -3569,30 +3611,19 @@ class Renderer {
                 cell[k/8]|=i<<(4*(k%8));
             }
         }
-        deferred_->UpdateSubresource(lightGrid_.Get(),0,nullptr,grid.data(),sizeof(Cell)*side,0);
-        deferred_->PSSetShaderResources(8,1,lightGridView_.GetAddressOf());
     }
     // Small, camera-local ambient contact field for the ground. Rasterizing
     // the footprints here keeps per-pixel cost independent of the object count.
     ComPtr<ID3D11Texture2D> contacts_;
     ComPtr<ID3D11ShaderResourceView> contactView_;
-    void updateContacts(ID3D11Device* device,const studio::Space& space,Camera& camera){
+    void updateContacts(const studio::Space& space,Camera& camera){
         if(!space.terrain.valid())return;
-        constexpr int side=192;
+        constexpr int side=contactSide;
         constexpr float density=4;
-        if(!contacts_){
-            D3D11_TEXTURE2D_DESC d{};
-            d.Width=d.Height=side;
-            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
-            d.Format=DXGI_FORMAT_R8_UNORM;
-            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-            check(device->CreateTexture2D(&d,nullptr,&contacts_),"Create contact field");
-            check(device->CreateShaderResourceView(contacts_.Get(),nullptr,&contactView_),"Create contact view");
-        }
         auto origin=[=](float p){return (std::floor(p*density)-side/2)/density;};
         float x0=origin(space.camera.target.x),z0=origin(space.camera.target.z);
         camera.contactOrigin={x0,z0,density/side,0};
-        std::array<unsigned char,side*side> pixels{};
+        auto& pixels=footprints_;pixels.fill(0);
         auto footprint=[&](const Object3D& o){
             if(!o.visible||(o.role==Role3D::Wall&&!o.lightMarker))return;
             bool prop=o.role==Role3D::Decor&&o.shape==Mesh3D::Model&&o.id>0&&
@@ -3626,7 +3657,33 @@ class Renderer {
         };
         for(const auto& o:space.objects)footprint(o);
         if(space.scenery)for(const auto& o:*space.scenery)footprint(o);
-        deferred_->UpdateSubresource(contacts_.Get(),0,nullptr,pixels.data(),side,0);
+    }
+    void bindLights(ID3D11Device* device){
+        constexpr UINT side=gridSide;
+        if(!lightGrid_){
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width=d.Height=side;
+            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+            d.Format=DXGI_FORMAT_R32G32B32A32_UINT;
+            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            check(device->CreateTexture2D(&d,nullptr,&lightGrid_),"Create light grid");
+            check(device->CreateShaderResourceView(lightGrid_.Get(),nullptr,&lightGridView_),"Create light grid view");
+        }
+        deferred_->UpdateSubresource(lightGrid_.Get(),0,nullptr,lights_.data(),sizeof(Cell)*side,0);
+        deferred_->PSSetShaderResources(8,1,lightGridView_.GetAddressOf());
+    }
+    void bindContacts(ID3D11Device* device){
+        constexpr UINT side=contactSide;
+        if(!contacts_){
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width=d.Height=side;
+            d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+            d.Format=DXGI_FORMAT_R8_UNORM;
+            d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            check(device->CreateTexture2D(&d,nullptr,&contacts_),"Create contact field");
+            check(device->CreateShaderResourceView(contacts_.Get(),nullptr,&contactView_),"Create contact view");
+        }
+        deferred_->UpdateSubresource(contacts_.Get(),0,nullptr,footprints_.data(),side,0);
         deferred_->PSSetShaderResources(7,1,contactView_.GetAddressOf());
     }
     void upload(ID3D11Device* d,const Camera& camera){
@@ -3791,8 +3848,8 @@ public:
             earth.bind(1,list_.images.projectMap(project,space.terrain.rock,true));
         }
         skinCount=list_.skinned;textureCount=0;lightCount=unsigned(camera.scene.x);
-        updateContacts(device,space,camera);
-        binLights(device,camera);
+        updateContacts(space,camera);
+        binLights(camera);
         const auto& weather=space.weather;
         bool atmosphere=(space.frontier.enabled||space.terrain.valid())&&weather.enabled;
         bool lakeVisible=space.frontier.enabled&&space.frontier.lake&&
@@ -3802,7 +3859,7 @@ public:
             camera.weather={weather.turbidity,weather.cloudCover,weather.mist,weather.wind};
             camera.lake={weather.waveHeight,weather.clarity,1.f/image.width,1.f/image.height};
             camera.waterInfo.y=float(samples);
-            clouds_.bind(device,deferred_.Get());
+            clouds_.prepare(device);
         }
         image.water.update(space,camera,time);
         for(auto* mesh:list_.batches){
@@ -3868,6 +3925,8 @@ public:
         // A second editor view or an unsupported pass must hand resources
         // back before any compatibility commands can reference them.
         pool.returnMaterials();
+        if(space.terrain.valid())bindContacts(device);
+        if(camera.scene.x>=4&&camera.scene.y>=.5f)bindLights(device);
         image.create(device,painter);
         image.instances.prepareCompatibility(device);
         if(canCull&&!image.instances.pages[image.instances.sharedPage].input){
@@ -3933,6 +3992,7 @@ public:
         unsigned activeGraph=0;
         dc->PSSetSamplers(1,1,trilinear_.GetAddressOf());
         dc->PSSetShaderResources(9,1,noiseField_.GetAddressOf());
+        if(atmosphere)dc->PSSetShaderResources(10,1,clouds_.texture.GetAddressOf());
         UINT draws=0,triangles=0;
         auto* glow=&list_.primitives[aura];
         auto* waterProgram=optics?livingWaterPS_.Get():waterPS_.Get();

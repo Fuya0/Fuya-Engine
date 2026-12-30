@@ -18,6 +18,11 @@
 #include <windowsx.h>
 #if FUYA_TEST_ROUTES
 #include <psapi.h>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <thread>
 #endif
 #include <objbase.h>
 #include <shellapi.h>
@@ -640,12 +645,88 @@ struct FrameBudget {
 };
 
 #if FUYA_TEST_ROUTES
+// Test instrumentation must not stall Present on writes to a busy disk.
+// The consumer never touches the scene, renderer or live sample streams.
+class RuntimeLog {
+    using Batch=std::array<std::string,3>;
+    std::array<std::ofstream,3> files_;
+    std::mutex lock_;
+    std::condition_variable changed_;
+    std::deque<Batch> queue_;
+    std::exception_ptr failure_;
+    bool closing_{};
+    std::thread writer_;
+    void consume() noexcept {
+        try{
+            for(;;){
+                Batch batch;
+                {
+                    std::unique_lock guard(lock_);
+                    changed_.wait(guard,[this]{return closing_||!queue_.empty();});
+                    if(queue_.empty())break;
+                    batch=std::move(queue_.front());
+                    queue_.pop_front();
+                }
+                auto start=std::chrono::steady_clock::now();
+                for(size_t i=0;i<batch.size();++i){
+                    files_[i].write(batch[i].data(),std::streamsize(batch[i].size()));
+                    files_[i].flush();
+                }
+                double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                longestMs=std::max(longestMs,ms);
+            }
+            for(auto& file:files_)file.close();
+        }catch(...){
+            std::lock_guard guard(lock_);
+            failure_=std::current_exception();
+        }
+    }
+    void stop(){
+        if(!writer_.joinable())return;
+        {
+            std::lock_guard guard(lock_);
+            closing_=true;
+        }
+        changed_.notify_one();
+        writer_.join();
+    }
+public:
+    // Read these only after finish() joins the writer.
+    double longestMs{};
+    size_t highWater{};
+    void start(const fs::path& dir){
+        constexpr const char* names[]{"frames.csv","gpu.csv","physics.csv"};
+        for(size_t i=0;i<files_.size();++i){
+            files_[i].exceptions(std::ios::failbit|std::ios::badbit);
+            files_[i].open(dir/names[i],std::ios::binary|std::ios::trunc);
+        }
+        writer_=std::thread([this]{consume();});
+    }
+    void push(std::string frames,std::string gpu,std::string steps){
+        {
+            std::lock_guard guard(lock_);
+            if(failure_)std::rethrow_exception(failure_);
+            if(queue_.size()>=32)throw std::runtime_error("Trace writer exceeded its bounded backlog");
+            queue_.push_back({std::move(frames),std::move(gpu),std::move(steps)});
+            highWater=std::max(highWater,queue_.size());
+        }
+        changed_.notify_one();
+    }
+    void finish(){
+        stop();
+        if(failure_)std::rethrow_exception(failure_);
+    }
+    ~RuntimeLog(){stop();}
+};
+
 // The exported scene runs through the regular player loop, including the
 // 120 Hz clock, Stage, real swap chain and device timing queries. CSV rows
 // own no game, stream or GPU resources. Memory usage stays bounded on soaks.
 struct RuntimeTrace {
     RuntimeStress load;
-    std::ofstream frames,gpu,summary;
+    RuntimeLog log;
+    std::ostringstream frames,gpu;
+    std::ofstream summary;
     const unsigned requested;
     using Stamp=std::int64_t;
     static Stamp now(){
@@ -670,6 +751,7 @@ struct RuntimeTrace {
     Stamp origin{},firstPresent{},simulationAt{},previous{},input{},assets{},update{},draw{},record{},present{},nextLoad{},queued{},nextStats{};
     ULONG64 cycleBegin{},cycleUpdate{},cycleDraw{},cyclePresent{};
     std::uint64_t count{},valid{},wins{},reloads{},requests{},loaded{},totalTicks{},totalSteps{},calls{},rpSteps{};
+    std::uint64_t nativeFrames{},temporaryTextures{},fieldCopies{};
     std::unique_ptr<Stage> incoming;
     bool swapped{},started{};
     double elapsed{},dropped{},lastDropped{},waitBefore{},loadMs{};
@@ -680,15 +762,14 @@ struct RuntimeTrace {
     explicit RuntimeTrace(unsigned seconds):requested(seconds){
         const fs::path dir=".codex/qa/runtime";
         fs::create_directories(dir);
-        auto open=[&](std::ofstream& f,const char* name){
+        auto format=[](std::ostream& f){
             f.exceptions(std::ios::failbit|std::ios::badbit);
-            f.open(dir/name,std::ios::trunc);
             f.setf(std::ios::fixed,std::ios::floatfield);
             f.precision(6);
         };
-        open(summary,"summary.csv");
-        open(frames,"frames.csv");
-        open(gpu,"gpu.csv");
+        format(summary);format(frames);format(gpu);
+        summary.open(dir/"summary.csv",std::ios::trunc);
+        log.start(dir);
         frames<<"frame,qpc_begin,qpc_end,qpc_freq,thread_id,wall_ms,elapsed_s,"
                 "qpc_input,qpc_assets,qpc_update,qpc_draw,qpc_record,qpc_present,"
                 "cycle_begin,cycle_update,cycle_draw,cycle_present,cycle_end,"
@@ -700,7 +781,7 @@ struct RuntimeTrace {
                 "request,reload,load_ms,async_assets,async_jobs,pending_bytes,decoded_bytes,resident_bytes,"
                 "asset_wait_ms,texture_uploads,model_uploads,texture_bytes,mesh_bytes,target_bytes,"
                 "memory_sample,private_bytes,working_bytes,handles,win,tour,scene,score,"
-                "cold,active_s,texture_hits,model_hits,pipeline_init_ms,shader_hits,shader_misses,pso_hits,pso_misses,thread_priority\n";
+                "cold,active_s,texture_hits,model_hits,pipeline_init_ms,shader_hits,shader_misses,pso_hits,pso_misses,thread_priority,temporary_textures,field_copies\n";
         gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
              "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib\n";
     }
@@ -762,6 +843,9 @@ struct RuntimeTrace {
         const auto cycleEnd=cycles();
         const auto t=canvas.gpuTiming();
         const auto pacing=canvas.framePacing();
+        nativeFrames+=pacing.nativeDraws!=0;
+        temporaryTextures+=pacing.temporaryTextures;
+        fieldCopies+=pacing.fieldCopies;
         const auto stream=stage.streaming();
         const auto& world=game.world();
         if(t.frame!=count+1||!t.passes||!t.draws||!t.triangles||!canvas.spatialResolution())
@@ -830,20 +914,31 @@ struct RuntimeTrace {
               <<win<<','<<wins+!win<<','<<world.sceneId<<','<<world.score<<','
               <<(count==1)<<','<<elapsed<<','<<t.cache.textureHits<<','<<t.cache.modelHits<<','
               <<pacing.pipelineInitMs<<','<<pacing.shaderHits<<','<<pacing.shaderMisses<<','
-              <<pacing.psoHits<<','<<pacing.psoMisses<<','<<GetThreadPriority(GetCurrentThread())<<'\n';
-        if(sample){frames.flush();gpu.flush();}
+              <<pacing.psoHits<<','<<pacing.psoMisses<<','<<GetThreadPriority(GetCurrentThread())<<','
+              <<pacing.temporaryTextures<<','<<pacing.fieldCopies<<'\n';
+        if(sample||count%128==0||elapsed>=requested)
+            log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows());
         previous=end;
         if(elapsed<requested)return false;
-        frames.close();gpu.close();load.finishRuntimeSamples();
+        load.finishRuntimeSamples();
+        log.finish();
         if(!totalTicks||!calls||!rpSteps||(requested>=10&&!reloads)||(requested>=60&&!wins))
             throw std::runtime_error("Runtime coverage incomplete");
         summary<<"seconds,frames,ticks,physics_steps,rp_steps,lua_calls,wins,requests,reloads,async_assets,"
-                 "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds\n"
+                 "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms\n"
                <<elapsed<<','<<count<<','<<totalTicks<<','<<totalSteps<<','<<rpSteps<<','<<calls<<','
                <<wins<<','<<requests<<','<<reloads<<','<<loaded<<','<<valid<<','<<dropped<<','
                <<freq<<','<<thread<<','<<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','
-               <<count-1<<','<<ms(firstPresent-origin)<<','<<ms(end-origin)*.001<<'\n';
+               <<count-1<<','<<ms(firstPresent-origin)<<','<<ms(end-origin)*.001<<','
+               <<nativeFrames<<','<<temporaryTextures<<','<<fieldCopies<<','<<log.highWater<<','<<log.longestMs<<'\n';
         summary.close();
+        // This court uses a ground contact texture on every native pass.
+        // Repeated short checkouts accumulate return-fence work in 11on12.
+        // Respect the explicit nonresident mode used for A/B profiling.
+        wchar_t mode[2]{};
+        const bool transient=GetEnvironmentVariableW(L"FUYA_RESIDENT",mode,2)==1&&mode[0]==L'0';
+        if(nativeFrames&&(fieldCopies<nativeFrames||(!transient&&temporaryTextures)))
+            throw std::runtime_error("Court native field upload or residency regression");
         return true;
     }
 };

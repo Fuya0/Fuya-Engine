@@ -2,7 +2,7 @@
 // hold large-scale cloud structure and the smaller erosion detail.
 struct CloudField {
     ComPtr<ID3D11ShaderResourceView> texture;
-    void bind(ID3D11Device* d,ID3D11DeviceContext* dc){
+    void prepare(ID3D11Device* d){
         if(!texture){
             constexpr int n=64;
             std::vector<unsigned char> data(n*n*n*2);
@@ -39,7 +39,6 @@ struct CloudField {
             check(d->CreateTexture3D(&desc,&initial,&field),"Create cloud volume");
             check(d->CreateShaderResourceView(field.Get(),nullptr,&texture),"Bind cloud volume");
         }
-        dc->PSSetShaderResources(10,1,texture.GetAddressOf());
     }
 };
 struct LakeView {

@@ -30,7 +30,9 @@ struct DxBridge {
         std::vector<NativeRays::Slot> probes;
         UINT used{};
 #endif
-        static constexpr UINT staging=1024*1024,entries=8192;
+        // Reserve the original scene budget plus room for the two aligned
+        // camera-local texture footprints (48 KiB and 64 KiB).
+        static constexpr UINT staging=1024*1024+128*1024,entries=8192;
         void open(ID3D12Device* device){
             retained.clear();owners.clear();usedBytes=descriptors=0;
 #ifdef FUYA_RAY_SHADERS
@@ -53,11 +55,15 @@ struct DxBridge {
                 check(upload->Map(0,&noRead,reinterpret_cast<void**>(&cpu)),"Map frame upload");
             }
         }
-        UINT write(const void* data,size_t size,UINT alignment=256){
+        UINT reserveUpload(size_t size,UINT alignment){
             UINT start=(usedBytes+alignment-1u)&~(alignment-1u);
             if(start>staging||size>staging-start)throw GraphicsError("Frame upload budget",E_OUTOFMEMORY);
-            std::memcpy(cpu+start,data,size);
             usedBytes=start+UINT(size);
+            return start;
+        }
+        UINT write(const void* data,size_t size,UINT alignment=256){
+            UINT start=reserveUpload(size,alignment);
+            std::memcpy(cpu+start,data,size);
             return start;
         }
         ID3D12GraphicsCommandList* record(ID3D12Device* d,UINT i){

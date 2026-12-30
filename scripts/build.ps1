@@ -1,4 +1,4 @@
-param([ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,
+param([ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,
     [switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
     [ValidateRange(0,7200)][int]$BudgetSoakSeconds=0,[long]$CpuMask=15,[ValidateRange(0,8)][int]$LoadThreads=3,
     [switch]$MemoryCheck,[ValidateRange(0,7200)][int]$StabilitySeconds=0,[switch]$SkipTests,[switch]$CoreOnly,[switch]$Headless,[switch]$PlayerOnly,[switch]$Acceptance,[switch]$Performance,[string]$ReferenceCourt,[ValidateSet(3,5,7,9)][int]$Pairs=7,
@@ -7,7 +7,7 @@ $ErrorActionPreference='Stop'
 if($RuntimeSeconds -and ($RuntimeSeconds -lt 20 -or $CpuBudget -or $CoreOnly -or $Headless -or $PlayerOnly -or $Acceptance -or $MemoryCheck)){
     throw 'RuntimeSeconds requires a FULL desktop build and 20 to 7200 seconds'
 }
-if(!$RuntimeSeconds -and $PSBoundParameters.ContainsKey('RuntimeBodies')){throw 'Specify -RuntimeSeconds'}
+if(!$RuntimeSeconds -and ($RequireNative -or $PSBoundParameters.ContainsKey('RuntimeBodies'))){throw 'Specify -RuntimeSeconds'}
 if($TraceSteps -and !$RuntimeSeconds -and !$CpuBudget -and !$Headless){throw 'Tracing requires -Headless, -CpuBudget or -RuntimeSeconds'}
 $root=Split-Path -Parent $PSScriptRoot
 $work=Join-Path $root '.codex'
@@ -148,9 +148,11 @@ function Invoke-FuyaRuntimeStress {
     }
     $hash=(Get-FileHash -LiteralPath $app).Hash
     $oldBodies=$env:FUYA_STRESS_BODIES
+    $oldNative=$env:FUYA_NATIVE
     $child=$null;$sampler=$null
     try{
         $env:FUYA_STRESS_BODIES="$RuntimeBodies"
+        if($RequireNative){$env:FUYA_NATIVE='strict'}
         $child=Start-Process -FilePath $app -PassThru -WindowStyle Hidden -WorkingDirectory $dir `
             -ArgumentList @('--stress-runtime',"$RuntimeSeconds") -RedirectStandardOutput "$dir/run.log" -RedirectStandardError "$dir/error.log"
         if($TraceSteps){$sampler=[Fuya.ThreadSampler]::new($child.Id,"$dir/scheduler.csv")}
@@ -159,6 +161,7 @@ function Invoke-FuyaRuntimeStress {
         $status=$child.ExitCode
     }finally{
         $env:FUYA_STRESS_BODIES=$oldBodies
+        $env:FUYA_NATIVE=$oldNative
         if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
         if($sampler){$sampler.Dispose()}
     }
@@ -171,7 +174,9 @@ function Invoke-FuyaRuntimeStress {
         throw 'Build or source changed during the runtime test'
     }
     $steps=if($RuntimeBodies){[long]$s.ticks}else{0}
-    $valid=([double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
+    $native=([int]$s.backend -eq 12 -and [long]$s.native_frames -eq [long]$s.frames -and
+        [long]$s.temporary_textures -eq 0 -and [long]$s.field_copies -ge [long]$s.frames)
+    $valid=((!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
         [long]$s.physics_steps -eq $steps -and [long]$s.lua_calls -eq [long]$s.ticks -and
         [long]$s.rp_steps -gt 0 -and [long]$s.reloads -gt 0 -and [long]$s.async_assets -gt 0 -and
         [long]$s.gpu_valid -gt 0 -and [int]$s.software -eq 0 -and
@@ -181,7 +186,7 @@ function Invoke-FuyaRuntimeStress {
     $runtimeInputs|Export-Csv -LiteralPath "$dir/inputs.csv" -Encoding UTF8 -NoTypeInformation
     [pscustomobject]@{version=$version;started=$started.ToString('o');requested=$RuntimeSeconds;
         bodies=$RuntimeBodies;sampled=$TraceSteps.IsPresent;summary=$s;files=$files;executables=$check;
-        game=$hash;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
+        game=$hash;requireNative=$RequireNative.IsPresent;nativeCoverage=$native;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
     if(!$valid){throw "Incomplete hardware runtime coverage $dir"}
     Write-Host "Verified coverage: $($s.frames) frames, $($s.ticks) game ticks, $($s.reloads) imports"
 }
