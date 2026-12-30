@@ -286,7 +286,7 @@ namespace Fuya {
     public void Dispose(){
         end=true;
         worker.Join();
-        if(fault!=null)throw new Exception("Thread sampler failed",fault);
+        if(fault!=null)throw new Exception("Thread sampler failed: "+fault.Message,fault);
         if(Samples==0)throw new Exception("No thread samples");
     }
  }
@@ -583,11 +583,12 @@ namespace Fuya {
                 $loadMasks=$loadSession.ObservedMasks
             }
         }finally{
-            try{$hostProcess.ProcessorAffinity=$oldMask}
-            finally{
+            # Restoring the process mask can reset individual thread masks.
+            # Join the observer first so its last sample cannot leave its CPUs.
+            try{
                 try{if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}}
                 finally{if($sampler){$sampler.Dispose()}}
-            }
+            }finally{$hostProcess.ProcessorAffinity=$oldMask}
         }
     }
     Get-Content "$qa/run.log" | Write-Host
