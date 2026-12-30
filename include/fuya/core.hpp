@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <memory_resource>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,83 @@
 #include <utility>
 
 namespace fuya {
+
+// Requested bytes on the CPU. Device memory, pool capacity and OS commit
+// are separate quantities. A snapshot is exact at quiescence, approximate
+// while other threads allocate. No logging or allocation in these hooks.
+struct MemoryTotals {
+    std::uint64_t live{}, peak{}, traffic{}, allocations{}, frees{}, failures{};
+};
+class MemoryLedger {
+    using Counter=std::atomic<std::uint64_t>;
+    Counter live_{},peak_{},traffic_{},allocations_{},frees_{},failures_{};
+    static constexpr auto order=std::memory_order_relaxed;
+    void grow(std::size_t n) noexcept {
+        traffic_.fetch_add(n,order);
+        auto now=live_.fetch_add(n,order)+n,top=peak_.load(order);
+        while(now>top&&!peak_.compare_exchange_weak(top,now,order)){}
+    }
+public:
+    void acquire(std::size_t bytes) noexcept { allocations_.fetch_add(1,order);grow(bytes); }
+    void release(std::size_t bytes) noexcept { live_.fetch_sub(bytes,order);frees_.fetch_add(1,order); }
+    // A failed realloc leaves ownership and the previous size unchanged.
+    void resize(std::size_t oldSize,std::size_t newSize) noexcept {
+        if(oldSize==newSize)return;
+        if(!oldSize)acquire(newSize);
+        else if(!newSize)release(oldSize);
+        else if(newSize>oldSize)grow(newSize-oldSize);
+        else live_.fetch_sub(oldSize-newSize,order);
+    }
+    void fail() noexcept { failures_.fetch_add(1,order); }
+    MemoryTotals snapshot() const noexcept {
+        return {live_.load(order),peak_.load(order),traffic_.load(order),
+                allocations_.load(order),frees_.load(order),failures_.load(order)};
+    }
+};
+
+// Use one ledger per pool. Resource and upstream outlive the containers.
+// Attribution follows the original owner even on a different release thread.
+class TrackedResource final : public std::pmr::memory_resource {
+    MemoryLedger& owner_;
+    std::pmr::memory_resource* upstream_;
+    void* do_allocate(std::size_t n,std::size_t alignment) override {
+        try{
+            void* p=upstream_->allocate(n,alignment);
+            owner_.acquire(n);
+            return p;
+        }catch(...){owner_.fail();throw;}
+    }
+    void do_deallocate(void* p,std::size_t n,std::size_t alignment) override {
+        upstream_->deallocate(p,n,alignment);
+        owner_.release(n);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+        return this==&other;
+    }
+public:
+    explicit TrackedResource(MemoryLedger& owner,
+            std::pmr::memory_resource* upstream=std::pmr::get_default_resource()) :
+        owner_(owner),upstream_(upstream){
+        if(!upstream)throw std::invalid_argument("Null memory resource");
+    }
+};
+
+enum class MemoryTag : unsigned { General, Scene, Game, Physics, Script, Streaming, Graphics, Telemetry, Count };
+inline constinit std::array<MemoryLedger,static_cast<unsigned>(MemoryTag::Count)> memoryByTag{};
+class MemoryScope {
+    inline static thread_local MemoryTag active_=MemoryTag::General;
+    MemoryTag previous_;
+public:
+    static MemoryTag current() noexcept { return active_; }
+    static MemoryLedger& ledger(MemoryTag tag) noexcept {
+        const auto i=static_cast<unsigned>(tag);
+        return memoryByTag[i<memoryByTag.size()?i:0];
+    }
+    explicit MemoryScope(MemoryTag tag) noexcept : previous_(active_){active_=tag;}
+    ~MemoryScope(){active_=previous_;}
+    MemoryScope(const MemoryScope&)=delete;
+    MemoryScope& operator=(const MemoryScope&)=delete;
+};
 
 // Render work is latency-sensitive. Background requests are speculative and
 // may opt out under back pressure. Tasks within a priority are started FIFO
@@ -96,7 +175,8 @@ class TaskPool {
         const auto slot = static_cast<std::size_t>(priority);
         if (slot >= queues_.size()) throw std::invalid_argument("Invalid task priority");
         auto task = std::make_shared<std::packaged_task<Result<F>()>>(
-            [this, held=std::optional<std::decay_t<F>>(std::in_place,std::forward<F>(fn))]() mutable -> Result<F> {
+            [this, ownerTag=MemoryScope::current(), held=std::optional<std::decay_t<F>>(std::in_place,std::forward<F>(fn))]() mutable -> Result<F> {
+                MemoryScope context(ownerTag);
                 // Some standard libraries keep packaged_task's callable alive
                 // in the future's shared state. Drop its captures before the
                 // ready notification, on both normal and exceptional return.
@@ -352,6 +432,8 @@ struct Viewport {
 struct FrameTimeStats {
     std::size_t count{}, invalid{}, overBudget{}, hitches{};
     double mean{}, p50{}, p95{}, p99{}, peak{};
+    std::size_t bursts{}, longest{};
+    double lowFps{};
 };
 
 // Sort a writable copy in place. The caller controls storage and can reuse a
@@ -363,14 +445,19 @@ inline FrameTimeStats summarizeFrames(std::span<double> scratch, double budgetMs
         throw std::invalid_argument("Invalid frame timing thresholds");
 
     FrameTimeStats stats;
+    std::size_t streak{};
     for (double ms : scratch) {
         if (!(ms > 0) || !std::isfinite(ms)) {
             ++stats.invalid;
+            streak=0;
             continue;
         }
         scratch[stats.count++] = ms;
         stats.mean += (ms - stats.mean) / static_cast<double>(stats.count);
         stats.overBudget += ms > budgetMs;
+        streak=ms>budgetMs?streak+1:0;
+        stats.bursts+=streak==2;
+        stats.longest=std::max(stats.longest,streak);
         stats.hitches += ms >= hitchMs;
     }
     if (!stats.count) return stats;
@@ -384,6 +471,12 @@ inline FrameTimeStats summarizeFrames(std::span<double> scratch, double budgetMs
     stats.p95 = nearest(95);
     stats.p99 = nearest(99);
     stats.peak = valid.back();
+    // Average frame durations in the slowest ceil(N/100) samples.
+    const auto n=1+(stats.count-1)/100;
+    double tail=0.;
+    std::size_t i=0;
+    for(double ms:valid.last(n))tail+=(ms-tail)/static_cast<double>(++i);
+    stats.lowFps=1000./tail;
     return stats;
 }
 

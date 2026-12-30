@@ -411,17 +411,20 @@ public:
         active_->recorded|=1u<<index;
         gpu->End(active_->stamp[index].Get());
     }
-    void mark(ID3D11DeviceContext* deferred,unsigned boundary){
+    // D3D11 records interior markers before submission. D3D11On12 writes
+    // them directly between the two outer timestamps. Keep the pass index
+    // stable until the final marker has been issued in either mode.
+    void mark(ID3D11DeviceContext* scene,unsigned boundary){
         if(active_&&current_.passes<maxPasses&&boundary<stampsPerPass-2)
-            stamp(deferred,offset(current_.passes)+1+boundary);
+            stamp(scene,offset(current_.passes)+1+boundary);
     }
-    void beginSpatial(ID3D11DeviceContext* gpu,unsigned draws,unsigned triangles) {
-        current_.draws+=draws;current_.triangles+=triangles;
+    void beginSpatial(ID3D11DeviceContext* gpu) {
         if(active_&&current_.passes<maxPasses)stamp(gpu,offset(current_.passes));
-        ++current_.passes;
     }
-    void endSpatial(ID3D11DeviceContext* gpu) {
-        if(active_&&current_.passes&&current_.passes<=maxPasses)stamp(gpu,offset(current_.passes)-1);
+    void endSpatial(ID3D11DeviceContext* gpu,unsigned draws,unsigned triangles) {
+        current_.draws+=draws;current_.triangles+=triangles;
+        if(active_&&current_.passes<maxPasses)stamp(gpu,offset(current_.passes+1)-1);
+        ++current_.passes;
     }
     void ui(ID3D11DeviceContext* gpu,bool start) {
         if(!active_)return;

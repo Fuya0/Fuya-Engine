@@ -722,7 +722,6 @@ class ContactTeam {
     }
 public:
     void recruit(unsigned limit,size_t work){
-        stalls_=0;
         if(state_||work<256||limit==1)return;
         auto& pool=fuya::taskPool();
         const auto st=pool.stats();
@@ -1584,13 +1583,25 @@ struct Constraint {size_t a,b;ContactRow row;};
 // high-degree graphs spill into a serial tail without dropping constraints.
 struct ContactPlan {
     static constexpr size_t spill=32;
+    static size_t capacityHint(size_t count,size_t bodyCount){
+        return count>=bodyCount?count:std::min(bodyCount,count+count/8);
+    }
     std::array<size_t,spill+2> ends{};
-    std::vector<unsigned> order;
+    std::vector<unsigned> order,mask;
+    std::vector<unsigned char> colors;
     size_t groups{};
     void prepare(const std::vector<Body>& bodies,const std::vector<Constraint>& rows,SolverStats& stats){
+        groups=0;
+        ends.fill(0);
+        order.clear();
         if(rows.size()<256)return;
-        std::vector<unsigned> mask(bodies.size());
-        std::vector<unsigned char> colors(rows.size());
+        // Warm-start rows and the full solve often differ by just a few
+        // contacts. Only reserve extra space while the island is active.
+        const auto hint=capacityHint(rows.size(),bodies.size());
+        if(rows.size()>order.capacity())order.reserve(hint);
+        if(rows.size()>colors.capacity())colors.reserve(hint);
+        mask.assign(bodies.size(),0);
+        colors.resize(rows.size());
         for(size_t i=0;i<rows.size();++i){
             auto& t=rows[i];
             unsigned free=~(mask[t.a]|mask[t.b]);
@@ -1673,11 +1684,25 @@ void solveColumns(std::vector<Body>& bodies,std::vector<Constraint>& rows){
         double speed{};
     };
     struct Block {size_t first;double mass,speed;};
-    if(std::all_of(rows.begin(),rows.end(),[&](const auto& t){
-        return bodies[t.a].sphere||bodies[t.b].sphere;
-    }))return;
-    std::vector<Node> nodes(bodies.size());
+    // Each eligible static endpoint owns a separate terminal. Count the
+    // possible terminals before appending: otherwise one floor contact
+    // reallocates the entire dynamic node array. Bound the guess on dense
+    // input and let the vectors grow normally if it is exceeded.
+    bool hasBoxes=false;
+    size_t terminalHint=0;
+    for(const auto& t:rows){
+        const auto& a=bodies[t.a];const auto& b=bodies[t.b];
+        if(a.sphere||b.sphere||a.geometry||b.geometry||t.row.rebound)continue;
+        hasBoxes=true;
+        terminalHint+=(a.invMass==0)+(b.invMass==0);
+    }
+    if(!hasBoxes)return;
+    terminalHint=std::min(terminalHint,bodies.size());
+    std::vector<Node> nodes;
+    nodes.reserve(bodies.size()+terminalHint);
+    nodes.resize(bodies.size());
     std::vector<size_t> terminals;
+    terminals.reserve(terminalHint);
     auto index=[&](size_t i){return i<bodies.size()?i:terminals[i-bodies.size()];};
     auto endNode=[&](size_t i){
         if(bodies[i].invMass)return i;
@@ -1717,6 +1742,9 @@ void solveColumns(std::vector<Body>& bodies,std::vector<Constraint>& rows){
     }
     std::vector<size_t> chain;
     std::vector<Block> blocks;
+    const auto initialDepth=std::min<size_t>(16,rows.size()+1);
+    chain.reserve(initialDepth);
+    blocks.reserve(initialDepth);
     for(size_t start=0;start<nodes.size();++start){
         const auto& head=nodes[start];
         if(head.busy||head.below!=none||head.above==none)continue;
@@ -2546,7 +2574,7 @@ void Simulation::reset(const World& world){
     StepEnvironment environment;
     std::string error;
     if(!checkCapacity(world,error))throw std::length_error(error);
-    stats_={};supports_.clear();
+    stats_={};supports_.clear();workerCooldown_=0;
     contacts_.clear();events.clear();bodies_.clear();jumpHeld_=false;
     spatial_=world.space.enabled;
     joints_.clear();gravity_.clear();soil_={};
@@ -2572,7 +2600,7 @@ void Simulation::reset(const World& world){
     }
     sync(world);
 }
-void Simulation::sync(const World& world,bool includeHidden){
+void Simulation::sync(const World& world,bool includeHidden,bool boundParameters){
     // Re-read authored transforms each tick so graph teleports, scripts, and
     // enable/disable all take effect. Velocities follow IDs, never array slots.
     scratch_.clear();
@@ -2621,14 +2649,19 @@ void Simulation::sync(const World& world,bool includeHidden){
         b.half={std::max(.005f,size.x*.5f),std::max(.005f,size.y*.5f),spatial_?std::max(.005f,size.z*.5f):0};
         b.radius=std::min(b.half.x,b.half.y);
         if(spatial_)b.radius=std::min(b.radius,b.half.z);
-        if(!material.matches(*c))material.decode(*c);
-        b.sphere=material.sphere;
         // Authored objects normally arrive in stable order. Preserve ID
         // validation even on this fast path (removal, filtering, reorder).
         const auto slot=scratch_.size()-1;
         const auto* prior=slot<bodies_.size()&&bodies_[slot].id==id
             ?&bodies_[slot]:lookup(bodies_,id);
+        // Object slots may move during spawn, rewind or script execution.
+        // Reuse decoded data only from the same stable entity ID. A compound
+        // collider overrides the authored radius and sphere flag, so switching
+        // to or from one must decode the base shape again.
         b.geometry=geometry(list,prior,spatial_);
+        const bool reuse=boundParameters&&prior&&!b.geometry&&!prior->geometry;
+        if(!reuse&&!material.matches(*c))material.decode(*c);
+        b.sphere=reuse?prior->sphere:material.sphere;
         if(b.geometry){
             b.half=b.geometry->half;b.radius=b.geometry->smallest;b.sphere=false;
         }
@@ -2639,21 +2672,22 @@ void Simulation::sync(const World& world,bool includeHidden){
             b.axes=prior->axes;
             b.bounds=prior->bounds;
         }else updateBasis(b);
-        b.mode=material.mode;
-        b.friction=material.friction;
-        b.bounce=material.bounce;
+        b.mode=reuse?prior->mode:material.mode;
+        b.friction=reuse?prior->friction:material.friction;
+        b.bounce=reuse?prior->bounce:material.bounce;
         if(b.mode!=1)return;
-        b.invMass=material.invMass;
-        b.gravity=material.gravity;
+        b.invMass=reuse?prior->invMass:material.invMass;
+        b.gravity=reuse?prior->gravity:material.gravity;
         if(auto it=gravity_.find(id);it!=gravity_.end())b.gravity=it->second;
         const bool vehicle=spatial_&&component(list,ComponentKind::Vehicle);
         b.activeDrive=vehicle;
-        b.rotate=vehicle||material.rotate;
+        b.rotate=vehicle||(reuse?(prior->activeDrive?c->value("rotate",0)!=0:prior->rotate):material.rotate);
         // Old box scenes retain discrete substeps unless they explicitly opt
         // in. New components author the same CCD flag for both shapes.
-        b.ccd=material.ccd<0?b.sphere:material.ccd!=0;
-        b.angularDrag=material.drag;
-        inertia(b,spatial_);
+        b.ccd=reuse?prior->ccd:(material.ccd<0?b.sphere:material.ccd!=0);
+        b.angularDrag=reuse?prior->angularDrag:material.drag;
+        if(reuse&&b.half==prior->half&&b.rotate==prior->rotate)b.invInertia=prior->invInertia;
+        else inertia(b,spatial_);
         if(b.rotate){
             if(prior&&prior->rotate)b.momentum=prior->momentum;
             else{
@@ -3165,6 +3199,12 @@ void Simulation::updateSleep(float dt){
 }
 
 void Simulation::step(World& world,const Pad& pad,float dt){
+    stepImpl(world,pad,dt,false);
+}
+void Simulation::stepBound(World& world,const Pad& pad,float dt){
+    stepImpl(world,pad,dt,true);
+}
+void Simulation::stepImpl(World& world,const Pad& pad,float dt,bool boundParameters){
     StepEnvironment environment;
     stats_={};
     events.clear();
@@ -3175,7 +3215,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
     else{
         std::string error;
         if(!checkCapacity(world,error))throw std::length_error(error);
-        sync(world);
+        sync(world,false,boundParameters);
     }
     timer.synced();
     auto& terrain=world.space.terrain;
@@ -3213,7 +3253,21 @@ void Simulation::step(World& world,const Pad& pad,float dt){
     // starts separately until the end-of-substep merge.
     std::set<Key> sweptStarts;
     bool continuous=false;
-    auto wasTouching=[&](Key key){return std::binary_search(contacts_.begin(),contacts_.end(),key);};
+    // Most persistent discrete contacts arrive in the previous tick's
+    // sequence. The hint is only an exact match; arbitrary CCD and terrain
+    // events, insertions or out-of-order refreshes use a sorted lookup.
+    size_t nextContact=0;
+    auto wasTouching=[&](Key key){
+        if(nextContact<contacts_.size()&&contacts_[nextContact]==key){
+            ++nextContact;
+            return true;
+        }
+        auto it=std::lower_bound(contacts_.begin(),contacts_.end(),key);
+        nextContact=size_t(it-contacts_.begin());
+        if(it==contacts_.end()||*it!=key)return false;
+        ++nextContact;
+        return true;
+    };
     auto record=[&](const Body& a,const Body& b,V3 p,V3 n,float impulse,float time){
         if(spatial_&&impulse>0)vehicleImpact(world,a,b,p,n,impulse);
         const int lo=std::min(a.id,b.id),hi=std::max(a.id,b.id);
@@ -3248,7 +3302,10 @@ void Simulation::step(World& world,const Pad& pad,float dt){
     std::vector<IntervalBox> extents(bodies_.size());
     using IndexPair=std::pair<size_t,size_t>;
     std::vector<IndexPair> pairs;
-    pairs.reserve(contacts_.size());
+    // A few changing contacts should not force fresh heap growth in every
+    // temporary vector. Small headroom is bounded by the number of bodies.
+    const size_t rowHint=ContactPlan::capacityHint(contacts_.size(),bodies_.size());
+    pairs.reserve(rowHint);
     auto broadphase=[&](float time){
         pairs.clear();
         if(order.size()<2)return;
@@ -3313,9 +3370,8 @@ void Simulation::step(World& world,const Pad& pad,float dt){
     std::vector<Constraint> rows;
     decltype(supports_) active;
     std::vector<Key> now;
-    // The previous contact count gives an upper estimate for warm starts.
-    // Grow normally for new overlaps; never cap the number of candidates.
-    rows.reserve(contacts_.size());
+    // Hints do not cap the number of contacts or candidates.
+    rows.reserve(rowHint);
     active.reserve(supports_.size());
     auto supportAt=[&](Key key){
         return std::lower_bound(active.begin(),active.end(),key,[](const auto& a,Key k){return a.first<k;});
@@ -3330,6 +3386,14 @@ void Simulation::step(World& world,const Pad& pad,float dt){
         }
     };
     auto advanceAll=[&](float time){for(auto& b:bodies_)if(!b.asleep)integrate(b,time);};
+    // Reuse storage within this tick, including warm starts, substeps and
+    // projection refreshes. Never retain dense-scene scratch in snapshots.
+    ContactPlan plan;
+    // A stalled helper can be preempted through multiple barriers. Finish
+    // such steps on the caller and probe again after two single-lane ticks.
+    // Colour order and all rows stay identical, even with tracing disabled.
+    const auto lanes=workerCooldown_?1u:workerLimit_;
+    if(workerCooldown_)--workerCooldown_;
     for(int s=0;s<steps;++s){
         if(s)timer.mark(stats_.trace.finish);
         // A distant river should not keep every stack in the scene awake.
@@ -3394,8 +3458,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
         // pass. Idle helpers park on the epoch while we integrate and sort.
         ContactTeam team;
         if(!rows.empty()){
-            team.recruit(workerLimit_,rows.size());
-            ContactPlan plan;
+            team.recruit(stats_.blockingBarriers>=3?1u:lanes,rows.size());
             plan.prepare(bodies_,rows,stats_);
             for(int pass=0;pass<8;++pass)
                 if(plan.solve(team,stats_,bodies_,rows,spatial_,h,-1).delta<1e-5f)break;
@@ -3508,8 +3571,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
         timer.mark(stats_.trace.collision);
         supports_.clear();
         {
-            team.recruit(workerLimit_,rows.size());
-            ContactPlan plan;
+            team.recruit(stats_.blockingBarriers>=3?1u:lanes,rows.size());
             plan.prepare(bodies_,rows,stats_);
             if(links.empty()&&!onTerrain)solveColumns(bodies_,rows);
             stats_.contacts=unsigned(now.size());
@@ -3557,7 +3619,6 @@ void Simulation::step(World& world,const Pad& pad,float dt){
                 std::inplace_merge(rows.begin(),rows.begin()+prior,rows.end(),
                     [](const auto& a,const auto& b){return a.a==b.a?a.b<b.b:a.a<b.a;});
                 stats_.contacts=unsigned(now.size());
-                plan=ContactPlan{};
                 plan.prepare(bodies_,rows,stats_);
             };
             int projections=6,limit=40;
@@ -3632,7 +3693,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
             while(cursor<now.size()&&now[cursor]<p)++cursor;
             if(cursor==now.size()||now[cursor]!=p)events.push_back({p.first,p.second,false,{},{},0,fraction});
         }
-        contacts_.swap(now);
+        contacts_.swap(now);nextContact=0;
         updateSleep(h);
         if(onTerrain)soil_.advance(terrain,h);
         for(auto& link:links)if(link.joint->kind==5){
@@ -3642,6 +3703,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
         }
         for(auto& b:bodies_)bound(b,spatial_);
     }
+    if(stats_.blockingBarriers>=3)workerCooldown_=2;
     for(auto& b:bodies_)if(b.mode==1){
         if(b.rotate)b.angles=readAngles(b,spatial_);
         if(spatial_){

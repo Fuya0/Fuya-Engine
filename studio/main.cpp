@@ -87,23 +87,54 @@ void App::syncDevice(){
     graphics=device;
     thumbs.fill(nullptr);balls.fill(nullptr);
 }
-void App::shutdownUI() {
-    if(!uiReady)return;
-    if(!automated&&!hub.visible)saveLayout(workspace/"layout.ini");
-    s.logSink=nullptr;
-    uiReady=false;
+static void releaseUI(App& app){
+    if(!app.uiReady)return;
+    app.s.logSink=nullptr;
+    app.uiReady=false;
     ImGui::DestroyPlatformWindows();
-    if(graphics)ImGui_ImplDX11_Shutdown();
-    graphics=nullptr;
+    if(app.graphics)ImGui_ImplDX11_Shutdown();
+    app.graphics=nullptr;
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
+}
+void App::shutdownUI() {
+    if(uiReady&&!automated&&!hub.visible)saveLayout(workspace/"layout.ini");
+    releaseUI(*this);
+}
+
+// Use the same dispatch path for ordinary frames and queue backpressure.
+// Preserve script shortcuts, IME input and platform-window events. Avoid
+// starving the GPU completion check under continuous mouse movement.
+static void pumpEvents(App& app){
+    MSG msg{};
+    for(unsigned i=0;i<128&&!app.quit&&PeekMessageW(&msg,nullptr,0,0,PM_REMOVE);++i){
+        if(msg.message==WM_QUIT){app.quit=true;break;}
+        if(app.scriptKeys(msg))continue;
+        TranslateMessage(&msg);DispatchMessageW(&msg);
+    }
 }
 
 void App::paint(const fs::path& shot) {
     RECT rect{};GetClientRect(window,&rect);
     if(rect.right<1||rect.bottom<1)return;
     c.resize(rect.right,rect.bottom);
-    if(!c.begin({.05f,.056f,.07f,1}))return;
+    // Do not start ImGui or advance play mode while waiting on this frame.
+    // Automated captures require a complete frame on each paint.
+    const fuya::Color clear{.05f,.056f,.07f,1};
+    if(automated||!shot.empty()){
+        if(!c.begin(clear))throw std::runtime_error("Editor frame unavailable");
+    }else{
+        for(;;){
+            auto status=c.tryBegin(clear,16);
+            if(status==fuya::FrameStart::Ready)break;
+            if(status==fuya::FrameStart::Suspended)return;
+            pumpEvents(*this);
+            if(quit||IsIconic(window))return;
+            GetClientRect(window,&rect);
+            if(rect.right<1||rect.bottom<1)return;
+            c.resize(rect.right,rect.bottom);
+        }
+    }
     syncDevice();
     if(!hub.visible)refresh();
     if(layoutTask){
@@ -194,12 +225,7 @@ bool launch(App& a,const fs::path& file) {
     bool lastRun=false,gameKeys=false;
     HIMC editorIme=nullptr;
     while(!a.quit) {
-        MSG msg{};
-        while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
-            if(msg.message==WM_QUIT){a.quit=true;break;}
-            if(a.scriptKeys(msg))continue;
-            TranslateMessage(&msg);DispatchMessageW(&msg);
-        }
+        pumpEvents(a);
         if(a.quit)break;
         if(IsIconic(a.window)){
             if(!a.hub.visible)a.protect();
@@ -218,6 +244,7 @@ bool launch(App& a,const fs::path& file) {
         if(live)clock.advance(a.slow?elapsed*.25:elapsed,[&](float){a.tick();});
         if(a.frameTime>.5){a.fps=int(a.frames/a.frameTime+.5);a.frameTime=0;a.frames=0;}
         a.paint();
+        if(a.quit)break;
         // Leave IME composition available in property and script fields,
         // even during play. Restore precisely the original window context.
         bool capture=a.s.running&&!a.s.paused&&!ImGui::GetIO().WantTextInput;
@@ -348,6 +375,16 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         try{if(!studio::launch(app,file))result=2;}
         catch(...){
             if(!automated&&app.uiReady){try{app.protect(true);}catch(...){}}
+            // The outer error dialog pumps messages after app is destroyed.
+            // Disconnect our HWND first, then release platform windows and
+            // UI resources on their owning thread while Canvas is still alive.
+            HWND h=app.window;
+            if(h&&GetWindowLongPtrW(h,GWLP_USERDATA)==reinterpret_cast<LONG_PTR>(&app))
+                SetWindowLongPtrW(h,GWLP_USERDATA,0);
+            else h=nullptr;
+            try{studio::releaseUI(app);}catch(...){}
+            if(h)DestroyWindow(h);
+            app.window=nullptr;
             throw;
         }
     } catch(const std::exception& error) {

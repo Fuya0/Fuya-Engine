@@ -346,14 +346,16 @@ class Script {
     static void* allocate(void* data, void* ptr, std::size_t oldSize, std::size_t size) {
         auto& s = *static_cast<Script*>(data);
         if (!ptr) oldSize = 0; // Lua uses osize as a type tag for fresh allocations.
+        auto& allocations=MemoryScope::ledger(MemoryTag::Script);
         if (size > oldSize && (size - oldSize > scriptBytes - s.bytes_ ||
-                               size - oldSize > sceneBytes - s.ctx_.bytes)) return nullptr;
+                               size - oldSize > sceneBytes - s.ctx_.bytes)){allocations.fail();return nullptr;}
         void* result{};
         if (size == 0) std::free(ptr);
         else {
             result = std::realloc(ptr, size);
-            if (!result) return nullptr;
+            if (!result){allocations.fail();return nullptr;}
         }
+        allocations.resize(oldSize,size);
         s.bytes_ = s.bytes_ - oldSize + size;
         s.ctx_.bytes = s.ctx_.bytes - oldSize + size;
         return result;
@@ -2350,12 +2352,14 @@ struct Game::Impl {
                 ++cur.pass;
                 const auto before=std::chrono::steady_clock::now();
                 if(!simulated.empty()&&w.phase==Phase::Playing){
+                    MemoryScope solving(MemoryTag::Physics);
                     if(spatial&&scripted)for(int id:moving)if(auto* o=w.space.find(id))ctx.remember(*o);
                     if(planar){
                         rememberParents();
                         planar->advance(ctx,dt);
                         followParents();
-                    }else ctx.bodies.step(w,ctx.pad,dt);
+                    }else if(spatial&&scripted)ctx.bodies.stepBound(w,ctx.pad,dt);
+                    else ctx.bodies.step(w,ctx.pad,dt);
                     updateCockpit(dt);
                 }
                 physicalMs=std::chrono::duration<float,std::milli>(std::chrono::steady_clock::now()-before).count();
@@ -3019,6 +3023,7 @@ RuntimeProfile Game::profile() const {
 std::string Game::error() const { return impl_->diagnostic; }
 
 bool Game::start(const Project& project, std::string& error, bool fromCurrent) {
+    MemoryScope scope(MemoryTag::Scene);
     auto next = Impl::stage(project, fromCurrent ? project.sceneId : project.entry, nullptr, error);
     if (!next) { impl_->diagnostic = error; return false; }
     impl_->shutdown();
@@ -3090,6 +3095,7 @@ void Game::resumeLogic(bool singleStep){
     c.stopped=false;c.stepInto=singleStep;c.skip=true;
 }
 void Game::tick(float seconds, const Pad& pad) {
+    MemoryScope scope(MemoryTag::Game);
     if(!running()||logicPaused())return;
     impl_->tickCost = {};
     impl_->ctx.world.sounds.clear();
@@ -3266,7 +3272,7 @@ struct RuntimeStress::Impl {
                 throw std::runtime_error("Runtime component body missing");
         row.before=currentCpuTimes();
         row.begin=runtimeClock();
-        sim.step(load,{},stepTime);
+        sim.stepBound(load,{},stepTime);
         row.end=runtimeClock();
         row.after=currentCpuTimes();
         row.stats=sim.stats();
@@ -3312,6 +3318,7 @@ void RuntimeStress::beginRuntimeSample(){
     r.frame={};r.frame.bodies=r.count;r.pending.clear();r.open=true;
 }
 void RuntimeStress::tick(Game& game,float seconds,const Pad& pad){
+    MemoryScope physicsScope(MemoryTag::Physics);
     if(!impl_||!impl_->open||seconds!=stepTime)throw std::logic_error("Runtime stress expects one fixed step");
     if(!game.running()||game.logicPaused())throw std::runtime_error("Runtime game stopped");
     if(game.world().phase!=Phase::Playing)return;

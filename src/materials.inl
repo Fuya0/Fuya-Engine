@@ -386,7 +386,7 @@ class Materials {
     std::array<Tile,48> tiles_{};
     std::uint64_t clock_{},frame_{};
 
-    bool init(ID3D11Device* d) {
+    bool init(ID3D11Device* d,bool direct) {
         if(vertex_)return true;
         if(d->GetFeatureLevel()<D3D_FEATURE_LEVEL_10_0)return false;
         std::string error;
@@ -396,7 +396,7 @@ class Materials {
         desc.ByteWidth=48;
         desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         desc.Usage=D3D11_USAGE_DEFAULT;
-        check(d->CreateDeferredContext(0,deferred_.ReleaseAndGetAddressOf()),"CreateDeferredContext");
+        if(!direct)check(d->CreateDeferredContext(0,deferred_.ReleaseAndGetAddressOf()),"CreateDeferredContext");
         check(d->CreateBuffer(&desc,nullptr,buffer_.ReleaseAndGetAddressOf()),"Create material constants");
         check(d->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,
                                      vertex_.ReleaseAndGetAddressOf()),"Create material vertex shader");
@@ -445,10 +445,10 @@ class Materials {
 
 public:
     void begin() {++frame_;}
-    ID2D1Bitmap1* render(ID3D11Device* device,ID3D11DeviceContext* ctx,ID2D1DeviceContext* painter,
+    ID2D1Bitmap1* render(ID3D11Device* device,DrawStream& stream,ID2D1DeviceContext* painter,
                         float w,float h,unsigned kind,unsigned rgb,bool circle,float time,
                         float emission,float roughness,std::string_view expression) {
-        if(!init(device))return nullptr;
+        if(!init(device,stream.bridge!=nullptr))return nullptr;
         auto* shader=program(device,expression);
         if(!shader)return nullptr;
         if((kind==1||kind==4)&&expression.empty())time=0;
@@ -480,9 +480,8 @@ public:
             ((rgb>>16)&255)/255.f,((rgb>>8)&255)/255.f,(rgb&255)/255.f,circle?1.f:0.f,
             w,h,1.f/width,1.f/height,time,emission,roughness,float(kind)
         };
-        // Execute the pass on the immediate queue with state restoration.
-        // No GPU readback or state changes to the surrounding D2D drawing.
-        auto* dc=deferred_.Get();
+        DrawStream::Scope isolate(stream);
+        auto* dc=deferred_?deferred_.Get():stream.gpu;
         dc->UpdateSubresource(buffer_.Get(),0,nullptr,data,0,0);
         dc->OMSetRenderTargets(1,tile.target.GetAddressOf(),nullptr);
         const D3D11_VIEWPORT vp{0,0,float(width),float(height),0.f,1.f};
@@ -492,9 +491,11 @@ public:
         dc->PSSetShader(shader,nullptr,0);
         dc->PSSetConstantBuffers(0,1,buffer_.GetAddressOf());
         dc->Draw(3,0);
-        ComPtr<ID3D11CommandList> commands;
-        check(dc->FinishCommandList(FALSE,&commands),"Finish material pass");
-        ctx->ExecuteCommandList(commands.Get(),TRUE);
+        if(deferred_){
+            ComPtr<ID3D11CommandList> commands;
+            stream.finish(dc,&commands,"Finish material pass");
+            stream.gpu->ExecuteCommandList(commands.Get(),TRUE);
+        }
         tile.key=key;tile.shader=shader;tile.stamp=++clock_;tile.frame=frame_;
         return tile.bitmap.Get();
     }

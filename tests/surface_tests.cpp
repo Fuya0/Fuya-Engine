@@ -53,6 +53,40 @@ int main()try{
         check(!Rate::coarse(0,0,16,7,8)&&!Rate::coarse(15,8,16,961,541));
         check(Rate::coarse(14,8,16,961,541)&&Rate::coarse(60,33,16,961,541));
         check(!Rate::coarse(45,20,16,961,541)&&Rate::coarse(46,20,16,961,541));
+        // Same gate while the host pumps messages. Never recycle a slot on
+        // timeout, a stale event or the device-removal sentinel.
+        using Status=fuya::FenceStatus;
+        fuya::FramePacing wait;
+        wait.planFence(52,108084,48,108083,48);
+        check(wait.fenceTarget==52&&wait.fenceFrame==108084&&wait.fenceReason==1);
+        check(wait.observeFence(48,16)==Status::Blocked);
+        check(wait.observeFence(49,26)==Status::Blocked);
+        for(int i=1;i<=480;++i)check(wait.observeFence(49,26+16*i)==Status::Blocked);
+        check(wait.observeFence(52,7801)==Status::Reached);
+        check(wait.fenceMaxGapMs==7775&&wait.fenceProgress==2&&wait.fenceAfter==52);
+        wait={};wait.planFence(8,2,11,3,9);
+        check(wait.fenceReason==2&&wait.fenceTarget==11&&wait.fenceFrame==3);
+        check(wait.observeFence(10,1)==Status::Blocked);
+        check(wait.observeFence(std::numeric_limits<std::uint64_t>::max(),4)==Status::Removed);
+        check(wait.fenceAfter==10);
+        wait={};wait.planFence(12,4,12,4,8);
+        check(wait.fenceReason==3&&wait.observeFence(11,2)==Status::Blocked);
+        wait.drainFence(17,6);
+        check(wait.fenceReason==7&&wait.fenceTarget==17&&wait.fenceFrame==6);
+        check(wait.observeFence(12,4)==Status::Blocked&&wait.observeFence(17,6)==Status::Reached);
+        wait={};wait.planFence(10,3,6,1,10);
+        check(!wait.fenceReason&&wait.observeFence(11,2)==Status::Reached&&!wait.fenceMaxGapMs);
+        check(fuya::FramePacing::slice(0)==0&&fuya::FramePacing::slice(3)==3&&
+              fuya::FramePacing::slice(5000)==16);
+        wait={};wait.planFence(7,12,6,11,4);
+        // Minimized/background gaps remain visible, but do not by
+        // themselves trip the no-progress watchdog.
+        check(wait.observeFence(4,60000)==Status::Blocked);
+        for(int i=1;i<90;++i)check(wait.observeFence(4,60000+100*i)==Status::Blocked);
+        check(wait.observeFence(5,69000)==Status::Blocked);
+        for(int i=1;i<100;++i)check(wait.observeFence(5,69000+100*i)==Status::Blocked);
+        check(wait.observeFence(5,79000)==Status::Timeout);
+        check(wait.observeFence(7,79001)==Status::Reached&&wait.fenceMs==79001);
         fuya::FrameAdmission q;
         for(int i=0;i<48;++i)q.update(12,2,1);
         check(q.limit==3&&q.changes==1);

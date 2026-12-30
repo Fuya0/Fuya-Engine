@@ -18,6 +18,7 @@
 #include <windowsx.h>
 #if FUYA_TEST_ROUTES
 #include <psapi.h>
+#include <charconv>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -42,6 +43,58 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(FUYA_ALLOCATION_AUDIT) && FUYA_TEST_ROUTES
+// Only linked into the optional QA executable. No process-wide hooks in the
+// editor or shipping player. A block keeps its tag across worker transfers.
+#include <cstdlib>
+#include <new>
+namespace {
+struct AuditBlock {
+    void* storage;
+    std::size_t bytes;
+    fuya::MemoryTag owner;
+};
+void* allocateTracked(std::size_t bytes,std::size_t alignment) {
+    alignment=(std::max)(alignment,alignof(AuditBlock));
+    auto owner=fuya::MemoryScope::current();
+    auto& stats=fuya::MemoryScope::ledger(owner);
+    const auto extra=sizeof(AuditBlock)+alignment-1;
+    const auto payload=(std::max)(bytes,std::size_t{1});
+    if(payload>SIZE_MAX-extra){stats.fail();throw std::bad_alloc();}
+    for(;;){
+        if(void* raw=std::malloc(payload+extra)){
+            auto addr=reinterpret_cast<std::uintptr_t>(raw)+extra;
+            auto* out=reinterpret_cast<void*>(addr&~(alignment-1));
+            ::new (static_cast<unsigned char*>(out)-sizeof(AuditBlock)) AuditBlock{raw,bytes,owner};
+            stats.acquire(bytes);
+            return out;
+        }
+        auto onFailure=std::get_new_handler();
+        if(!onFailure){stats.fail();throw std::bad_alloc();}
+        onFailure();
+    }
+}
+void freeTracked(void* p) noexcept {
+    if(!p)return;
+    auto* block=reinterpret_cast<AuditBlock*>(static_cast<unsigned char*>(p)-sizeof(AuditBlock));
+    fuya::MemoryScope::ledger(block->owner).release(block->bytes);
+    std::free(block->storage);
+}
+}
+void* operator new(std::size_t n){return allocateTracked(n,__STDCPP_DEFAULT_NEW_ALIGNMENT__);}
+void* operator new[](std::size_t n){return ::operator new(n);}
+void* operator new(std::size_t n,std::align_val_t a){return allocateTracked(n,static_cast<std::size_t>(a));}
+void* operator new[](std::size_t n,std::align_val_t a){return ::operator new(n,a);}
+void operator delete(void* p) noexcept {freeTracked(p);}
+void operator delete[](void* p) noexcept {freeTracked(p);}
+void operator delete(void* p,std::size_t) noexcept {freeTracked(p);}
+void operator delete[](void* p,std::size_t) noexcept {freeTracked(p);}
+void operator delete(void* p,std::align_val_t) noexcept {freeTracked(p);}
+void operator delete[](void* p,std::align_val_t) noexcept {freeTracked(p);}
+void operator delete(void* p,std::size_t,std::align_val_t) noexcept {freeTracked(p);}
+void operator delete[](void* p,std::size_t,std::align_val_t) noexcept {freeTracked(p);}
+#endif
 
 namespace {
 using namespace fuya;
@@ -648,8 +701,8 @@ struct FrameBudget {
 // Test instrumentation must not stall Present on writes to a busy disk.
 // The consumer never touches the scene, renderer or live sample streams.
 class RuntimeLog {
-    using Batch=std::array<std::string,3>;
-    std::array<std::ofstream,3> files_;
+    using Batch=std::array<std::string,4>;
+    std::array<std::ofstream,4> files_;
     std::mutex lock_;
     std::condition_variable changed_;
     std::deque<Batch> queue_;
@@ -695,19 +748,19 @@ public:
     double longestMs{};
     size_t highWater{};
     void start(const fs::path& dir){
-        constexpr const char* names[]{"frames.csv","gpu.csv","physics.csv"};
+        constexpr const char* names[]{"frames.csv","gpu.csv","physics.csv","memory.csv"};
         for(size_t i=0;i<files_.size();++i){
             files_[i].exceptions(std::ios::failbit|std::ios::badbit);
             files_[i].open(dir/names[i],std::ios::binary|std::ios::trunc);
         }
         writer_=std::thread([this]{consume();});
     }
-    void push(std::string frames,std::string gpu,std::string steps){
+    void push(std::string frames,std::string gpu,std::string steps,std::string memory){
         {
             std::lock_guard guard(lock_);
             if(failure_)std::rethrow_exception(failure_);
             if(queue_.size()>=32)throw std::runtime_error("Trace writer exceeded its bounded backlog");
-            queue_.push_back({std::move(frames),std::move(gpu),std::move(steps)});
+            queue_.push_back({std::move(frames),std::move(gpu),std::move(steps),std::move(memory)});
             highWater=std::max(highWater,queue_.size());
         }
         changed_.notify_one();
@@ -722,10 +775,44 @@ public:
 // The exported scene runs through the regular player loop, including the
 // 120 Hz clock, Stage, real swap chain and device timing queries. CSV rows
 // own no game, stream or GPU resources. Memory usage stays bounded on soaks.
+// Use the closed trace for exact percentiles. Growing an array of every
+// duration during a soak would contaminate the private-memory trend.
+FrameTimeStats runtimeDurations(std::size_t expected){
+    std::ifstream trace(".codex/qa/runtime/frames.csv");
+    std::string row;
+    if(!std::getline(trace,row)||!row.starts_with("frame,qpc_begin,qpc_end,qpc_freq,thread_id,wall_ms,")||
+       !std::getline(trace,row))
+        throw std::runtime_error("Missing frame trace header or startup frame");
+    std::vector<double> samples;
+    samples.reserve(expected);
+    while(std::getline(trace,row)){
+        std::size_t pos=0;
+        for(unsigned k=0;k<5;++k){
+            auto end=row.find(',',pos);
+            if(end==std::string::npos)throw std::runtime_error("Incomplete runtime frame");
+            pos=end+1;
+        }
+        double ms=0.;
+        auto result=std::from_chars(row.data()+pos,row.data()+row.size(),ms);
+        if(result.ec!=std::errc{}||result.ptr==row.data()+row.size()||*result.ptr!=',')
+            throw std::runtime_error("Invalid runtime duration");
+        samples.push_back(ms);
+    }
+    auto stats=summarizeFrames(samples);
+    if(!trace.eof()||!expected||stats.invalid||stats.count!=expected)
+        throw std::runtime_error("Frame timing coverage mismatch");
+    return stats;
+}
+
 struct RuntimeTrace {
     RuntimeStress load;
     RuntimeLog log;
-    std::ostringstream frames,gpu;
+    std::ostringstream frames,gpu,memory;
+#ifdef FUYA_ALLOCATION_AUDIT
+    static constexpr bool auditing=true;
+#else
+    static constexpr bool auditing=false;
+#endif
     std::ofstream summary;
     const unsigned requested;
     using Stamp=std::int64_t;
@@ -751,7 +838,7 @@ struct RuntimeTrace {
     Stamp origin{},firstPresent{},simulationAt{},previous{},input{},assets{},update{},draw{},record{},present{},nextLoad{},queued{},nextStats{};
     ULONG64 cycleBegin{},cycleUpdate{},cycleDraw{},cyclePresent{};
     std::uint64_t count{},valid{},wins{},reloads{},requests{},loaded{},totalTicks{},totalSteps{},calls{},rpSteps{};
-    std::uint64_t nativeFrames{},temporaryTextures{},fieldCopies{};
+    std::uint64_t nativeFrames{},temporaryTextures{},fieldCopies{},bridgeLists{},deferred{},overruns{};
     std::unique_ptr<Stage> incoming;
     bool swapped{},started{};
     double elapsed{},dropped{},lastDropped{},waitBefore{},loadMs{};
@@ -767,7 +854,8 @@ struct RuntimeTrace {
             f.setf(std::ios::fixed,std::ios::floatfield);
             f.precision(6);
         };
-        format(summary);format(frames);format(gpu);
+        format(summary);format(frames);format(gpu);format(memory);
+        memory<<"frame,active_s,tag,live_bytes,peak_bytes,growth_bytes,allocations,frees,failures,cpp_audit,private_bytes,handles\n";
         summary.open(dir/"summary.csv",std::ios::trunc);
         log.start(dir);
         frames<<"frame,qpc_begin,qpc_end,qpc_freq,thread_id,wall_ms,elapsed_s,"
@@ -781,9 +869,10 @@ struct RuntimeTrace {
                 "request,reload,load_ms,async_assets,async_jobs,pending_bytes,decoded_bytes,resident_bytes,"
                 "asset_wait_ms,texture_uploads,model_uploads,texture_bytes,mesh_bytes,target_bytes,"
                 "memory_sample,private_bytes,working_bytes,handles,win,tour,scene,score,"
-                "cold,active_s,texture_hits,model_hits,pipeline_init_ms,shader_hits,shader_misses,pso_hits,pso_misses,thread_priority,temporary_textures,field_copies\n";
+                "cold,active_s,texture_hits,model_hits,pipeline_init_ms,shader_hits,shader_misses,pso_hits,pso_misses,thread_priority,temporary_textures,field_copies,"
+                "fence_target,fence_before,fence_after,fence_source,fence_deferrals,fence_progress,fence_reason,fence_max_gap_ms,fence_overshoots,bridge_lists,prepass_draws,prepass_triangles\n";
         gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
-             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib\n";
+             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms\n";
     }
     void start(){
         previous=origin=now();
@@ -803,6 +892,7 @@ struct RuntimeTrace {
         load.beginRuntimeSample();
     }
     void service(Stage& stage,const Project& p,int scene){
+        MemoryScope streaming(MemoryTag::Streaming);
         assets=now();
         swapped=started=false;
         loadMs=0;
@@ -840,12 +930,18 @@ struct RuntimeTrace {
     void submit(){cyclePresent=cycles();present=now();}
     bool finishFrame(const Canvas& canvas,const Stage& stage,const Game& game,const FixedClock& clock){
         const Stamp end=now();
+        MemoryScope telemetry(MemoryTag::Telemetry);
         const auto cycleEnd=cycles();
         const auto t=canvas.gpuTiming();
         const auto pacing=canvas.framePacing();
         nativeFrames+=pacing.nativeDraws!=0;
         temporaryTextures+=pacing.temporaryTextures;
         fieldCopies+=pacing.fieldCopies;
+        bridgeLists+=pacing.bridgeLists;
+        deferred+=pacing.fenceDeferrals;
+        overruns+=pacing.fenceOvershoots;
+        if(pacing.fenceAfter<pacing.fenceTarget)
+            throw std::runtime_error("Frame reused an incomplete fence");
         const auto stream=stage.streaming();
         const auto& world=game.world();
         if(t.frame!=count+1||!t.passes||!t.draws||!t.triangles||!canvas.spatialResolution())
@@ -880,6 +976,14 @@ struct RuntimeTrace {
             privateBytes=mem.PrivateUsage;
             workingBytes=mem.WorkingSetSize;
             nextStats=end+freq;
+            constexpr const char* tags[]{"general","scene","game","physics","lua","stream","graphics","telemetry"};
+            static_assert(std::size(tags)==memoryByTag.size());
+            for(std::size_t i=0;i<std::size(tags);++i){
+                if constexpr(!auditing){if(i!=static_cast<unsigned>(MemoryTag::Script))continue;}
+                auto totals=memoryByTag[i].snapshot();
+                memory<<count<<','<<elapsed<<','<<tags[i]<<','<<totals.live<<','<<totals.peak<<','
+                      <<totals.traffic<<','<<totals.allocations<<','<<totals.frees<<','<<totals.failures<<','<<auditing<<','<<privateBytes<<','<<handles<<'\n';
+            }
         }
         // Query completion is asynchronous. Use the GPU's submission ID,
         // never the current frame or a zero substituted for a missing value.
@@ -888,7 +992,8 @@ struct RuntimeTrace {
             gpu<<v.frame<<','<<t.frame<<','<<int(v.status)<<','<<v.totalMs<<','<<v.spatialMs<<','
                <<v.prepareMs<<','<<v.shadowMs<<','<<v.opaqueMs<<','<<v.postMs<<','
                <<v.health.busyPct<<','<<v.health.clockMHz<<','<<v.health.temperatureC<<','
-               <<v.health.localUsedMiB<<','<<v.health.localBudgetMiB<<'\n';
+               <<v.health.localUsedMiB<<','<<v.health.localBudgetMiB<<','
+               <<v.solidMs<<','<<v.occlusionMs<<','<<v.foliageMs<<','<<v.overlayMs<<'\n';
         }
         const auto pending=incoming?incoming->streaming().pendingBytes:0;
         // Consecutive end-of-Present boundaries include instrumentation.
@@ -915,28 +1020,37 @@ struct RuntimeTrace {
               <<(count==1)<<','<<elapsed<<','<<t.cache.textureHits<<','<<t.cache.modelHits<<','
               <<pacing.pipelineInitMs<<','<<pacing.shaderHits<<','<<pacing.shaderMisses<<','
               <<pacing.psoHits<<','<<pacing.psoMisses<<','<<GetThreadPriority(GetCurrentThread())<<','
-              <<pacing.temporaryTextures<<','<<pacing.fieldCopies<<'\n';
+              <<pacing.temporaryTextures<<','<<pacing.fieldCopies<<','
+              <<pacing.fenceTarget<<','<<pacing.fenceBefore<<','<<pacing.fenceAfter<<','<<pacing.fenceFrame<<','
+              <<pacing.fenceDeferrals<<','<<pacing.fenceProgress<<','<<pacing.fenceReason<<','
+              <<pacing.fenceMaxGapMs<<','<<pacing.fenceOvershoots<<','<<pacing.bridgeLists<<','
+              <<pacing.prepassDraws<<','<<pacing.prepassTriangles<<'\n';
         if(sample||count%128==0||elapsed>=requested)
-            log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows());
+            log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows(),std::move(memory).str());
         previous=end;
         if(elapsed<requested)return false;
         load.finishRuntimeSamples();
         log.finish();
+        const auto distribution=runtimeDurations(count-1);
         if(!totalTicks||!calls||!rpSteps||(requested>=10&&!reloads)||(requested>=60&&!wins))
             throw std::runtime_error("Runtime coverage incomplete");
         summary<<"seconds,frames,ticks,physics_steps,rp_steps,lua_calls,wins,requests,reloads,async_assets,"
-                 "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms\n"
+                 "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms,cpp_audit,fence_deferrals,fence_overshoots,bridge_lists,mean_fps,p99_ms,low_fps,over_60,bursts_60,longest_60,peak_ms\n"
                <<elapsed<<','<<count<<','<<totalTicks<<','<<totalSteps<<','<<rpSteps<<','<<calls<<','
                <<wins<<','<<requests<<','<<reloads<<','<<loaded<<','<<valid<<','<<dropped<<','
                <<freq<<','<<thread<<','<<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','
                <<count-1<<','<<ms(firstPresent-origin)<<','<<ms(end-origin)*.001<<','
-               <<nativeFrames<<','<<temporaryTextures<<','<<fieldCopies<<','<<log.highWater<<','<<log.longestMs<<'\n';
+               <<nativeFrames<<','<<temporaryTextures<<','<<fieldCopies<<','<<log.highWater<<','<<log.longestMs<<','<<auditing<<','<<deferred<<','<<overruns<<','<<bridgeLists<<','
+               <<1000./distribution.mean<<','<<distribution.p99<<','<<distribution.lowFps<<','
+               <<distribution.overBudget<<','<<distribution.bursts<<','<<distribution.longest<<','<<distribution.peak<<'\n';
         summary.close();
         // This court uses a ground contact texture on every native pass.
         // Repeated short checkouts accumulate return-fence work in 11on12.
         // Respect the explicit nonresident mode used for A/B profiling.
         wchar_t mode[2]{};
         const bool transient=GetEnvironmentVariableW(L"FUYA_RESIDENT",mode,2)==1&&mode[0]==L'0';
+        if(canvas.d3d12()&&bridgeLists)
+            throw std::runtime_error("Unbounded compatibility command list churn");
         if(nativeFrames&&(fieldCopies<nativeFrames||(!transient&&temporaryTextures)))
             throw std::runtime_error("Court native field upload or residency regression");
         return true;
@@ -956,6 +1070,7 @@ int run(HINSTANCE instance, const Options& options) {
     survey_qa::Route survey;
     BlastCheck blast;
 #endif
+    MemoryScope sceneScope(MemoryTag::Scene);
     Project project;
     std::string error;
     if (!embeddedProject(project, error,true) || project.width <= 0 || project.height <= 0) {
@@ -1108,6 +1223,7 @@ int run(HINSTANCE instance, const Options& options) {
     interactive=interactive||bool(trace);
 #endif
     while (!window.quit) {
+        MemoryScope activeFrame(MemoryTag::Game);
 #if FUYA_TEST_ROUTES
         if(trace)trace->begin();
 #endif
@@ -1341,7 +1457,31 @@ int run(HINSTANCE instance, const Options& options) {
         }
 #endif
         if(!smoke)canvas.profileGpu(automatic&&!album);
-        if (!canvas.begin({.013f, .019f, .04f})) {
+        MemoryScope rendering(MemoryTag::Graphics);
+        // Retry the same pending frame. Keep the clock, input and simulation
+        // single-stepped. Queue completion, not a timeout, permits slot reuse.
+        FrameStart ready;
+        do {
+            ready=canvas.tryBegin({.013f, .019f, .04f},16);
+            if(ready!=FrameStart::Deferred)break;
+            for(unsigned n=0;n<64&&PeekMessageW(&message,nullptr,0,0,PM_REMOVE);++n){
+                if(message.message==WM_QUIT){window.quit=true;break;}
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+                if(window.quit)break;
+            }
+            if(window.quit)break;
+            GetClientRect(window.handle,&client);
+            if(window.minimized||GetForegroundWindow()!=window.handle)scheduling.active(false);
+            if(window.minimized||client.right<=0||client.bottom<=0){
+                canvas.resize(0,0);
+            }else{
+                window.view=Viewport::fit(client.right,client.bottom,w,h);
+                canvas.resize(client.right,client.bottom);
+            }
+        }while(!window.quit);
+        if(window.quit)break;
+        if (ready!=FrameStart::Ready) {
             if (smoke) throw std::runtime_error("Player failed to begin frame");
             continue;
         }

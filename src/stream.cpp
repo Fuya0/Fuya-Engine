@@ -132,6 +132,7 @@ struct DecodeBatch {
     }
 
     void run(bool background) noexcept {
+        MemoryScope scope(MemoryTag::Streaming);
         for(;;){
             const auto n=cursor.fetch_add(1);
             if(n>=order.size())return;

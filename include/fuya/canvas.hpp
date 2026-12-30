@@ -217,6 +217,8 @@ struct SkyRate {
     }
 };
 
+enum class FrameStart { Ready, Deferred, Suspended };
+enum class FenceStatus { Blocked, Reached, Removed, Timeout };
 struct FramePacing {
     double fenceMs{},acquireMs{},allocatorMs{};
     double pipelineInitMs{};
@@ -224,11 +226,48 @@ struct FramePacing {
     unsigned depth{},nativeDraws{},asyncDispatches{},psoHits{},psoMisses{};
     unsigned limit{},after{},changes{},textureReuse{},textureImports{};
     unsigned temporaryTextures{},fieldCopies{};
+    // D3D11On12 FinishCommandList calls. Native D3D12 lists do not count.
+    unsigned bridgeLists{};
     std::uint64_t nativeResidentBytes{};
     int uma{-1},dedicatedMiB{-1};
     unsigned prepassDraws{},prepassTriangles{},earlyDraws{},vrsTier{},vrsDraws{};
     unsigned gpuMaterials{},materialTables{},tableReuse{},poolHits{};
     std::uint64_t poolBytes{};
+    // Direct-fence values are submission sequence numbers. fenceFrame
+    // identifies the source frame, not the frame now waiting for a slot.
+    std::uint64_t fenceTarget{},fenceBefore{},fenceAfter{},fenceFrame{};
+    unsigned fenceDeferrals{},fenceProgress{},fenceReason{},fenceOvershoots{};
+    double fenceMaxGapMs{},fenceLastProgressMs{},fenceStallMs{};
+    static constexpr unsigned timeoutMs=10000;
+    static constexpr unsigned slice(unsigned budgetMs){return (std::min)(budgetMs,16u);}
+    void planFence(std::uint64_t gate,std::uint64_t gateFrame,
+                   std::uint64_t slot,std::uint64_t slotFrame,std::uint64_t done){
+        fenceTarget=(std::max)(gate,slot);
+        fenceFrame=gate>=slot?gateFrame:slotFrame;
+        fenceReason=(gate>done?1u:0u)|(slot>done?2u:0u);
+        fenceBefore=fenceAfter=done;
+    }
+    void drainFence(std::uint64_t target,std::uint64_t lastFrame){
+        fenceTarget=target;fenceFrame=lastFrame;fenceReason|=4;
+    }
+    // Gaps are wall-clock bounds between observations, including OS delays.
+    // A signalled event alone is never proof that this slot can be reused.
+    FenceStatus observeFence(std::uint64_t done,double elapsed){
+        if(done==std::numeric_limits<std::uint64_t>::max())return FenceStatus::Removed;
+        if(fenceAfter<fenceTarget){
+            fenceMaxGapMs=(std::max)(fenceMaxGapMs,elapsed-fenceLastProgressMs);
+            if(done>fenceAfter){
+                fenceLastProgressMs=elapsed;++fenceProgress;fenceStallMs=0;
+            }else{
+                // A single long absence (minimize, breakpoint, suspend)
+                // isn't evidence of repeated observations of a stuck queue.
+                fenceStallMs+=std::clamp(elapsed-fenceMs,0.,100.);
+            }
+        }
+        fenceAfter=done;fenceMs=elapsed;
+        if(done>=fenceTarget)return FenceStatus::Reached;
+        return fenceStallMs>=timeoutMs?FenceStatus::Timeout:FenceStatus::Blocked;
+    }
 };
 struct GpuTiming {
     std::uint64_t frame{};
@@ -506,6 +545,13 @@ public:
     void open(void* hwnd, int width, int height);
     void resize(int width, int height);
     bool begin(Color clear);
+    // Bound one DX12 admission wait (zero polls, maximum 16 ms per call).
+    // Deferred leaves resources and the submission cursor untouched. Pump
+    // events and retry this same frame. Only Ready requires a matching end().
+    // Device initialization, the driver and OS scheduling can add latency.
+    // Ten seconds of observed queue inactivity raises a timeout error.
+    // Pending resources stay owned until retirement or actual device loss.
+    FrameStart tryBegin(Color clear,unsigned waitMs);
     void end(bool vsync);
     bool software() const;
     bool d3d12() const;

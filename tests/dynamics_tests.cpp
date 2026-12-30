@@ -56,6 +56,74 @@ void switchedLayerCapacity(){
     try{sim.reset(w);}catch(const std::length_error&){resetRejected=true;}
     check(stepRejected&&resetRejected,"dormant 3D layer bypassed 2D capacity");
 }
+void boundBodyStep(){
+    World w;
+    w.space.enabled=w.space.scripted=true;
+    for(int i=0;i<12;++i){
+        auto& o=w.space.objects.emplace_back();
+        o.id=2+i*9;o.pos={0,float(i)-.5f,0};o.size={1,1,1};
+        auto body=makeComponent(ComponentKind::Body,true);
+        body.params["mode"]=i?1:0;body.params["rotate"]=1;
+        body.params["gravity"]=-9.81;body.params["bounce"]=0;
+        if(i==9){o.pos={3,4,0};body.params["shape"]=1;}
+        o.behaviors.push_back(std::move(body));
+        if(i==8)o.behaviors.push_back(makeComponent(ComponentKind::Drive,true));
+        if(i==10){
+            o.pos={5,2,0};
+            auto hinge=makeComponent(ComponentKind::Joint,true);
+            hinge.params["ay"]=1;hinge.params["bx"]=5;hinge.params["by"]=3;
+            o.behaviors.push_back(std::move(hinge));
+        }
+    }
+    physics::Simulation live;
+    live.reset(w);
+    auto bound=live;auto level=w;
+    for(int i=0;i<180;++i){
+        auto change=[&](World& state){
+            auto& o=state.space.objects;
+            if(i==12)o[6].visible=false;
+            if(i==20)o[6].visible=true;
+            if(i==32)o[4].size.x=1.5f;
+            if(i==35)std::swap(o[1],o[5]);
+            if(i==46)o[8].behaviors.back().params["speed"]=2;
+            if(i==50)o[9].behaviors.push_back(makeComponent(ComponentKind::Collider,true));
+            if(i==54)o[9].behaviors.back().params["x"]=.2;
+            if(i==56)o[2].rotation={0,10,0};
+            if(i==60)o[9].behaviors.pop_back();
+            if(i==70)o[3].pos={0,16,1};
+            if(i==86)o.pop_back();
+            if(i==110)o[4].behaviors.front().params["mass"]=3;
+        };
+        change(w);change(level);
+        if(i==41){
+            check(live.gravity(11,-1)&&bound.gravity(11,-1),"bound gravity");
+            check(live.impulse(20,{0,3,0})&&bound.impulse(20,{0,3,0}),"bound impulse");
+        }
+        if(i==48)check(live.motor(92,30,5)&&bound.motor(92,30,5),"bound joint motor");
+        if(i==95)check(live.releaseJoint(92)&&bound.releaseJoint(92),"bound joint release");
+        Pad pad;pad.up=i>=40&&i<60;
+        live.step(w,pad,dt);
+        // A parameter edit uses the ordinary path once before binding again.
+        if(i==110)bound.step(level,pad,dt);else bound.stepBound(level,pad,dt);
+        check(live.touching()==bound.touching()&&live.events.size()==bound.events.size(),
+              "bound contact stream changed");
+        for(size_t k=0;k<live.events.size();++k){
+            const auto& a=live.events[k];const auto& b=bound.events[k];
+            check(a.a==b.a&&a.b==b.b&&a.began==b.began&&a.impulse==b.impulse&&
+                  a.fraction==b.fraction&&a.normal==b.normal&&a.point==b.point,"bound event diverged");
+        }
+        for(const auto& o:w.space.objects){
+            const auto* peer=level.space.find(o.id);
+            check(peer&&peer->pos==o.pos&&peer->rotation==o.rotation&&
+                  live.velocity(o.id)==bound.velocity(o.id)&&
+                  live.angularVelocity(o.id)==bound.angularVelocity(o.id)&&
+                  live.sleeping(o.id)==bound.sleeping(o.id),"bound state diverged");
+        }
+    }
+    auto saved=bound;auto rewind=level;
+    saved.stepBound(rewind,{},dt);bound.step(level,{},dt);
+    check(rewind.space.objects==level.space.objects,"bound rewind diverged");
+}
 void adjacentBodySettings(){
     World w;
     w.space.enabled=w.space.scripted=true;
@@ -1591,7 +1659,7 @@ int main(int argc,char** argv){
         if(argc==2&&std::string_view(argv[1])=="--physics-acceptance")return qualification::run(false);
         if(argc==2&&std::string_view(argv[1])=="--physics-replay")return qualification::run(true);
         if(argc!=1)throw std::runtime_error("Unknown dynamics test argument");
-        switchedLayerCapacity();adjacentBodySettings();jointStability();controller();navigation();terrain();rigidStack();hills();navmesh();suspension();drivetrain();traction();
+        switchedLayerCapacity();adjacentBodySettings();boundBodyStep();jointStability();controller();navigation();terrain();rigidStack();hills();navmesh();suspension();drivetrain();traction();
         treadAndShoulder();sidewall();tireMaterials();drivetrain(true);traction(true);buoyancy();
         gearbox();splitGrip();mechanicalDamage();rutTraction();
     }

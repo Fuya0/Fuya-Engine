@@ -1,4 +1,4 @@
-param([ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,
+param([ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,[switch]$TraceAllocations,[switch]$RequireStable60,
     [switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
     [ValidateRange(0,7200)][int]$BudgetSoakSeconds=0,[long]$CpuMask=15,[ValidateRange(0,8)][int]$LoadThreads=3,
     [switch]$MemoryCheck,[ValidateRange(0,7200)][int]$StabilitySeconds=0,[switch]$SkipTests,[switch]$CoreOnly,[switch]$Headless,[switch]$PlayerOnly,[switch]$Acceptance,[switch]$Performance,[string]$ReferenceCourt,[ValidateSet(3,5,7,9)][int]$Pairs=7,
@@ -7,7 +7,7 @@ $ErrorActionPreference='Stop'
 if($RuntimeSeconds -and ($RuntimeSeconds -lt 20 -or $CpuBudget -or $CoreOnly -or $Headless -or $PlayerOnly -or $Acceptance -or $MemoryCheck)){
     throw 'RuntimeSeconds requires a FULL desktop build and 20 to 7200 seconds'
 }
-if(!$RuntimeSeconds -and ($RequireNative -or $PSBoundParameters.ContainsKey('RuntimeBodies'))){throw 'Specify -RuntimeSeconds'}
+if(!$RuntimeSeconds -and ($RequireNative -or $TraceAllocations -or $RequireStable60 -or $PSBoundParameters.ContainsKey('RuntimeBodies'))){throw 'Specify -RuntimeSeconds'}
 if($TraceSteps -and !$RuntimeSeconds -and !$CpuBudget -and !$Headless){throw 'Tracing requires -Headless, -CpuBudget or -RuntimeSeconds'}
 $root=Split-Path -Parent $PSScriptRoot
 $work=Join-Path $root '.codex'
@@ -176,18 +176,51 @@ function Invoke-FuyaRuntimeStress {
     $steps=if($RuntimeBodies){[long]$s.ticks}else{0}
     $native=([int]$s.backend -eq 12 -and [long]$s.native_frames -eq [long]$s.frames -and
         [long]$s.temporary_textures -eq 0 -and [long]$s.field_copies -ge [long]$s.frames)
-    $valid=((!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
+    $memory=Import-Csv "$data/memory.csv"
+    $tags=@($memory.tag|Sort-Object -Unique)
+    $samples=@($memory|Where-Object tag -eq 'lua')
+    # Compare ten equal sample groups. Skip the first for cache warmup.
+    # Process commit includes drivers and allocators. A sustained trend
+    # warrants investigation even if the tracked subset did not grow.
+    $window=[int][Math]::Floor($samples.Count/10)
+    $medians=@()
+    if($window -ge 1){
+        foreach($i in 1..9){
+            $lo=if($i -eq 9){$samples.Count-$window}else{$i*$window}
+            $v=@($samples[$lo..($lo+$window-1)]|ForEach-Object {[long]$_.private_bytes}|Sort-Object)
+            $medians+=($v[[int][Math]::Floor(($window-1)/2)]+$v[[int][Math]::Floor($window/2)])/2.0
+        }
+    }
+    $rises=0
+    for($i=1;$i -lt $medians.Count;$i++){if($medians[$i] -gt $medians[$i-1]){$rises++}}
+    $drift=if($medians.Count){($medians[-1]-$medians[0])/1MB}else{0}
+    $growth=($RuntimeSeconds -ge 1800 -and $drift -gt 16 -and $rises -ge 7)
+    $stable=([double]$s.mean_fps -ge 60 -and [double]$s.p99_ms -gt 0 -and [double]$s.p99_ms -le (1000./60) -and
+        [double]$s.low_fps -ge 60 -and [int]$s.bursts_60 -eq 0 -and [double]$s.dropped_ms -eq 0)
+    Write-Host "Mean $($s.mean_fps) fps, P99 $($s.p99_ms) ms, 1% low $($s.low_fps) fps, bursts $($s.bursts_60), stable 60: $stable"
+    Write-Host "Private commit drift $drift MiB, rising intervals $rises / 8"
+    $expected=if($TraceAllocations){8}else{1}
+    $accounted=([int]$s.cpp_audit -eq [int]$TraceAllocations.IsPresent -and
+        $tags.Count -eq $expected -and $tags -contains 'lua' -and
+        $samples.Count -ge [int]($RuntimeSeconds*.5) -and $samples.Count*$expected -eq $memory.Count -and
+        [long]$samples[-1].allocations -gt 0 -and [long]$samples[-1].private_bytes -gt 0 -and
+        !($memory|Where-Object {[long]$_.failures -gt 0 -or [int]$_.cpp_audit -ne [int]$TraceAllocations.IsPresent}|Select-Object -First 1) -and
+        (!$TraceAllocations -or ($memory|Where-Object { $_.tag -eq 'graphics' -and [long]$_.allocations -gt 0 }|Select-Object -First 1)))
+    $valid=($accounted -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
         [long]$s.physics_steps -eq $steps -and [long]$s.lua_calls -eq [long]$s.ticks -and
         [long]$s.rp_steps -gt 0 -and [long]$s.reloads -gt 0 -and [long]$s.async_assets -gt 0 -and
         [long]$s.gpu_valid -gt 0 -and [int]$s.software -eq 0 -and
         (!$TraceSteps -or $sampler.Tid -eq [int]$s.thread_id))
-    $files=foreach($name in 'frames','gpu','physics','summary'){Get-FileHash -LiteralPath "$data/$name.csv"}
+    $files=foreach($name in 'frames','gpu','physics','memory','summary'){Get-FileHash -LiteralPath "$data/$name.csv"}
     if($TraceSteps){$files+=Get-FileHash -LiteralPath "$dir/scheduler.csv"}
     $runtimeInputs|Export-Csv -LiteralPath "$dir/inputs.csv" -Encoding UTF8 -NoTypeInformation
     [pscustomobject]@{version=$version;started=$started.ToString('o');requested=$RuntimeSeconds;
         bodies=$RuntimeBodies;sampled=$TraceSteps.IsPresent;summary=$s;files=$files;executables=$check;
-        game=$hash;requireNative=$RequireNative.IsPresent;nativeCoverage=$native;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
+        stable60=$stable;requireStable60=$RequireStable60.IsPresent;privateDriftMiB=$drift;risingIntervals=$rises;sustainedGrowth=$growth;
+        game=$hash;allocationAudit=$TraceAllocations.IsPresent;requireNative=$RequireNative.IsPresent;nativeCoverage=$native;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
     if(!$valid){throw "Incomplete hardware runtime coverage $dir"}
+    if($growth){throw "Sustained private memory growth $dir"}
+    if($RequireStable60 -and !$stable){throw "60 Hz budget failed $dir"}
     Write-Host "Verified coverage: $($s.frames) frames, $($s.ticks) game ticks, $($s.reloads) imports"
 }
 
@@ -687,7 +720,7 @@ try {
         '{}' | Set-Content -LiteralPath "$build/tested.json" -Encoding UTF8
         if(!$SkipTests){$headlessInputs=@(Get-FuyaAcceptanceInputs)}
     }
-    & $cmake -S $root -B $build -G 'Visual Studio 17 2022' -A x64 -DFUYA_ASAN=OFF "-DFUYA_DESKTOP=$desktop" "-DFUYA_PROFILE=$engineProfile" "-DBUILD_TESTING=$testing"
+    & $cmake -S $root -B $build -G 'Visual Studio 17 2022' -A x64 -DFUYA_ASAN=OFF "-DFUYA_DESKTOP=$desktop" "-DFUYA_PROFILE=$engineProfile" "-DBUILD_TESTING=$testing" "-DFUYA_ALLOCATION_AUDIT=$($TraceAllocations.IsPresent)"
     if ($LASTEXITCODE) { throw 'Configuration failed' }
     & $cmake --build $build --config Release --parallel 4
     if ($LASTEXITCODE) { throw 'Compilation failed' }
@@ -749,7 +782,7 @@ try {
         $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$build/tested.json" -Encoding UTF8
     }
     if($RuntimeSeconds){Invoke-FuyaRuntimeStress}
-    if($buildKind -in 'full','player'){
+    if(!$TraceAllocations -and $buildKind -in 'full','player'){
         $folder=if($PlayerOnly){"player-$version"}else{"bin-$version"}
         & $cmake --install $build --config Release --prefix (Join-Path $work $folder)
         if ($LASTEXITCODE){ throw 'Packaging failed' }

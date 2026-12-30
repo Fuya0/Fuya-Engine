@@ -17,7 +17,7 @@ struct DxBridge {
     // and shader-visible descriptors belong to submissions, never to a buffer index.
     // An outstanding frame retains everything referenced by its command lists.
     struct Slot {
-        UINT64 pending{};
+        UINT64 pending{},frame{};
         ComPtr<ID3D12CommandAllocator> allocator,computeAllocator;
         std::array<ComPtr<ID3D12GraphicsCommandList>,4> lists;
         ComPtr<ID3D12DescriptorHeap> tables,scratch;
@@ -139,7 +139,7 @@ struct DxBridge {
     Frame* active{};
     UINT64 sequence{};
     bool supported{},dxr{},compute{},reuse{};
-    HANDLE event{};
+    HANDLE event{},deadline{};
 #ifdef FUYA_RAY_SHADERS
     NativeRays rays;
     ComPtr<ID3D12GraphicsCommandList4> commands;
@@ -175,6 +175,12 @@ struct DxBridge {
         check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"Create D3D12 fence");
         event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if(!event)throw GraphicsError("Create D3D12 fence event",HRESULT_FROM_WIN32(GetLastError()));
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+        // A normal 16 ms timeout can span two scheduler ticks on Windows.
+        // Keep timing local to this queue. Older systems use the event alone.
+        deadline=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                      SYNCHRONIZE|TIMER_MODIFY_STATE);
+#endif
         IUnknown* queues[]{queue.Get()};
         check(D3D11On12CreateDevice(device.Get(),D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,queues,1,0,
             legacy,dc,nullptr),"Create D3D11On12 device");
@@ -204,15 +210,115 @@ struct DxBridge {
                FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&asyncFence))))asyncQueue.Reset();
         }
     }
-    void wait(UINT64 value){
+    using Clock=std::chrono::steady_clock;
+    Clock::time_point admissionStart{};
+    UINT64 armed{},draining{};
+    bool warned{};
+    static double elapsed(Clock::time_point start){
+        return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    }
+    UINT64 completedValue(){
+        auto done=fence->GetCompletedValue();
+        if(done==UINT64_MAX)throw GraphicsError("D3D12 device removed",DXGI_ERROR_DEVICE_REMOVED);
+        return done;
+    }
+    // One active registration per target, independent of the number of
+    // retries. A prior event (e.g. after a resize) can still wake us early.
+    // Only GetCompletedValue authorizes reuse.
+    UINT64 waitSlice(UINT64 target,unsigned budget){
+        if(!budget)return completedValue();
+        if(armed!=target){
+            auto hr=fence->SetEventOnCompletion(target,event);
+            if(FAILED(hr)){
+                // The kernel can run out of event registration storage. Fall
+                // back to a bounded poll rather than releasing a live slot.
+                check(device->GetDeviceRemovedReason(),"Register queue completion");
+                Sleep((std::min)(budget,2u));
+                return completedValue();
+            }
+            armed=target;
+        }
+        DWORD result;
+        LARGE_INTEGER due{};due.QuadPart=-10000LL*budget;
+        if(deadline&&SetWaitableTimer(deadline,&due,0,nullptr,nullptr,FALSE)){
+            const HANDLE handles[]{event,deadline};
+            result=WaitForMultipleObjects(2,handles,FALSE,budget);
+            if(result==WAIT_OBJECT_0+1)result=WAIT_TIMEOUT;
+            else CancelWaitableTimer(deadline);
+        }else result=WaitForSingleObject(event,budget);
+        if(result!=WAIT_OBJECT_0){
+            check(device->GetDeviceRemovedReason(),"Inspect D3D12 queue");
+            if(result!=WAIT_TIMEOUT)throw GraphicsError("Wait for queue event",E_FAIL);
+        }
+        return completedValue();
+    }
+    // Explicit unload/teardown has no next frame. Never interpret an elapsed
+    // deadline as device loss or as permission to destroy live resources.
+    [[noreturn]] void timeout(const char* phase,UINT64 target,UINT64 done,double ms)const{
+        char text[256]{};
+        std::snprintf(text,sizeof(text),
+            "D3D12 %s timeout %.1fms target=%llu done=%llu frame=%llu async=%llu/%llu",
+            phase,ms,target,done,pacing.fenceFrame,
+            asyncFence?asyncFence->GetCompletedValue():0ull,asyncSerial);
+        OutputDebugStringA(text);OutputDebugStringA("\n");
+        throw GraphicsError(text,HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+    }
+    void wait(UINT64 value,unsigned limit=FramePacing::timeoutMs){
         if(!value)return;
-        UINT64 done=fence->GetCompletedValue();
-        if(done==UINT64_MAX)throw GraphicsError("D3D12 device lost",DXGI_ERROR_DEVICE_REMOVED);
-        if(done>=value)return;
-        check(fence->SetEventOnCompletion(value,event),"Watch D3D12 fence");
-        if(WaitForSingleObject(event,10000)!=WAIT_OBJECT_0)
-            throw GraphicsError("D3D12 queue timeout",DXGI_ERROR_DEVICE_HUNG);
-        check(device->GetDeviceRemovedReason(),"D3D12 queue");
+        auto done=completedValue();
+        const auto start=Clock::now();
+        while(done<value){
+            const double ms=elapsed(start);
+            if(ms>=limit)timeout(draining?"drain":"unload",value,done,ms);
+            done=waitSlice(value,FramePacing::slice(limit-static_cast<unsigned>(ms)));
+        }
+    }
+    // Freeze the admission decision across retries: do not rotate the ring,
+    // submit, open an allocator or advance the frame counter while blocked.
+    bool admit(unsigned waitMs){
+        const auto entered=Clock::now();
+        auto done=completedValue();
+        if(admissionStart==Clock::time_point{}){
+            const double priorWait=pacing.fenceMs;
+            pacing={};warned=false;
+            pacing.uma=uma;pacing.dedicatedMiB=dedicatedMiB;pacing.vrsTier=rateTier;
+            admissionStart=entered;
+            for(const auto& s:pool)if(s.pending>done)++pacing.depth;
+            const double interval=previous==Clock::time_point{}?0:
+                std::chrono::duration<double,std::milli>(admissionStart-previous).count();
+            previous=admissionStart;
+            pacing.limit=admission.update(interval,priorWait,pacing.depth,fixedLimit);
+            pacing.changes=admission.changes;
+            const auto& gate=pool[admission.barrierIndex(cursor)];
+            const auto& next=pool[cursor];
+            pacing.planFence(gate.pending,gate.frame,next.pending,next.frame,done);
+        }
+        if(draining&&pacing.fenceTarget!=draining){
+            UINT64 last=0;
+            for(const auto& s:pool)last=(std::max)(last,s.frame);
+            pacing.drainFence(draining,last);
+        }
+        auto status=pacing.observeFence(done,elapsed(admissionStart));
+        auto budget=FramePacing::slice(waitMs);
+        if(status==FenceStatus::Blocked&&budget){
+            const auto sliceStart=Clock::now();
+            done=waitSlice(pacing.fenceTarget,budget);
+            if(elapsed(sliceStart)>budget+2.)++pacing.fenceOvershoots;
+            status=pacing.observeFence(done,elapsed(admissionStart));
+        }
+        if(status==FenceStatus::Timeout)
+            timeout("admission",pacing.fenceTarget,done,pacing.fenceMs);
+        if(status!=FenceStatus::Reached){
+            if(!warned&&pacing.fenceMs>=250.){
+                warned=true;
+                OutputDebugStringA("Fuya: D3D12 admission delayed; retaining in-flight resources.\n");
+            }
+            ++pacing.fenceDeferrals;
+            return false;
+        }
+        for(const auto& s:pool)if(s.pending>done)++pacing.after;
+        admissionStart={};
+        return true;
     }
     void release(){
         if(!active)return;
@@ -229,18 +335,14 @@ struct DxBridge {
         ID3D11Resource* r=active->back.Get();
         bridge->ReleaseWrappedResources(&r,1);
         immediate->Flush();
-        slot->pending=++sequence;
-        pacing.psoHits=cache.hits;pacing.psoMisses=cache.misses;
-        check(queue->Signal(fence.Get(),sequence),"Finish D3D12 frame");
         active=nullptr;
+        pacing.psoHits=cache.hits;pacing.psoMisses=cache.misses;
+        check(queue->Signal(fence.Get(),++sequence),"Finish D3D12 frame");
+        slot->pending=sequence;
     }
-    void drain(){
+    void startDrain(){
+        if(draining)return;
         release();
-        for(auto& frame:frames){
-            frame.target.Reset();
-            frame.overlay.Reset();
-            frame.back.Reset();
-        }
         immediate->Flush();
         // Also cover exceptional exits after ExecuteCommandLists on the
         // compute queue but before its normal dependency was published.
@@ -249,15 +351,40 @@ struct DxBridge {
             check(queue->Wait(asyncFence.Get(),asyncSerial),"Join compute at drain");
         }
         check(queue->Signal(fence.Get(),++sequence),"Drain D3D12 queue");
-        wait(sequence);
-        for(auto& s:pool){
-            s.owners.clear();s.retained.clear();s.pending=0;
+        draining=sequence;
+    }
+    void finishDrain(){
+        if(!draining||completedValue()<draining)throw std::logic_error("Incomplete D3D12 drain");
+        for(auto& frame:frames){
+            frame.target.Reset();
+            frame.overlay.Reset();
+            frame.back.Reset();
         }
-        previous={};
-        admission={};load={};
+        immediate->Flush();
+        for(auto& s:pool){
+            s.owners.clear();s.retained.clear();s.pending=s.frame=0;
+        }
+        previous=admissionStart={};
+        admission={};load={};draining=0;
+    }
+    // Owner retains the entire Surface on failure. Constructor failures
+    // cannot have submitted a frame, so the destructor never needs a wait.
+    bool retire(unsigned budget)noexcept{
+        try{
+            startDrain();
+            if(!budget&&completedValue()<draining)return false;
+            wait(draining,budget);
+            finishDrain();
+            return true;
+        }catch(const std::exception& e){
+            if(FAILED(device->GetDeviceRemovedReason())||fence->GetCompletedValue()==UINT64_MAX)
+                return true;
+            if(budget){OutputDebugStringA(e.what());OutputDebugStringA("\n");}
+            return false;
+        }
     }
     ~DxBridge(){
-        if(immediate)try{drain();}catch(...){}
+        if(deadline)CloseHandle(deadline);
         if(event)CloseHandle(event);
     }
     void bind(IDXGISwapChain1* swap,ID3D11Device* legacy,ID2D1DeviceContext* painter,const D2D1_BITMAP_PROPERTIES1& props){
@@ -276,32 +403,11 @@ struct DxBridge {
 
         }
     }
-    void begin(ID2D1DeviceContext* painter){
-        using Clock=std::chrono::steady_clock;
+    void begin(ID2D1DeviceContext* painter,UINT64 frameNumber){
         auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
-        const double priorWait=pacing.fenceMs;
-        pacing={};
-        pacing.uma=uma;pacing.dedicatedMiB=dedicatedMiB;pacing.vrsTier=rateTier;
-        const auto start=Clock::now();
-        auto completed=fence->GetCompletedValue();
-        if(completed==UINT64_MAX)throw GraphicsError("D3D12 device removed",DXGI_ERROR_DEVICE_REMOVED);
-        for(const auto& s:pool)if(s.pending>completed)++pacing.depth;
-        const double interval=previous==Clock::time_point{}?0:ms(previous,start);
-        previous=start;
-        pacing.limit=admission.update(interval,priorWait,pacing.depth,fixedLimit);
-        pacing.changes=admission.changes;
-        const auto gate=pool[admission.barrierIndex(cursor)].pending;
-        slot=&pool[cursor];cursor=(cursor+1)%UINT(pool.size());
-        // Every slot remains independently protected even when the limit
-        // changes between two submissions or after a partial frame.
-        const auto required=std::max(gate,slot->pending);
-        if(required>completed){
-            wait(required);
-            completed=fence->GetCompletedValue();
-            if(completed==UINT64_MAX||completed<required)
-                throw GraphicsError("D3D12 fence incomplete",DXGI_ERROR_DEVICE_REMOVED);
-        }
-        for(const auto& s:pool)if(s.pending>completed)++pacing.after;
+        slot=&pool[cursor];
+        slot->frame=frameNumber;
+        cursor=(cursor+1)%UINT(pool.size());
         const auto ready=Clock::now();
         slot->open(device.Get());
         const auto opened=Clock::now();
@@ -310,7 +416,6 @@ struct DxBridge {
         ID3D11Resource* r=frame.back.Get();
         bridge->AcquireWrappedResources(&r,1);
         painter->SetTarget(frame.target.Get());
-        pacing.fenceMs=ms(start,ready);
         pacing.allocatorMs=ms(ready,opened);
         pacing.acquireMs=ms(opened,Clock::now());
     }

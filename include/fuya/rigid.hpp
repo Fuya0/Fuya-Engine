@@ -173,6 +173,11 @@ struct Support {
 struct Simulation {
     void reset(const World&);
     void step(World&,const Pad&,float dt);
+    // Use while Body parameter maps are immutable (including mass, shape
+    // and drag). Poses, removals, visibility, collider edits, per-ID gravity
+    // and drive settings are still synchronized. For live edits call step()
+    // once with the new settings, or reset() on scene replacement.
+    void stepBound(World&,const Pad&,float dt);
     bool sleeping(int id) const;
     void allowSleep(bool);
     const SolverStats& stats()const{return stats_;}
@@ -181,7 +186,7 @@ struct Simulation {
     void setStepTracing(bool enabled){traceSteps_=enabled;}
     // 0 = automatic. The calling thread participates. This is an upper
     // bound, never a requirement for making forward progress.
-    void setWorkers(unsigned limit){workerLimit_=std::min(limit,8u);}
+    void setWorkers(unsigned limit){workerLimit_=std::min(limit,8u);workerCooldown_=0;}
     unsigned workerLimit()const{return workerLimit_;}
     const auto& touching()const{return contacts_;}
     bool impulse(int id,V3 momentum);
@@ -214,6 +219,7 @@ private:
     bool spatial_{},jumpHeld_{},canSleep_{true},traceSteps_{};
     SolverStats stats_{};
     unsigned workerLimit_{};
+    unsigned workerCooldown_{};
     // Value semantics are deliberate. Rewind must restore the same impulses,
     // sleep timers and connectivity as the original simulation.
     using Key=std::pair<int,int>;
@@ -224,7 +230,8 @@ private:
     std::vector<Key> contacts_;
     std::vector<detail::Joint> joints_;
     std::map<int,float> gravity_;
-    void sync(const World&,bool includeHidden=false);
+    void sync(const World&,bool includeHidden=false,bool boundParameters=false);
+    void stepImpl(World&,const Pad&,float dt,bool boundParameters);
     SoilSolver soil_;
     WheelHit wheelContact(const Terrain&,int ignore,V3 mount,V3 axle,V3 up,float radius,float width,float rest,float travel,float h) const;
     void tireTerrain(const Terrain&,Wheel3D&) const;

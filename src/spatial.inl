@@ -1,5 +1,5 @@
-// The pass records on a deferred context so it never depends on the current
-// Direct2D / ImGui pipeline. A resolved BGRA texture is its only public output.
+// The pass isolates its draw state from Direct2D / ImGui. A resolved BGRA
+// texture is its only public output.
 #ifndef FUYA_HLSL_ONLY
 namespace spatial {
 using namespace DirectX;
@@ -2999,7 +2999,7 @@ class Renderer {
     std::array<Target,2> targets_{};
     std::vector<Mesh*> solidQueue_,maskQueue_;
     std::vector<unsigned> compactIndices_;
-    ComPtr<ID3D11DeviceContext> deferred_,effectsContext_;
+    ComPtr<ID3D11DeviceContext> sceneContext_,effectsContext_;
     ComPtr<ID3D11VertexShader> worldVS_,depthVS_,skyVS_,skinVS_,skinDepthVS_,lakeVS_;
     ComPtr<ID3D11PixelShader> modelSolidPS_,modelMaskPS_,terrainSinglePS_,propSolidPS_,propMaskPS_;
     ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_,waterPS_,graphPS_,livingWaterPS_;
@@ -3116,14 +3116,10 @@ class Renderer {
             if(m->casters[0]&&m!=&list_.primitives[aura])prepare(m->coarse?m->coarse:m);
             if(!m->colors.empty()||!m->batch.empty())prepare(m->eyeProxy?m->eyeProxy:m);
         }
-        // Finish uploads before borrowing the underlying D3D12 resources.
-        // Keep deferred bindings intact for a pre-submit compatibility retry.
-        ComPtr<ID3D11CommandList> updates;
-        check(deferred_->FinishCommandList(TRUE,&updates),"Finish streamed updates");
-        // The native draw uses the slot upload page directly. Compatibility
-        // pages are refreshed explicitly on the next backend transition.
+        // Uploads already use the isolated immediate context. Publish them
+        // before borrowing textures, without finishing a D3D11 command list.
+        // A pre-submit retry can still consume the current bindings.
         image.instances.onNative();
-        dx.immediate->ExecuteCommandList(updates.Get(),TRUE);
         dx.immediate->Flush();
         Recorder r(dx,p,v);
         r.materialSources(list_.images);
@@ -3436,7 +3432,7 @@ class Renderer {
         if(size.flux)timer.pathLighting(1,0,0,0);
         timer.temporal(history.age,displayEdge,size.ao?history.params.samples:0u);
         timer.geometry(list_.instances,0,list_.instances*UINT(sizeof(Instance)),r.draws-geometry);
-        timer.beginSpatial(dx.immediate.Get(),r.draws,r.triangles);
+        timer.beginSpatial(dx.immediate.Get());
         dx.immediate->Flush();
         dx.pacing.nativeDraws=r.draws;
         for(auto& [_,t]:list_.images.textures)if(t.resident)dx.pacing.nativeResidentBytes+=t.gpuBytes;
@@ -3449,14 +3445,14 @@ class Renderer {
         dx.display=v.shared;
         dx.bridge->AcquireWrappedResources(dx.display.GetAddressOf(),1);
         v.states[Final]=common;
-        timer.endSpatial(dx.immediate.Get());
+        timer.endSpatial(dx.immediate.Get(),r.draws,r.triangles);
         history.next=1-history.next;
         nativeLast_=true;textureCount=r.textured;
         timer.cache(cacheSnapshot());
         return v.bitmap.Get();
     }
-    void init(ID3D11Device* d,bool software){
-        if(deferred_)return;
+    void init(ID3D11Device* d,bool software,DrawStream& stream){
+        if(sceneContext_)return;
         if(!software)for(UINT n:{2u}){
             UINT colors=0,depths=0;
             if(SUCCEEDED(d->CheckMultisampleQualityLevels(DXGI_FORMAT_B8G8R8A8_UNORM,n,&colors))&&colors&&
@@ -3581,7 +3577,13 @@ class Renderer {
         target.SrcBlend=target.SrcBlendAlpha=target.DestBlend=target.DestBlendAlpha=D3D11_BLEND_ONE;
         target.RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
         check(d->CreateBlendState(&blend,&addLight_),"Create aura blending");
-        check(d->CreateDeferredContext(0,&deferred_),"Create 3D command context");
+        if(stream.bridge){
+            // The immediate context stays exclusively on the render thread.
+            // Compatibility effects are appended inline on this path.
+            sceneContext_=stream.gpu;
+            return;
+        }
+        check(d->CreateDeferredContext(0,&sceneContext_),"Create 3D command context");
         if(!software&&taskPool().workerCount()&&FAILED(d->CreateDeferredContext(0,&effectsContext_)))
             effectsContext_.Reset();
     }
@@ -3669,8 +3671,8 @@ class Renderer {
             check(device->CreateTexture2D(&d,nullptr,&lightGrid_),"Create light grid");
             check(device->CreateShaderResourceView(lightGrid_.Get(),nullptr,&lightGridView_),"Create light grid view");
         }
-        deferred_->UpdateSubresource(lightGrid_.Get(),0,nullptr,lights_.data(),sizeof(Cell)*side,0);
-        deferred_->PSSetShaderResources(8,1,lightGridView_.GetAddressOf());
+        sceneContext_->UpdateSubresource(lightGrid_.Get(),0,nullptr,lights_.data(),sizeof(Cell)*side,0);
+        sceneContext_->PSSetShaderResources(8,1,lightGridView_.GetAddressOf());
     }
     void bindContacts(ID3D11Device* device){
         constexpr UINT side=contactSide;
@@ -3683,11 +3685,11 @@ class Renderer {
             check(device->CreateTexture2D(&d,nullptr,&contacts_),"Create contact field");
             check(device->CreateShaderResourceView(contacts_.Get(),nullptr,&contactView_),"Create contact view");
         }
-        deferred_->UpdateSubresource(contacts_.Get(),0,nullptr,footprints_.data(),side,0);
-        deferred_->PSSetShaderResources(7,1,contactView_.GetAddressOf());
+        sceneContext_->UpdateSubresource(contacts_.Get(),0,nullptr,footprints_.data(),side,0);
+        sceneContext_->PSSetShaderResources(7,1,contactView_.GetAddressOf());
     }
     void upload(ID3D11Device* d,const Camera& camera){
-        auto* dc=deferred_.Get();
+        auto* dc=sceneContext_.Get();
         dc->UpdateSubresource(constants_.Get(),0,nullptr,&camera,0,0);
         if(!list_.instances)return;
         if(!list_.stream.empty()){
@@ -3777,10 +3779,11 @@ public:
         palette_.Reset();bones_.Reset();boneCapacity_=0;
         skinCount=textureCount=lightCount=resolution=displayEdge=0;
     }
-    ID2D1Bitmap1* render(ID3D11Device* device,ID3D11DeviceContext* gpu,ID2D1DeviceContext* painter,
+    ID2D1Bitmap1* render(ID3D11Device* device,DrawStream& stream,ID2D1DeviceContext* painter,
                          GpuQueries& timer,const studio::Project& project,const studio::Space& space,
                          float time,int selected,bool software,unsigned edgeLimit,const SpatialOptions& graphics){
-        init(device,software);
+        init(device,software,stream);
+        auto* gpu=stream.gpu;
         auto pass=timer.current().passes;
         if(pass>=targets_.size())check(painter->Flush(),"Flush 3D previews");
         auto& image=targets_[pass%targets_.size()];
@@ -3838,7 +3841,8 @@ public:
         auto& pool=list_.images;
         pool.stats=timer.current().cache;
         pool.budget=size_t(graphics.materialBudgetMiB?graphics.materialBudgetMiB:384u)*1024*1024;
-        World{list_,camera,space,time}.build(device,deferred_.Get(),project,selected);
+        DrawStream::Scope isolate(stream);
+        World{list_,camera,space,time}.build(device,sceneContext_.Get(),project,selected);
         list_.flush();
         terrain_.sync(device,pass,timer.current().frame,space.pages);
         bool paged=space.pages&&!space.pages->empty();
@@ -3866,7 +3870,7 @@ public:
             mesh->pack(list_.nested);
             if(!space.virtualTextures)mesh->selectLod(camera,pass%targets_.size(),list_.work);
         }
-        image.rays.update(device,deferred_.Get(),camera,space,list_);
+        image.rays.update(device,sceneContext_.Get(),camera,space,list_);
         image.instances.stage(device,list_.batches);
         clusters_.stage(device,gpu,list_,camera,image.height,space.virtualGeometry);
         auto& colors=list_.images.colors;
@@ -3929,6 +3933,11 @@ public:
         if(camera.scene.x>=4&&camera.scene.y>=.5f)bindLights(device);
         image.create(device,painter);
         image.instances.prepareCompatibility(device);
+        auto startPass=[&]{
+            timer.beginSpatial(gpu);
+            image.instances.submit(gpu);
+        };
+        if(stream.bridge)startPass();
         if(canCull&&!image.instances.pages[image.instances.sharedPage].input){
             canCull=false;
             image.indirect.idle();
@@ -3979,10 +3988,10 @@ public:
                 context->RSSetState(state_.Get());
                 context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 recordEffects(context);
-                check(context->FinishCommandList(FALSE,&effects),"Finish reconstruction commands");
+                stream.finish(context,&effects,"Finish reconstruction commands");
             },TaskPriority::Render);
         }
-        auto* dc=deferred_.Get();
+        auto* dc=sceneContext_.Get();
         dc->RSSetState(state_.Get());
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         dc->VSSetConstantBuffers(0,1,constants_.GetAddressOf());
@@ -4154,8 +4163,6 @@ public:
             }
             terrain_.draw(dc,depthPass?list_.lightFrustum:list_.eyeFrustum,water,space.weather.waveHeight,draws,triangles);
         };
-        // Timestamp markers belong to the recorded command stream, before
-        // beginSpatial() advances the submitted pass count on the immediate context.
         timer.mark(dc,0);
         for(auto step:planSteps.passes())switch(step){
         case Step::Shadows:{
@@ -4288,13 +4295,13 @@ public:
         timer.mark(dc,5);
         if(!recordings.task)recordEffects(dc);
         ComPtr<ID3D11CommandList> commands;
-        check(dc->FinishCommandList(FALSE,&commands),"Finish 3D pass");
+        if(!stream.bridge)stream.finish(dc,&commands,"Finish 3D pass");
         recordings.join();
         if(resolve)timer.temporal(image.history.age,displayEdge,
             image.history.params.intensity>0?image.history.params.samples:0u);
         draws+=temporalPasses+postPasses;triangles+=temporalPasses+postPasses;
         list_.work.workerLists=effects?1:0;
-        list_.work.commandLists=1+list_.work.workerLists;
+        list_.work.commandLists=unsigned(commands!=nullptr)+list_.work.workerLists;
         if(indirectReady){
             list_.work.occlusionCandidates=image.indirect.candidates;
             list_.work.hiZLevels=image.indirect.hiZTexels?2u:0u;
@@ -4308,11 +4315,12 @@ public:
         terrain_.report(timer);
         timer.schedule(list_.work);
         timer.cache(cacheSnapshot());
-        timer.beginSpatial(gpu,draws,triangles);
-        image.instances.submit(gpu);
-        gpu->ExecuteCommandList(commands.Get(),TRUE);
-        if(effects)gpu->ExecuteCommandList(effects.Get(),TRUE);
-        timer.endSpatial(gpu);
+        if(commands){
+            startPass();
+            gpu->ExecuteCommandList(commands.Get(),TRUE);
+            if(effects)gpu->ExecuteCommandList(effects.Get(),TRUE);
+        }
+        timer.endSpatial(gpu,draws,triangles);
         return postPasses?image.film.bitmap.Get():image.bitmap.Get();
     }
 };

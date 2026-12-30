@@ -69,6 +69,51 @@ void testViewport() {
     }
 }
 
+void testMemoryAccounting() {
+    MemoryLedger account;
+    TrackedResource pool(account);
+    void* block = pool.allocate(123, 64);
+    auto s = account.snapshot();
+    check(reinterpret_cast<std::uintptr_t>(block) % 64 == 0 &&
+          s.live == 123 && s.peak == 123 && s.allocations == 1, "aligned allocation counted once");
+    TaskPool workers(2);
+    {
+        MemoryScope stream(MemoryTag::Streaming);
+        auto release = workers.submit([&] {
+            auto owner = MemoryScope::current();
+            MemoryScope draw(MemoryTag::Graphics);
+            pool.deallocate(block, 123, 64);
+            return owner;
+        });
+        check(release.get() == MemoryTag::Streaming &&
+              MemoryScope::current() == MemoryTag::Streaming, "cross-thread owner preserved");
+    }
+    check(workers.submit([] { return MemoryScope::current(); }).get() == MemoryTag::General,
+          "allocation tag must not escape a worker task");
+    s = account.snapshot();
+    check(!s.live && s.peak == 123 && s.frees == 1, "cross-thread release charged to owner");
+    TrackedResource failing(account, std::pmr::null_memory_resource());
+    try {
+        (void)failing.allocate(4096);
+        check(false, "upstream failure propagated");
+    } catch (const std::bad_alloc&) {}
+    check(!account.snapshot().live && account.snapshot().failures == 1, "failed allocations are not live");
+    workers.parallelFor(8192, 64, [&](std::size_t i, std::size_t end) {
+      for (;i<end;++i) {
+        auto n = i % 79 + 1;
+        auto* p = pool.allocate(n);
+        pool.deallocate(p,n);
+      }
+    });
+    s = account.snapshot();
+    check(!s.live && s.allocations==8193 && s.frees==8193 && s.traffic>8192,"concurrent balance");
+    account.resize(0, 200);
+    account.resize(200, 15);
+    account.resize(15, 0);
+    s=account.snapshot();
+    check(!s.live && s.peak>=200 && s.allocations==8194 && s.frees==8194, "resize ownership");
+}
+
 void testTasks() {
     using Priority = TaskPriority;
     const auto caller = std::this_thread::get_id();
@@ -221,6 +266,16 @@ void testFrameStats() {
     check(filtered.count == 4 && filtered.invalid == 4 && filtered.overBudget == 3 &&
           filtered.hitches == 1 && near(filtered.mean, 30.) && near(filtered.p50, 10.01) &&
           filtered.p95 == 50 && filtered.p99 == 50, "threshold ties and filtered ranks");
+    std::array bursts{17.,18.,19.,nan,20.,17.,10.,21.};
+    const auto series=summarizeFrames(bursts);
+    check(series.bursts==2&&series.longest==3&&near(series.lowFps,1000./21.),
+          "missing samples break streaks and singleton outliers count in the low");
+    std::array<double,101> boundary{};
+    boundary.fill(10.);
+    boundary[0]=30.;boundary[65]=50.;
+    const auto tail=summarizeFrames(boundary);
+    check(tail.bursts==0&&tail.longest==1&&near(tail.lowFps,25.),
+          "slowest one percent rounds up and averages time before conversion");
     std::array<double, 100> times;
     for (std::size_t i = 0; i < times.size(); ++i) times[i] = 100. - static_cast<double>(i);
     const auto range = summarizeFrames(times);
@@ -370,6 +425,7 @@ int main() {
         testPassGraph();
         testViewport();
         testTasks();
+        testMemoryAccounting();
         testFrameStats();
         testClock();
         testInput();

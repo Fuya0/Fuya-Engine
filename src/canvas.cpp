@@ -16,6 +16,7 @@
 #include <thread>
 #include <d2d1_2.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3d12.h>
 #include <d3d11on12.h>
 #include <d3dcompiler.h>
@@ -359,6 +360,50 @@ public:
     }
 };
 
+// D3D11On12 can retain heap entries for every FinishCommandList until
+// device destruction, even for an empty list. Issue these commands on the
+// render thread instead. A reusable, private state keeps Direct2D and ImGui
+// bindings intact across spatial and material passes, including exceptions.
+// Ordinary D3D11 drivers still use deferred contexts and worker recording.
+struct DrawStream {
+    ID3D11DeviceContext* gpu{};
+    FramePacing* bridge{};
+    ComPtr<ID3D11DeviceContext1> direct;
+    ComPtr<ID3DDeviceContextState> state;
+
+    void init(ID3D11Device* device,ID3D11DeviceContext* immediate,FramePacing* pacing){
+        gpu=immediate;
+        bridge=pacing;
+        if(!bridge)return;
+        ComPtr<ID3D11Device1> extended;
+        check(device->QueryInterface(IID_PPV_ARGS(&extended)),"Query state isolation device");
+        check(gpu->QueryInterface(IID_PPV_ARGS(&direct)),"Query state isolation context");
+        auto level=device->GetFeatureLevel();
+        check(extended->CreateDeviceContextState(0,&level,1,D3D11_SDK_VERSION,__uuidof(ID3D11Device),
+                                                 nullptr,&state),"Create isolated draw state");
+    }
+    struct Scope {
+        DrawStream& stream;
+        ComPtr<ID3DDeviceContextState> previous;
+        explicit Scope(DrawStream& s):stream(s){
+            if(s.direct)s.direct->SwapDeviceContextState(s.state.Get(),&previous);
+        }
+        Scope(const Scope&)=delete;
+        Scope& operator=(const Scope&)=delete;
+        ~Scope(){
+            if(!stream.direct)return;
+            // Unbind targets and release any cached SRVs before handing them
+            // to D2D, reusing the private state or trimming the scene cache.
+            stream.direct->ClearState();
+            stream.direct->SwapDeviceContextState(previous.Get(),nullptr);
+        }
+    };
+    void finish(ID3D11DeviceContext* dc,ID3D11CommandList** out,const char* operation) const{
+        if(bridge)++bridge->bridgeLists;
+        check(dc->FinishCommandList(FALSE,out),operation);
+    }
+};
+
 #include "materials.inl"
 #include "gpu_query.inl"
 #include "dx_bridge.inl"
@@ -375,6 +420,7 @@ struct Surface {
     std::unique_ptr<DxBridge> dx;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> immediate;
+    DrawStream drawStream;
     ComPtr<IDXGISwapChain1> chain;
     ComPtr<ID2D1DeviceContext> painter;
     ComPtr<ID2D1SolidColorBrush> solid;
@@ -397,7 +443,7 @@ struct Surface {
     Textures textures;
     Paths paths;
 
-    ~Surface(){if(dx)try{dx->drain();}catch(...){}}
+    Surface* nextRetired{};
     Surface(HWND window, UINT w, UINT h, D3D_DRIVER_TYPE driver, bool modernBackend=false) {
         software = driver == D3D_DRIVER_TYPE_WARP;
         if(modernBackend){
@@ -407,6 +453,7 @@ struct Surface {
                                 nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &immediate),
               software ? "D3D11CreateDevice (WARP)" : "D3D11CreateDevice (GPU)");
 
+        drawStream.init(device.Get(),immediate.Get(),dx?&dx->pacing:nullptr);
         ComPtr<IDXGIDevice1> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> factory;
@@ -473,16 +520,26 @@ struct Surface {
         height = h;
     }
 
-    void resize(UINT w, UINT h) {
-        if (w == width && h == height) return;
-        // DXGI requires every previous back-buffer reference to be released.
-        painter->SetTarget(nullptr);
-        screen.Reset();
-        immediate->ClearState();
-        immediate->Flush();
-        if(dx)dx->drain();
-        check(chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, flags), "DXGI ResizeBuffers");
-        bind(w, h);
+    bool prepare(UINT w,UINT h,unsigned waitMs) {
+        // A resize may supersede an outstanding admission request. Signal
+        // only one drain, then bind the latest size even if the host changed
+        // its mind while waiting. Keep all old buffer handles until retirement.
+        const bool pending=dx&&dx->draining;
+        const bool resize=pending||w!=width||h!=height;
+        if(resize&&!pending){
+            painter->SetTarget(nullptr);
+            screen.Reset();
+            immediate->ClearState();
+            immediate->Flush();
+            if(dx)dx->startDrain();
+        }
+        if(dx&&!dx->admit(waitMs))return false;
+        if(resize){
+            if(dx)dx->finishDrain();
+            check(chain->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,flags),"DXGI ResizeBuffers");
+            bind(w,h);
+        }
+        return true;
     }
 
     void present(bool vsync) {
@@ -570,6 +627,40 @@ void Surface::capture(std::wstring_view path) {
     check(encoder->Commit(), "WIC Commit PNG");
 }
 
+// D2D has a single-threaded factory. Poll incomplete shutdowns on the
+// creating render thread. Reserve space while creating each modern surface,
+// so a failing driver cannot cause unbounded growth or allocate in a deleter.
+// Even if a drain fails, retain the complete surface including the swap chain.
+// At thread exit an unretired surface must stay alive for OS process cleanup.
+struct SurfaceRetirement {
+    static constexpr unsigned capacity=16;
+    inline static thread_local unsigned occupied{};
+    inline static thread_local Surface* head{};
+    void operator()(Surface* surface)const noexcept{
+        if(surface->dx){
+            if(!surface->dx->retire(500)){
+                surface->nextRetired=head;
+                head=surface;
+                return;
+            }
+            --occupied;
+        }
+        delete surface;
+    }
+    static void collect()noexcept{
+        auto** link=&head;
+        while(auto* item=*link){
+            if(!item->dx->retire(0)){
+                link=&item->nextRetired;
+                continue;
+            }
+            *link=item->nextRetired;
+            --occupied;
+            delete item;
+        }
+    }
+};
+
 } // namespace
 
 struct Canvas::Impl {
@@ -581,25 +672,28 @@ struct Canvas::Impl {
     SpatialOptions spatialOverrides{};
     unsigned clips{};
     std::vector<D2D1_MATRIX_3X2_F> transforms;
-    std::unique_ptr<Surface> surface;
+    std::unique_ptr<Surface,SurfaceRetirement> surface;
     Labels labels;
 
     void rebuild() {
         // Only one flip-model chain can be attached to this HWND at a time.
         surface.reset();
-        if(!legacy&&!DxBridge::setting(L"FUYA_BACKEND",L"11")){
+        SurfaceRetirement::collect();
+        if(!legacy&&!DxBridge::setting(L"FUYA_BACKEND",L"11")&&
+           SurfaceRetirement::occupied<SurfaceRetirement::capacity){
             try{
-                surface=std::make_unique<Surface>(window,width,height,D3D_DRIVER_TYPE_HARDWARE,true);
+                surface.reset(new Surface(window,width,height,D3D_DRIVER_TYPE_HARDWARE,true));
+                ++SurfaceRetirement::occupied;
                 return;
             }catch(const GraphicsError& e){
                 OutputDebugStringA(e.what());legacy=true;
             }
         }
         try {
-            surface = std::make_unique<Surface>(window, width, height, D3D_DRIVER_TYPE_HARDWARE);
+            surface.reset(new Surface(window,width,height,D3D_DRIVER_TYPE_HARDWARE));
         } catch (const GraphicsError& gpu) {
             try {
-                surface = std::make_unique<Surface>(window, width, height, D3D_DRIVER_TYPE_WARP);
+                surface.reset(new Surface(window,width,height,D3D_DRIVER_TYPE_WARP));
             } catch (const GraphicsError& warp) {
                 throw std::runtime_error(std::string("GPU: ") + gpu.what() + " / WARP: " + warp.what());
             }
@@ -648,13 +742,25 @@ bool Canvas::software() const {
 }
 
 bool Canvas::begin(Color clear) {
+    // Existing synchronous clients retain their ten-second ceiling. Timeout
+    // leaves the live surface intact. Interactive clients use tryBegin.
+    const auto start=std::chrono::steady_clock::now();
+    do {
+        auto status=tryBegin(clear,16);
+        if(status!=FrameStart::Deferred)return status==FrameStart::Ready;
+    }while(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(FramePacing::timeoutMs));
+    return false;
+}
+
+FrameStart Canvas::tryBegin(Color clear,unsigned waitMs) {
     auto& state = *impl_;
     if (state.drawing) throw std::logic_error("Canvas::begin called twice");
-    if (!state.window || !state.width || !state.height) return false;
+    SurfaceRetirement::collect();
+    if (!state.window || !state.width || !state.height) return FrameStart::Suspended;
     if (!state.surface) state.rebuild();
     try {
-        state.surface->resize(state.width, state.height);
-        if(state.surface->dx)state.surface->dx->begin(state.surface->painter.Get());
+        if(!state.surface->prepare(state.width,state.height,waitMs))return FrameStart::Deferred;
+        if(state.surface->dx)state.surface->dx->begin(state.surface->painter.Get(),state.serial+1);
     } catch (const GraphicsError& error) {
         if (!deviceLost(error.code)) throw;
         if(state.surface->dx)state.legacy=true;
@@ -668,7 +774,7 @@ bool Canvas::begin(Color clear) {
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
     dc->Clear(rgba(clear));
     state.drawing = true;
-    return true;
+    return FrameStart::Ready;
 }
 
 void Canvas::end(bool vsync) {
@@ -685,9 +791,16 @@ void Canvas::end(bool vsync) {
         }
         else frame.present(vsync);
     } catch (const GraphicsError& error) {
-        if (!deviceLost(error.code)) throw;
-        if(frame.dx)impl_->legacy=true;
-        impl_->surface.reset(); // Recreate lazily on the next visible frame.
+        // A failed Signal can leave submitted work without a slot fence.
+        // Never admit another frame on this surface, even after a caller
+        // catches a failure unrelated to device removal.
+        const bool lost=deviceLost(error.code);
+        if(lost&&frame.dx)impl_->legacy=true;
+        impl_->surface.reset();
+        if(!lost)throw;
+    }catch(...){
+        impl_->surface.reset();
+        throw;
     }
 }
 
@@ -861,7 +974,7 @@ bool Canvas::material(float x,float y,float w,float h,unsigned shader,unsigned r
     auto& f=impl_->frame();
     if(f.lost)return false;
     try {
-        auto* image=f.materials.render(f.device.Get(),f.immediate.Get(),f.painter.Get(),w,h,shader,rgb,
+        auto* image=f.materials.render(f.device.Get(),f.drawStream,f.painter.Get(),w,h,shader,rgb,
                                       circle,time,std::clamp(emission,0.f,4.f),
                                       std::clamp(roughness,0.f,1.f),expression);
         if(!image)return false;
@@ -950,7 +1063,7 @@ void Canvas::spatial(const studio::Project& project,const studio::Space& space,f
     if(f.lost||project.width<=0||project.height<=0)return;
     try {
         RayScope scope(f.dx.get());
-        auto* bitmap=f.spatial.render(f.device.Get(),f.immediate.Get(),f.painter.Get(),f.counters,
+        auto* bitmap=f.spatial.render(f.device.Get(),f.drawStream,f.painter.Get(),f.counters,
                                       project,space,time,selected,f.software,impl_->spatialLimit,impl_->spatialOverrides);
         const auto box=D2D1::RectF(0,0,float(project.width),float(project.height));
         f.painter->DrawBitmap(bitmap,&box,1.f,D2D1_INTERPOLATION_MODE_LINEAR,nullptr,nullptr);
@@ -1004,20 +1117,38 @@ void* Canvas::renderLayer(unsigned slot, unsigned width, unsigned height, Color 
 void Canvas::overlay(const std::function<void()>& draw) {
     auto& f=impl_->frame();
     // Finish Direct2D work before sampling the previews on this same device.
-    check(f.painter->EndDraw(),"Flush editor layers");
-    if(f.dx)f.screen=f.dx->active->overlay;
-    else if(!f.screen){
-        ComPtr<ID3D11Texture2D> back;
-        check(f.chain->GetBuffer(0,IID_PPV_ARGS(&back)),"Get editor backbuffer");
-        check(f.device->CreateRenderTargetView(back.Get(),nullptr,&f.screen),"Create editor RTV");
+    if(f.lost)return;
+    const auto flushed=f.painter->EndDraw();
+    struct Restore {
+        Surface& surface;
+        bool bound{};
+        ~Restore(){
+            if(bound){
+                surface.counters.ui(surface.immediate.Get(),false);
+                surface.immediate->OMSetRenderTargets(0,nullptr,nullptr);
+            }
+            // Canvas::end must always have a matching BeginDraw, including
+            // after a failed flush and exceptions from the UI callback.
+            surface.painter->BeginDraw();
+        }
+    } restore{f};
+    try{
+        check(flushed,"Flush editor layers");
+        if(f.dx)f.screen=f.dx->active->overlay;
+        else if(!f.screen){
+            ComPtr<ID3D11Texture2D> back;
+            check(f.chain->GetBuffer(0,IID_PPV_ARGS(&back)),"Get editor backbuffer");
+            check(f.device->CreateRenderTargetView(back.Get(),nullptr,&f.screen),"Create editor RTV");
+        }
+        ID3D11RenderTargetView* target=f.screen.Get();
+        f.immediate->OMSetRenderTargets(1,&target,nullptr);
+        restore.bound=true;
+        f.counters.ui(f.immediate.Get(),true);
+        draw();
+    }catch(const GraphicsError& error){
+        if(!deviceLost(error.code))throw;
+        f.lost=true;
     }
-    ID3D11RenderTargetView* target=f.screen.Get();
-    f.immediate->OMSetRenderTargets(1,&target,nullptr);
-    f.counters.ui(f.immediate.Get(),true);
-    draw();
-    f.counters.ui(f.immediate.Get(),false);
-    f.immediate->OMSetRenderTargets(0,nullptr,nullptr);
-    f.painter->BeginDraw();
 }
 
 void Canvas::savePng(std::wstring_view path) {
