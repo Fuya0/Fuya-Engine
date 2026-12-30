@@ -1097,6 +1097,69 @@ ProcessSample sampleProcess(){
           GetProcessHandleCount(GetCurrentProcess(),&handles),"cannot sample process");
     return {mem.PrivateUsage,mem.WorkingSetSize,handles};
 }
+// Optional companion to steps.csv. Keep the original latency measurement
+// and data schema unchanged. Kernel/user accounting is coarse, recorded as
+// both deltas and cumulative values for aggregation across many short steps.
+struct StepLog {
+    struct Times {std::uint64_t kernel{},user{};};
+    Times before{};
+    LARGE_INTEGER callBegin{},frequency{};
+    std::ofstream csv;
+    bool enabled{};
+    static Times threadTimes(){
+        FILETIME created{},exited{},kernel{},user{};
+        if(!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user))
+            throw std::runtime_error("cannot sample thread time");
+        auto read=[](FILETIME stamp){return (std::uint64_t(stamp.dwHighDateTime)<<32)|stamp.dwLowDateTime;};
+        return {read(kernel),read(user)};
+    }
+    explicit StepLog(physics::Simulation& sim){
+        wchar_t flag[2]{};
+        enabled=GetEnvironmentVariableW(L"FUYA_TRACE_STEPS",flag,2)==1&&flag[0]==L'1';
+        if(!enabled)return;
+        check(QueryPerformanceFrequency(&frequency)&&frequency.QuadPart>0,"no performance clock");
+        sim.setStepTracing(true);
+        csv.open("phases.csv");
+        csv<<"step,tid,qpc_begin,qpc_end,qpc_freq,thread_cycles,sync_qpc,prepare_qpc,warm_qpc,collision_qpc,solve_qpc,finish_qpc,"
+              "sync_cycles,prepare_cycles,warm_cycles,collision_cycles,solve_cycles,finish_cycles,"
+              "wait_qpc,wait_cycles,wait_calls,blocked_barriers,pid,thread_kernel_100ns,thread_user_100ns,"
+              "kernel_total_100ns,user_total_100ns,call_begin,call_end\n";
+        check(csv.good(),"phase CSV open");
+    }
+    void begin(){
+        if(!enabled)return;
+        before=threadTimes();
+        if(!QueryPerformanceCounter(&callBegin))throw std::runtime_error("no step clock");
+    }
+    void end(size_t tick,const physics::SolverStats& stats){
+        if(!enabled)return;
+        LARGE_INTEGER callEnd{};
+        if(!QueryPerformanceCounter(&callEnd))throw std::runtime_error("no step clock");
+        const auto after=threadTimes();
+        const auto& t=stats.trace;
+        const physics::StepPhase phases[]={t.sync,t.prepare,t.warm,t.collision,t.solve,t.finish};
+        physics::StepPhase total{};
+        for(auto p:phases){total.qpc+=p.qpc;total.cycles+=p.cycles;}
+        check(t.qpcFrequency==std::uint64_t(frequency.QuadPart)&&t.tid==GetCurrentThreadId()&&
+              t.qpcBegin>=std::uint64_t(callBegin.QuadPart)&&t.qpcEnd>=t.qpcBegin&&
+              t.qpcEnd<=std::uint64_t(callEnd.QuadPart)&&t.qpcEnd-t.qpcBegin==total.qpc&&
+              total.cycles==t.threadCycles&&after.kernel>=before.kernel&&after.user>=before.user&&
+              t.waitQpc<=t.warm.qpc+t.solve.qpc&&t.waitCycles<=t.warm.cycles+t.solve.cycles&&
+              (!t.waitCalls||stats.blockingBarriers),"invalid step trace");
+        csv<<tick<<','<<t.tid<<','<<t.qpcBegin<<','<<t.qpcEnd<<','<<t.qpcFrequency<<','<<t.threadCycles;
+        for(auto p:phases)csv<<','<<p.qpc;
+        for(auto p:phases)csv<<','<<p.cycles;
+        csv<<','<<t.waitQpc<<','<<t.waitCycles<<','<<t.waitCalls<<','<<stats.blockingBarriers
+           <<','<<GetCurrentProcessId()<<','<<after.kernel-before.kernel<<','<<after.user-before.user
+           <<','<<after.kernel<<','<<after.user<<','<<callBegin.QuadPart<<','<<callEnd.QuadPart<<'\n';
+    }
+    void flush(bool close=false){
+        if(!enabled)return;
+        if(close)csv.close();else csv.flush();
+        check(csv.good(),"phase CSV write");
+    }
+};
+
 int stability(int seconds){
     check(seconds>=0&&seconds<=7200,"stability duration");
     using Clock=std::chrono::steady_clock;
@@ -1144,6 +1207,7 @@ int stability(int seconds){
     Game game;
     auto& pool=fuya::taskPool();
     auto poolStart=pool.stats();
+    StepLog phaseLog(sim);
     std::ofstream cycles("cycles.csv"),steps("steps.csv");
     check(cycles&&steps,"stability CSV open");
     cycles<<"cycle,elapsed_s,first_step,last_step,private_bytes,working_bytes,handles,peak_lua_bytes,stream_generation,async_starts,invalid_reloads,rejected_assets,project_reopens,completed_tasks,peak_queue\n";
@@ -1194,10 +1258,12 @@ int stability(int seconds){
             ++tick;
             for(int c=0;c<128;++c)if((tick+13*c)%97==0)
                 check(sim.impulse(std::min(1024,1+(c+1)*8),{0,2.25f,0}),"missing active box");
+            phaseLog.begin();
             const auto before=Clock::now();
             sim.step(world,{},dt);
             const double ms=std::chrono::duration<double,std::milli>(Clock::now()-before).count();
             const auto& st=sim.stats();
+            phaseLog.end(tick,st);
             check(st.bodies==1024&&st.dynamic==1023&&!st.sleeping&&st.contacts>=850&&st.islands>=128&&
                   st.maxResidual<=.1f&&st.maxPenetration<=.008f&&std::isfinite(ms),"unstable loaded contact set");
             events+=sim.events.size();parallel+=st.parallelBatches>0;
@@ -1230,8 +1296,9 @@ int stability(int seconds){
         cycles<<cycle<<','<<elapsed<<','<<first<<','<<tick<<','<<sample.committed<<','<<sample.working
               <<','<<sample.handles<<','<<liveLua<<','<<st.generation<<','<<async<<','<<invalid<<','<<rejected
               <<','<<reopens<<','<<(tasks.completed-poolStart.completed)<<','<<tasks.peakQueued<<'\n';
-        if(cycle%20==0){cycles.flush();steps.flush();check(cycles&&steps,"stability log write");}
+        if(cycle%20==0){phaseLog.flush();cycles.flush();steps.flush();check(cycles&&steps,"stability log write");}
     }while(cycle<16||elapsed<seconds);
+    phaseLog.flush(true);
     steps.close();cycles.close();check(cycles&&steps,"incomplete stability trace");
     // Load samples only after measuring memory growth. Keeping one double per
     // tick during a multi-hour run would flag our own recorder as a leak.

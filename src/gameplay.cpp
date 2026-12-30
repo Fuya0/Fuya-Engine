@@ -2525,7 +2525,7 @@ struct Game::Impl {
                 // Commit only after all callbacks above have succeeded.
                 applyMotion();
                 dynamics->clearEvents();
-                advanceExpedition(world,*ctx.scene,*dynamics,pad,seconds);
+                advanceExpedition(world,*ctx.scene,*dynamics,pad,seconds,tickCost);
             }
             else advanceSpace(world,*ctx.scene,pad,seconds);
             tickCost.physicsMs+=std::chrono::duration<float,std::milli>(std::chrono::steady_clock::now()-begin).count();
@@ -3148,5 +3148,211 @@ void Game::tick(float seconds, const Pad& pad) {
         }
     }
 }
+
+#if defined(FUYA_TEST_ROUTES) && FUYA_TEST_ROUTES
+namespace {
+constexpr char probeName[]="__fuya_runtime_clock.lua";
+unsigned stressCapacity(){
+    wchar_t value[16]{};
+    SetLastError(ERROR_SUCCESS);
+    const auto size=GetEnvironmentVariableW(L"FUYA_STRESS_BODIES",value,16);
+    if(!size&&GetLastError()==ERROR_ENVVAR_NOT_FOUND)return 1024;
+    if(size&&size<16){
+        const std::wstring_view v(value,size);
+        if(v==L"0")return 0;
+        if(v==L"256")return 256;
+        if(v==L"1024")return 1024;
+    }
+    throw std::runtime_error("FUYA_STRESS_BODIES must be 0, 256 or 1024");
+}
+std::uint64_t runtimeClock(){
+    LARGE_INTEGER now{};
+    if(!QueryPerformanceCounter(&now))throw std::runtime_error("Missing runtime clock");
+    return std::uint64_t(now.QuadPart);
+}
+struct CpuTimes {std::uint64_t kernel,user;};
+CpuTimes currentCpuTimes(){
+    FILETIME creation{},exit{},kernel{},user{};
+    if(!GetThreadTimes(GetCurrentThread(),&creation,&exit,&kernel,&user))
+        throw std::runtime_error("Missing runtime thread sample");
+    auto read=[](FILETIME v){return (std::uint64_t(v.dwHighDateTime)<<32)|v.dwLowDateTime;};
+    return {read(kernel),read(user)};
+}
+}
+
+// Install a real update callback in the live adventure. Only the in-memory
+// project is modified, before the renderer borrows any asset references.
+// The callback drives the impulse magnitude for the component workload.
+// The counter is written back through the same Lua bridge as a normal HUD.
+void prepareRuntimeStress(Project& project){
+    if(project.asset(probeName)||project.entry!=project.sceneId||!project.space.enabled||
+       !project.space.adventure||project.space.scripted)
+        throw std::runtime_error("Runtime stress needs a fresh adventure entry");
+    Entity e;
+    e.id=1;
+    for(const auto& item:project.entities){
+        if(item.id>=999999999)throw std::runtime_error("No runtime probe ID available");
+        e.id=std::max(e.id,item.id+1);
+    }
+    e.name="Runtime clock";
+    e.script=probeName;e.ui=true;e.x=e.y=-1024;e.w=e.h=1;
+    project.assets.push_back({probeName,Kind::Lua,R"lua(
+function update(self, dt)
+    local s=fuya.state
+    s.step=((s.step or 0)+1)%65536
+    s.elapsed=(s.elapsed or 0)+dt
+    self.angle=s.step
+    self.vx=2.25
+end
+)lua"});
+    project.entities.push_back(std::move(e));
+}
+
+struct RuntimeStress::Impl {
+    // Never insert synthetic bodies into the RP3D world or its draw list.
+    // Match the 120 Hz stability input, including the short final column.
+    World load;
+    physics::Simulation sim;
+    RuntimeSample frame{};
+    unsigned count=stressCapacity();
+    bool open{},finished{};
+    std::uint64_t tickIndex{},frames{},frequency{};
+    struct Step {
+        std::uint64_t index{},begin{},end{},events{};
+        CpuTimes before{},after{};
+        physics::SolverStats stats{};
+        double ms{};
+    };
+    std::vector<Step> pending;
+    std::ofstream csv;
+
+    Impl(){
+        LARGE_INTEGER hz{};
+        if(!QueryPerformanceFrequency(&hz)||hz.QuadPart<=0)throw std::runtime_error("Runtime QPC frequency");
+        frequency=std::uint64_t(hz.QuadPart);
+        pending.reserve(4);
+        auto& s=load.space;
+        s.enabled=s.scripted=true;
+        s.objects.reserve(count);
+        for(int i=0;i<int(count);++i){
+            auto& o=s.objects.emplace_back();
+            const auto column=(i-1)/8;
+            o.id=i+1;o.role=i?Role3D::Crate:Role3D::Platform;
+            o.pos=i?V3{(column%16)*1.25f,.5f+float((i-1)%8),(column/16)*1.25f}:V3{0,-.5f,0};
+            o.size=i?V3{1,1,1}:V3{128,1,128};
+            auto b=makeComponent(ComponentKind::Body,true);
+            b.params["mode"]=i?1:0;b.params["mass"]=1;b.params["gravity"]=i?-9.81f:0;
+            b.params["rotate"]=1;b.params["bounce"]=0;b.params["friction"]=.5;
+            b.params["shape"]=0;b.params["ccd"]=0;
+            o.behaviors.push_back(std::move(b));
+        }
+        if(count){
+            sim.setWorkers(4);sim.reset(load);sim.allowSleep(false);sim.setStepTracing(true);
+        }
+        const auto dir=fs::path(".codex")/"qa"/"runtime";
+        fs::create_directories(dir);
+        csv.exceptions(std::ios::failbit|std::ios::badbit);
+        csv.open(dir/"physics.csv");
+        csv<<std::setprecision(12)
+           <<"step,tid,qpc_begin,qpc_end,qpc_freq,thread_cycles,sync_qpc,prepare_qpc,warm_qpc,collision_qpc,solve_qpc,finish_qpc,"
+             "sync_cycles,prepare_cycles,warm_cycles,collision_cycles,solve_cycles,finish_cycles,"
+             "wait_qpc,wait_cycles,wait_calls,blocked_barriers,pid,thread_kernel_100ns,thread_user_100ns,"
+             "kernel_total_100ns,user_total_100ns,call_begin,call_end,frame,step_ms,contacts,islands,iterations,events,"
+             "penetration_m,residual_mps,reclaimed_lanes,workers,batches\n";
+    }
+
+    void solve(float impulse){
+        auto& row=pending.emplace_back();
+        row.index=++tickIndex;
+        for(unsigned c=0;c<count/8;++c)if((tickIndex+13*c)%97==0)
+            if(!sim.impulse(int(std::min(count,1+(c+1)*8)),{0,impulse,0}))
+                throw std::runtime_error("Runtime component body missing");
+        row.before=currentCpuTimes();
+        row.begin=runtimeClock();
+        sim.step(load,{},stepTime);
+        row.end=runtimeClock();
+        row.after=currentCpuTimes();
+        row.stats=sim.stats();
+        row.events=sim.events.size();
+        row.ms=1000.*double(row.end-row.begin)/double(frequency);
+        const auto& st=row.stats;
+        if(st.bodies!=count||st.dynamic+1!=count||st.sleeping||st.contacts<count*850/1024||
+            st.islands<count/8||!(st.maxResidual<=.1f&&st.maxPenetration<=.008f))
+            throw std::runtime_error("Runtime component contact bounds");
+        frame.componentMs+=row.ms;++frame.physicsSteps;
+        frame.contacts+=st.contacts;frame.barriers+=st.blockingBarriers;frame.reclaimed+=st.reclaimedLanes;
+    }
+
+    void write(const Step& row,std::uint64_t id){
+        const auto& st=row.stats;
+        const auto& t=st.trace;
+        const physics::StepPhase phases[]={t.sync,t.prepare,t.warm,t.collision,t.solve,t.finish};
+        physics::StepPhase total{};
+        for(auto p:phases){total.qpc+=p.qpc;total.cycles+=p.cycles;}
+        if(t.qpcFrequency!=frequency||t.tid!=GetCurrentThreadId()||row.begin>t.qpcBegin||
+           t.qpcEnd<t.qpcBegin||row.end<t.qpcEnd||t.qpcEnd-t.qpcBegin!=total.qpc||
+           total.cycles!=t.threadCycles||row.after.kernel<row.before.kernel||row.after.user<row.before.user||
+           t.waitQpc>t.warm.qpc+t.solve.qpc||t.waitCycles>t.warm.cycles+t.solve.cycles||
+           (t.waitCalls&&!st.blockingBarriers))
+            throw std::runtime_error("Incomplete physics timeline");
+        csv<<row.index<<','<<t.tid<<','<<t.qpcBegin<<','<<t.qpcEnd<<','<<frequency<<','<<t.threadCycles;
+        for(auto p:phases)csv<<','<<p.qpc;
+        for(auto p:phases)csv<<','<<p.cycles;
+        csv<<','<<t.waitQpc<<','<<t.waitCycles<<','<<t.waitCalls<<','<<st.blockingBarriers
+           <<','<<GetCurrentProcessId()<<','<<row.after.kernel-row.before.kernel<<','<<row.after.user-row.before.user
+           <<','<<row.after.kernel<<','<<row.after.user<<','<<row.begin<<','<<row.end
+           <<','<<id<<','<<row.ms<<','<<st.contacts<<','<<st.islands<<','<<st.iterations<<','<<row.events
+           <<','<<st.maxPenetration<<','<<st.maxResidual<<','<<st.reclaimedLanes<<','<<st.workers<<','<<st.parallelBatches<<'\n';
+    }
+};
+
+RuntimeStress::RuntimeStress()=default;
+RuntimeStress::~RuntimeStress()=default;
+void RuntimeStress::beginRuntimeSample(){
+    if(!impl_)impl_=std::make_unique<Impl>();
+    auto& r=*impl_;
+    if(r.open||r.finished)throw std::logic_error("Runtime sample already started or closed");
+    r.frame={};r.frame.bodies=r.count;r.pending.clear();r.open=true;
+}
+void RuntimeStress::tick(Game& game,float seconds,const Pad& pad){
+    if(!impl_||!impl_->open||seconds!=stepTime)throw std::logic_error("Runtime stress expects one fixed step");
+    if(!game.running()||game.logicPaused())throw std::runtime_error("Runtime game stopped");
+    if(game.world().phase!=Phase::Playing)return;
+    const auto marker=[&]() -> const Entity& {
+        const auto& entities=game.world().entities;
+        if(entities.empty()||entities.back().script!=probeName)throw std::runtime_error("Runtime Lua owner missing");
+        return entities.back();
+    };
+    const float expected=std::fmod(marker().angle+1.f,65536.f);
+    game.tick(seconds,pad);
+    const auto profile=game.profile();
+    const auto& owner=marker();
+    if(!game.running()||!game.error().empty()||!profile.luaCalls||!profile.luaBytes||
+       owner.angle!=expected||owner.vx!=2.25f)
+        throw std::runtime_error("Runtime script failed to advance: "+game.error());
+    auto& r=*impl_;
+    auto& s=r.frame;
+    ++s.ticks;++s.luaUpdates;
+    s.luaCalls+=unsigned(profile.luaCalls);s.luaBytes=profile.luaBytes;s.scriptCount=unsigned(profile.scriptCount);
+    s.scriptMs+=profile.scriptMs;s.physicsMs+=profile.physicsMs;
+    s.rpSteps+=profile.rpSteps;s.rpMs+=profile.rpMs;
+    if(r.count)r.solve(owner.vx);
+}
+void RuntimeStress::endRuntimeSample(std::uint64_t frame){
+    if(!impl_||!impl_->open)throw std::logic_error("No runtime sample open");
+    for(const auto& row:impl_->pending)impl_->write(row,frame);
+    if(++impl_->frames%120==0)impl_->csv.flush();
+    impl_->open=false;
+}
+RuntimeSample RuntimeStress::runtimeSample()const{
+    return impl_?impl_->frame:RuntimeSample{};
+}
+void RuntimeStress::finishRuntimeSamples(){
+    if(!impl_||!impl_->frames||impl_->open||impl_->finished||(impl_->count&&!impl_->tickIndex))
+        throw std::runtime_error("Incomplete runtime samples");
+    impl_->csv.close();
+    impl_->finished=true;
+}
+#endif
 
 } // namespace fuya::studio

@@ -21,7 +21,7 @@ using Names = std::set<std::string, std::less<>>;
 using Batch = std::vector<Asset>;
 
 std::size_t sizeOf(const Asset& a) {
-    return a.mapped.empty() ? a.data.size() : a.mapped.size();
+    return a.data.empty() ? a.mapped.size() : a.data.size();
 }
 
 Names references(const Scene& scene) {
@@ -66,7 +66,7 @@ std::size_t pixels(const Asset& a) {
 bool matches(const Project& p,const Asset& asset) {
     const auto* src=p.asset(asset.name);
     if(!src||src->kind!=asset.kind)return false;
-    const auto bytes=src->mapped.empty()?std::string_view(src->data):src->mapped;
+    const auto bytes=src->data.empty()?src->mapped:std::string_view(src->data);
     return bytes==std::string_view(asset.data);
 }
 
@@ -76,7 +76,9 @@ Asset snapshot(const Project& p, const std::string& name) {
         throw std::runtime_error("Missing visual asset: " + name);
     // Own a snapshot of editable bytes before handing it to the worker.
     // The EXE path instead copies only its process-lifetime mapped view.
-    return {a->name, a->kind, a->data, a->mapped};
+    Asset result{a->name,a->kind,a->data,a->data.empty()?a->mapped:std::string_view{}};
+    if(!result.mapped.empty())result.mappedRevision=a->mappedRevision;
+    return result;
 }
 
 // Reserve optional RGBA bytes in canonical resource order, before workers
@@ -195,7 +197,7 @@ struct SceneStream::Impl {
         for(const auto& a:p.assets){
             if(a.kind!=Kind::Image&&a.kind!=Kind::Mesh)continue;
             stats.sourceBytes+=sizeOf(a);
-            if(a.mapped.empty())immutable=false;
+            if(a.mapped.empty()||!a.data.empty())immutable=false;
         }
         immutable=immutable&&stats.sourceBytes!=0;
     }
@@ -418,6 +420,19 @@ void SceneStream::reset(const Project& p) {
 void SceneStream::unload() {
     if(!impl_->owner)return;
     impl_=std::make_unique<Impl>(impl_->stats.budget,impl_->stats.generation+1);
+}
+
+std::future<void> SceneStream::unloadAsync() {
+    if(!impl_->owner)return {};
+    auto fresh=std::make_unique<Impl>(impl_->stats.budget,impl_->stats.generation+1);
+    auto retired=std::move(impl_->active.assets);
+    impl_=std::move(fresh); // cancel pending jobs and detach source references here
+    if(retired.empty())return {};
+    return taskPool().submit([batch=std::move(retired)]() mutable {
+        // Release shared decodes before the future can report completion.
+        // No stream, source project, audio voice or device object is captured.
+        batch.clear();
+    },TaskPriority::Background);
 }
 
 bool SceneStream::beginLoad(const Project& p,const Scene& scene) {

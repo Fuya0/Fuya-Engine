@@ -1,8 +1,14 @@
-param([switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
+param([ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,
+    [switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
     [ValidateRange(0,7200)][int]$BudgetSoakSeconds=0,[long]$CpuMask=15,[ValidateRange(0,8)][int]$LoadThreads=3,
     [switch]$MemoryCheck,[ValidateRange(0,7200)][int]$StabilitySeconds=0,[switch]$SkipTests,[switch]$CoreOnly,[switch]$Headless,[switch]$PlayerOnly,[switch]$Acceptance,[switch]$Performance,[string]$ReferenceCourt,[ValidateSet(3,5,7,9)][int]$Pairs=7,
     [ValidateRange(0,1800)][int]$SoakSeconds=0,[ValidateSet('Auto','Integrated','Discrete','High')][string]$GpuTier='Auto')
 $ErrorActionPreference='Stop'
+if($RuntimeSeconds -and ($RuntimeSeconds -lt 20 -or $CpuBudget -or $CoreOnly -or $Headless -or $PlayerOnly -or $Acceptance -or $MemoryCheck)){
+    throw 'RuntimeSeconds requires a FULL desktop build and 20 to 7200 seconds'
+}
+if(!$RuntimeSeconds -and $PSBoundParameters.ContainsKey('RuntimeBodies')){throw 'Specify -RuntimeSeconds'}
+if($TraceSteps -and !$RuntimeSeconds -and !$CpuBudget -and !$Headless){throw 'Tracing requires -Headless, -CpuBudget or -RuntimeSeconds'}
 $root=Split-Path -Parent $PSScriptRoot
 $work=Join-Path $root '.codex'
 $source=Get-Content -LiteralPath (Join-Path $root 'CMakeLists.txt') -Raw
@@ -35,6 +41,151 @@ function Assert-FuyaHeadlessBuild($record,[string]$exe) {
         throw 'The tested HEADLESS build does not match this source tree. Run -Headless again.'
     }
 }
+# Opt-in sampler for a process started by this script. QPC is shared across
+# processes. Neither a flat cycle count nor a state sample proves causality.
+function Initialize-FuyaThreadSampler {
+    if('Fuya.ThreadSampler' -as [type]){return}
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using System.Runtime.InteropServices;
+namespace Fuya {
+ public sealed class ThreadSampler : IDisposable {
+    [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access,bool inherit,int tid);
+    [DllImport("kernel32.dll")] static extern uint GetProcessIdOfThread(IntPtr thread);
+    [DllImport("kernel32.dll")] static extern bool QueryThreadCycleTime(IntPtr thread,out ulong cycles);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr CreateWaitableTimerExW(IntPtr sa,IntPtr name,uint flags,uint access);
+    [DllImport("kernel32.dll")] static extern bool SetWaitableTimer(IntPtr timer,ref long due,int period,IntPtr cb,IntPtr arg,bool resume);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+    readonly string path;
+    readonly int pid;
+    readonly Thread worker;
+    volatile bool end;
+    Exception fault;
+    public int Tid {get;private set;}
+    public long Samples {get;private set;}
+    public ThreadSampler(int processID,string file){
+        path=file;pid=processID;
+        worker=new Thread(Run){IsBackground=true};
+        worker.Start();
+    }
+    void Run(){
+        IntPtr timer=IntPtr.Zero, handle=IntPtr.Zero;
+        try {
+            using(var proc=Process.GetProcessById(pid))
+            using(var log=new StreamWriter(path,false,System.Text.Encoding.ASCII,65536)){
+                DateTime first=DateTime.MaxValue;
+                foreach(ProcessThread thread in proc.Threads){
+                    DateTime start=thread.StartTime;
+                    if(start<first){first=start;Tid=thread.Id;}
+                }
+                handle=OpenThread(0x0800,false,Tid);
+                if(handle==IntPtr.Zero||GetProcessIdOfThread(handle)!=pid)throw new Exception("Cannot identify main thread");
+                timer=CreateWaitableTimerExW(IntPtr.Zero,IntPtr.Zero,2,0x100002);
+                log.WriteLine("tid,qpc_before,qpc_after,cycles,state,wait_reason,state_end");
+                long hz=Stopwatch.Frequency, flat=0, lastProbe=0;
+                ulong prior=0;
+                while(!end){
+                    long tick=Stopwatch.GetTimestamp();
+                    ulong cycles;
+                    if(!QueryThreadCycleTime(handle,out cycles))throw new Exception("Thread clock unavailable");
+                    long sampled=Stopwatch.GetTimestamp();
+                    string state="", reason="";
+                    long stateEnd=0;
+                    if(cycles!=prior){flat=sampled;prior=cycles;}
+                    // Only inspect state on stalls. Skip continuous GPU/device
+                    // waits after one probe and bound observer CPU usage.
+                    if(flat!=0 && sampled-flat>=hz/250 && sampled-lastProbe>=hz/40 && lastProbe<flat){
+                        lastProbe=sampled;
+                        proc.Refresh();
+                        if(proc.HasExited)break;
+                        foreach(ProcessThread thread in proc.Threads)if(thread.Id==Tid){
+                            var value=thread.ThreadState;
+                            state=value.ToString();
+                            if(value==System.Diagnostics.ThreadState.Wait)reason=thread.WaitReason.ToString();
+                            break;
+                        }
+                        stateEnd=Stopwatch.GetTimestamp();
+                    }
+                    log.WriteLine(Tid+","+tick+","+sampled+","+cycles+","+state+","+reason+","+stateEnd);
+                    Samples++;
+                    long due=-20000;
+                    if(timer==IntPtr.Zero||!SetWaitableTimer(timer,ref due,0,IntPtr.Zero,IntPtr.Zero,false))Thread.Sleep(2);
+                    else if(WaitForSingleObject(timer,2000)!=0)throw new Exception("Sampler watchdog");
+                }
+            }
+        } catch(Exception ex){fault=ex;}
+        finally{if(timer!=IntPtr.Zero)CloseHandle(timer);if(handle!=IntPtr.Zero)CloseHandle(handle);}
+    }
+    public void Dispose(){
+        end=true;
+        worker.Join();
+        if(fault!=null)throw new Exception("Thread sampler failed",fault);
+        if(Samples==0)throw new Exception("No thread samples");
+    }
+ }
+}
+"@
+}
+
+function Invoke-FuyaRuntimeStress {
+    $started=[DateTime]::UtcNow
+    $dir=Join-Path $work ('runtime/'+$version+'-'+$started.ToString('yyyyMMdd-HHmmss-fff'))
+    [void][IO.Directory]::CreateDirectory($dir)
+    $producer=Join-Path $build 'Release/FuyaEngine.exe'
+    $player=Join-Path $build 'Release/FuyaPlayer.exe'
+    $binaries=Get-FileHash -LiteralPath $producer,$player
+    Write-Host "Runtime archive $dir"
+    # Keep the player and its input isolated from previous CTest exports.
+    $task=Start-Process -FilePath $producer -WindowStyle Hidden -WorkingDirectory $dir -PassThru -ArgumentList '--gallery-create'
+    if(!$task.WaitForExit(240000)){$task.Kill();throw "Gallery export timed out $dir"}
+    $app=Join-Path $dir '.codex/qa/gallery/solo/Court.exe'
+    if($task.ExitCode -or !(Test-Path -LiteralPath $app)){
+        throw "Court export failed. Check FUYA_GALLERY assets and $dir/.codex/qa/studio-error.txt"
+    }
+    $hash=(Get-FileHash -LiteralPath $app).Hash
+    $oldBodies=$env:FUYA_STRESS_BODIES
+    $child=$null;$sampler=$null
+    try{
+        $env:FUYA_STRESS_BODIES="$RuntimeBodies"
+        $child=Start-Process -FilePath $app -PassThru -WindowStyle Hidden -WorkingDirectory $dir `
+            -ArgumentList @('--stress-runtime',"$RuntimeSeconds") -RedirectStandardOutput "$dir/run.log" -RedirectStandardError "$dir/error.log"
+        if($TraceSteps){$sampler=[Fuya.ThreadSampler]::new($child.Id,"$dir/scheduler.csv")}
+        if(!$child.WaitForExit(1000*($RuntimeSeconds+240))){throw "Runtime watchdog timeout $dir"}
+        $child.WaitForExit()
+        $status=$child.ExitCode
+    }finally{
+        $env:FUYA_STRESS_BODIES=$oldBodies
+        if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
+        if($sampler){$sampler.Dispose()}
+    }
+    if($status){Get-Content "$dir/error.log";throw "Runtime stress failed ($status) $dir"}
+    $data=Join-Path $dir '.codex/qa/runtime'
+    $s=Import-Csv -LiteralPath "$data/summary.csv"
+    $check=Get-FileHash -LiteralPath $producer,$player
+    if((Compare-Object $check $binaries -Property Path,Hash) -or $hash -ne (Get-FileHash -LiteralPath $app).Hash -or
+       (Compare-Object $runtimeInputs @(Get-FuyaAcceptanceInputs) -Property path,sha256 -CaseSensitive)){
+        throw 'Build or source changed during the runtime test'
+    }
+    $steps=if($RuntimeBodies){[long]$s.ticks}else{0}
+    $valid=([double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
+        [long]$s.physics_steps -eq $steps -and [long]$s.lua_calls -eq [long]$s.ticks -and
+        [long]$s.rp_steps -gt 0 -and [long]$s.reloads -gt 0 -and [long]$s.async_assets -gt 0 -and
+        [long]$s.gpu_valid -gt 0 -and [int]$s.software -eq 0 -and
+        (!$TraceSteps -or $sampler.Tid -eq [int]$s.thread_id))
+    $files=foreach($name in 'frames','gpu','physics','summary'){Get-FileHash -LiteralPath "$data/$name.csv"}
+    if($TraceSteps){$files+=Get-FileHash -LiteralPath "$dir/scheduler.csv"}
+    $runtimeInputs|Export-Csv -LiteralPath "$dir/inputs.csv" -Encoding UTF8 -NoTypeInformation
+    [pscustomobject]@{version=$version;started=$started.ToString('o');requested=$RuntimeSeconds;
+        bodies=$RuntimeBodies;sampled=$TraceSteps.IsPresent;summary=$s;files=$files;executables=$check;
+        game=$hash;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
+    if(!$valid){throw "Incomplete hardware runtime coverage $dir"}
+    Write-Host "Verified coverage: $($s.frames) frames, $($s.ticks) game ticks, $($s.reloads) imports"
+}
+
 # Run the exact archived Release binary under controlled, process-local
 # contention. No changes to the system scheduler, power policy or priorities.
 function Invoke-FuyaPressureTrial([string]$exe,[string]$qa,[int]$seconds,[long]$mask,[int]$load) {
@@ -118,7 +269,7 @@ namespace Fuya {
     $expected=(Get-FileHash -LiteralPath $exe).Hash
     Copy-Item -LiteralPath $exe -Destination $app
     if((Get-FileHash -LiteralPath $app).Hash -ne $expected){throw 'Snapshot mismatch'}
-    $loadSession=$null;$child=$null
+    $loadSession=$null;$child=$null;$sampler=$null
     try {
         $hostProcess.ProcessorAffinity=[IntPtr]$mask
         $loadSession=[Fuya.CpuLoad37]::new($mask,$load)
@@ -130,6 +281,7 @@ namespace Fuya {
         $samples=[Collections.Generic.List[object]]::new()
         $timer=[Diagnostics.Stopwatch]::StartNew()
         $child=Start-Process -FilePath $app -ArgumentList @('--stability',"$seconds") -PassThru -WindowStyle Hidden -WorkingDirectory $qa -RedirectStandardOutput "$qa/run.log" -RedirectStandardError "$qa/error.log"
+        if($TraceSteps){$sampler=[Fuya.ThreadSampler]::new($child.Id,"$qa/scheduler.csv")}
         if($child.ProcessorAffinity.ToInt64() -ne $mask){throw 'Child affinity not inherited'}
         # Sample the machine as a whole without inspecting other applications
         # or making the solver thread perform instrumentation or file I/O.
@@ -154,6 +306,7 @@ namespace Fuya {
         if($loadSession){$loadSession.Dispose()}
         $hostProcess.ProcessorAffinity=$oldMask
         if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
+        if($sampler){$sampler.Dispose()}
     }
     Get-Content "$qa/run.log" | Write-Host
     if(!(Test-Path "$qa/stability.csv")){Get-Content "$qa/error.log";throw "Missing trace $qa"}
@@ -165,6 +318,11 @@ namespace Fuya {
            ($status -eq 0 -or ($status -eq 1 -and $detail -match 'sustained physics latency threshold'))
     $samples | Export-Csv -NoTypeInformation -LiteralPath "$qa/system.csv" -Encoding UTF8
     $files=foreach($f in 'steps.csv','cycles.csv','stability.csv','system.csv'){Get-FileHash -LiteralPath "$qa/$f"}
+    if($TraceSteps){
+        $first=Get-Content "$qa/phases.csv" -TotalCount 2|ConvertFrom-Csv
+        if(!$first -or [int]$first.tid -ne $sampler.Tid){throw "Thread ID mismatch $qa"}
+        $files+=Get-FileHash -LiteralPath "$qa/phases.csv","$qa/scheduler.csv"
+    }
     $cpu=$used/$timer.Elapsed.TotalSeconds
     $rates=@(for($i=0;$i -lt $load;$i++){($done[$i]-$prior[$i])/$timer.Elapsed.TotalSeconds})
     $valid=$valid -and (!$load -or ($cpu -gt 0 -and !@($rates|Where-Object {[Math]::Abs($_/[Fuya.CpuLoad37]::BlocksPerSecond-1) -gt .025}).Count))
@@ -264,7 +422,13 @@ if(!$CpuBudget -and ($BaselineTest -or $BudgetSoakSeconds -or $PSBoundParameters
    $PSBoundParameters.ContainsKey('TrialSeconds') -or $PSBoundParameters.ContainsKey('LoadThreads'))){throw 'Specify -CpuBudget'}
 if($BudgetSoakSeconds -and $BudgetSoakSeconds -lt 60){throw 'A budget soak requires 60 seconds or more'}
 $oldCache=$env:FUYA_CACHE_DIR
+$oldTrace=$env:FUYA_TRACE_STEPS
 try{
+if($TraceSteps){
+    $env:FUYA_TRACE_STEPS='1'
+    if(!$Headless){Initialize-FuyaThreadSampler}
+}
+if($RuntimeSeconds){$runtimeInputs=@(Get-FuyaAcceptanceInputs)}
 $env:FUYA_CACHE_DIR=Join-Path $work 'phase37/runtime-cache'
 [void][IO.Directory]::CreateDirectory($env:FUYA_CACHE_DIR)
 if($CpuBudget){Invoke-FuyaCpuBudget;return}
@@ -336,6 +500,23 @@ if($Acceptance){
             [int]$_.sprite_count -ne 1 -or [int]$_.sprite_bytes -ne 4
         }).Count){throw 'Unexpected sprite residency after re-upload'}
         Copy-Item -LiteralPath $graphic.FullName -Destination "$history/residency.csv"
+        $runtime=Join-Path $graphic.DirectoryName 'runtime'
+        foreach($name in 'summary','frames','gpu','physics'){
+            $row=Get-Item -LiteralPath "$runtime/$name.csv"
+            if($row.LastWriteTimeUtc -lt $started -or !$row.Length){throw "Missing runtime record $name"}
+            Copy-Item -LiteralPath $row.FullName -Destination "$history/runtime-$name.csv"
+        }
+        $sum=Import-Csv "$history/runtime-summary.csv"
+        $frames=@(Import-Csv "$history/runtime-frames.csv")
+        $switches=@($frames | Where-Object { [int]$_.reload -eq 1 })
+        if([double]$sum.seconds -lt 20 -or [long]$sum.ticks -lt 1 -or [long]$sum.rp_steps -lt 1 -or
+            [long]$sum.ticks -ne [long]$sum.lua_calls -or [long]$sum.physics_steps -ne [long]$sum.ticks -or
+            [int]$sum.frames -ne $frames.Count -or $switches.Count -lt 1 -or [long]$sum.async_assets -lt 1 -or
+            [int]$sum.reloads -ne $switches.Count -or [int]$sum.gpu_valid -lt 1 -or
+            @($switches | Where-Object { [int]$_.model_uploads -or [int]$_.texture_uploads -or
+                ![int]$_.texture_hits -or ![int]$_.model_hits }).Count){
+            throw 'Runtime workload missed a subsystem or reuploaded an unchanged embedded asset'
+        }
     }
     foreach($name in 'core','headless','full'){Copy-Item -LiteralPath (Join-Path $reports "$name.xml") -Destination $history}
     foreach($profile in 'headless','full'){
@@ -524,7 +705,7 @@ try {
             $gallery=(Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt') |
                 Where-Object {$_ -like 'FUYA_GALLERY:PATH=*'}) -replace '^FUYA_GALLERY:PATH=',''
             if($gallery -and (Test-Path -LiteralPath (Join-Path $gallery 'fort.glb'))){
-                $required+=@('gallery_editor','gallery_route','gallery_player','gallery_study','gallery_residency')
+                $required+=@('gallery_editor','gallery_route','gallery_player','gallery_study','gallery_residency','gallery_runtime')
             }
         }
         $passed=@($suite.testsuite.testcase|Where-Object {$_.status -eq 'run' -and !$_.failure -and !$_.skipped}|ForEach-Object {$_.name})
@@ -562,6 +743,7 @@ try {
         Assert-FuyaHeadlessBuild $receipt $testExe
         $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$build/tested.json" -Encoding UTF8
     }
+    if($RuntimeSeconds){Invoke-FuyaRuntimeStress}
     if($buildKind -in 'full','player'){
         $folder=if($PlayerOnly){"player-$version"}else{"bin-$version"}
         & $cmake --install $build --config Release --prefix (Join-Path $work $folder)
@@ -572,5 +754,6 @@ try {
     $env:TMP=$oldTmp
 }
 }finally{
+    $env:FUYA_TRACE_STEPS=$oldTrace
     $env:FUYA_CACHE_DIR=$oldCache
 }

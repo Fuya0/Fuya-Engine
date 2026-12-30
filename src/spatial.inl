@@ -920,7 +920,10 @@ struct MapPool {
     }
     ID3D11ShaderResourceView* projectMap(const studio::Project& p,const std::string& key,bool srgb,bool baseColor=false){
         auto* a=key.empty()?nullptr:p.asset(key);
-        return a&&a->kind==studio::Kind::Image?get(key,a->data,srgb,a->decoded.get(),baseColor,a->decoded):nullptr;
+        if(!a||a->kind!=studio::Kind::Image)return nullptr;
+        std::shared_ptr<const void> owner=a->mappedRevision;
+        if(!owner)owner=a->decoded;
+        return get(key,a->data,srgb,a->decoded.get(),baseColor,owner);
     }
 };
 struct Surface {
@@ -1209,10 +1212,12 @@ struct Model {
     unsigned seen{};
     bool streamed{},normalized{};
     bool refreshSource(const studio::Asset& asset){
-        // Streamed geometry is immutable. A reload obtains a fresh shared
-        // object, even if its size and filename match the previous model.
+        // A new view of the same embedded source gets new CPU objects.
+        // Share the GPU revision only while that original EXE token lives;
+        // mutable imports retain their per-decode invalidation behavior.
         if(asset.parsedGltf||asset.parsedObj){
-            std::shared_ptr<const void> handle=asset.parsedGltf;
+            std::shared_ptr<const void> handle=asset.mappedRevision;
+            if(!handle)handle=asset.parsedGltf;
             if(!handle)handle=asset.parsedObj;
             if(streamed&&prepared.lock()==handle)return false;
             prepared=handle;streamed=true;
@@ -2613,6 +2618,10 @@ struct Programs {
     ID3D12PipelineState* pipeline(DxBridge& dx,const char* vs,const char* ps,Layout mode,bool skin=false,bool indexed=false){
         auto& state=programs[{vs,ps,UINT(mode)+(skin?4u:0u)+(indexed?8u:0u)}];
         if(state)return state.Get();
+        // Programs::init only creates compute pipelines. Measure lazy
+        // graphics shader/PSO creation too, without timing steady-state hits.
+        const auto pipelineStart=std::chrono::steady_clock::now();
+        const auto hits=shaderCounters.hits.load(),misses=shaderCounters.misses.load();
         constexpr auto data=DXGI_FORMAT_R32G32B32A32_FLOAT;
         constexpr auto per=D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
         const D3D12_INPUT_ELEMENT_DESC layout[]={
@@ -2661,6 +2670,10 @@ struct Programs {
             if(pixel=="temporal"){p.NumRenderTargets=2;p.RTVFormats[1]=linearZ;}
         }
         state=dx.cache.graphics(dx.device.Get(),p,roots[mode].bytes.Get());
+        dx.pacing.pipelineInitMs+=std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-pipelineStart).count();
+        dx.pacing.shaderHits+=shaderCounters.hits.load()-hits;
+        dx.pacing.shaderMisses+=shaderCounters.misses.load()-misses;
         return state.Get();
     }
 };
@@ -3021,7 +3034,15 @@ class Renderer {
         using namespace native;
         if(!pipelines_)pipelines_=std::make_shared<Programs>();
         auto& p=*pipelines_;
-        p.init(dx);
+        if(!p.ready){
+            const auto start=std::chrono::steady_clock::now();
+            const auto hits=shaderCounters.hits.load(),misses=shaderCounters.misses.load();
+            p.init(dx);
+            dx.pacing.pipelineInitMs+=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-start).count();
+            dx.pacing.shaderHits+=shaderCounters.hits.load()-hits;
+            dx.pacing.shaderMisses+=shaderCounters.misses.load()-misses;
+        }
         auto& slot=*dx.slot;
         dx.load.update(timer.results());
         slot.owners.emplace_back(pipelines_);

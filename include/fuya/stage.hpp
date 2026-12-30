@@ -22,10 +22,14 @@ public:
     void play(std::string_view asset);
     void stop();
     StreamProfile streaming() const;
+    // Adopt an already prepared view at a frame boundary. Retire at most
+    // one CPU batch per stage and leave the current view active if busy.
+    bool tryAdopt(Stage& prepared);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::future<void> releasing_;
 };
 
 } // namespace fuya::studio

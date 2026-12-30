@@ -219,6 +219,8 @@ struct SkyRate {
 
 struct FramePacing {
     double fenceMs{},acquireMs{},allocatorMs{};
+    double pipelineInitMs{};
+    unsigned shaderHits{},shaderMisses{};
     unsigned depth{},nativeDraws{},asyncDispatches{},psoHits{},psoMisses{};
     unsigned limit{},after{},changes{},textureReuse{},textureImports{};
     std::uint64_t nativeResidentBytes{};

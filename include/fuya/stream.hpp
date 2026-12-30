@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fuya/project.hpp"
+#include <future>
 
 namespace fuya::studio {
 
@@ -59,6 +60,9 @@ public:
     // Cancel queued tickets, release resident data and retain cache policy.
     // World-owned scenery and pages remain valid for other readers.
     void unload();
+    // Unbind on the caller. Only CPU-owned payloads can leave the owner
+    // thread. An empty future means there was no active batch to release.
+    [[nodiscard]] std::future<void> unloadAsync();
     // Optional first-scene request. Call once before bind/view, for example
     // while opening the graphics device. Returns true if background work
     // was accepted. Required first-scene data bypasses the speculative

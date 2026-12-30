@@ -51,11 +51,37 @@ std::wstring wide(std::string_view source) {
     return result;
 }
 
+// One normal scheduling level for interactive 3D playback. Never modify
+// process priority, the worker pool, an externally tuned thread, or power
+// settings. Restore the original level when paused, unfocused or exiting.
+class FramePriority {
+    int original_=GetThreadPriority(GetCurrentThread());
+    bool raised_{};
+    bool available_=original_==THREAD_PRIORITY_NORMAL;
+public:
+    FramePriority(){
+        wchar_t value[2]{};
+        if(GetEnvironmentVariableW(L"FUYA_FRAME_PRIORITY",value,2)==1&&value[0]==L'0')
+            available_=false;
+    }
+    void active(bool run){
+        if(!available_||raised_==run)return;
+        const auto thread=GetCurrentThread();
+        if(GetThreadPriority(thread)!=(raised_?THREAD_PRIORITY_ABOVE_NORMAL:original_)){
+            available_=false;
+            return;
+        }
+        if(SetThreadPriority(thread,run?THREAD_PRIORITY_ABOVE_NORMAL:original_))raised_=run;
+        else if(run)available_=false;
+    }
+    ~FramePriority(){active(false);}
+};
+
 struct Options {
     bool replay{},smoke{},invalid{};
     bool compare{},walk{},adaptiveWalk{},poolWalk{};
 #if FUYA_TEST_ROUTES
-    unsigned soakSeconds{};
+    unsigned soakSeconds{},runtimeSeconds{};
     bool stress{},benchmark{},summit{},album{},study{},firstWin{},firstLoss{};
     bool flow{},reactor{},sky{},blank3D{},ruins{},arena{},valley{},dawn{},resume{},mist{},mistLoad{};
 #else
@@ -70,6 +96,16 @@ struct Options {
             if(arg==L"--replay"){replay=true;continue;}
             if(arg==L"--smoke"){smoke=true;continue;}
 #if FUYA_TEST_ROUTES
+            if(arg==L"--stress-runtime"){
+                if(count!=3||i!=1){invalid=true;continue;}
+                const std::wstring_view value=args[++i];
+                if(value.empty()||value.size()>4||value.find_first_not_of(L"0123456789")!=value.npos)
+                    {invalid=true;continue;}
+                runtimeSeconds=unsigned(std::stoul(std::wstring(value)));
+                if(!runtimeSeconds||runtimeSeconds>7200)invalid=true;
+                walk=true;
+                continue;
+            }
             summit |= arg==L"--bench-summit";
             album |= arg==L"--views-summit";
             benchmark |= arg==L"--bench-frost"||summit||album;
@@ -603,6 +639,216 @@ struct FrameBudget {
     }
 };
 
+#if FUYA_TEST_ROUTES
+// The exported scene runs through the regular player loop, including the
+// 120 Hz clock, Stage, real swap chain and device timing queries. CSV rows
+// own no game, stream or GPU resources. Memory usage stays bounded on soaks.
+struct RuntimeTrace {
+    RuntimeStress load;
+    std::ofstream frames,gpu,summary;
+    const unsigned requested;
+    using Stamp=std::int64_t;
+    static Stamp now(){
+        LARGE_INTEGER value{};
+        QueryPerformanceCounter(&value);
+        return value.QuadPart;
+    }
+    static ULONG64 cycles(){
+        ULONG64 value{};
+        if(!QueryThreadCycleTime(GetCurrentThread(),&value))
+            throw std::runtime_error("Cannot query main thread cycles");
+        return value;
+    }
+    static Stamp frequency(){
+        LARGE_INTEGER value{};
+        if(!QueryPerformanceFrequency(&value)||value.QuadPart<=0)
+            throw std::runtime_error("No performance clock");
+        return value.QuadPart;
+    }
+    const Stamp freq=frequency();
+    const DWORD thread=GetCurrentThreadId();
+    Stamp origin{},firstPresent{},simulationAt{},previous{},input{},assets{},update{},draw{},record{},present{},nextLoad{},queued{},nextStats{};
+    ULONG64 cycleBegin{},cycleUpdate{},cycleDraw{},cyclePresent{};
+    std::uint64_t count{},valid{},wins{},reloads{},requests{},loaded{},totalTicks{},totalSteps{},calls{},rpSteps{};
+    std::unique_ptr<Stage> incoming;
+    bool swapped{},started{};
+    double elapsed{},dropped{},lastDropped{},waitBefore{},loadMs{};
+    unsigned prepared{};
+    SIZE_T privateBytes{},workingBytes{};
+    DWORD handles{};
+    double ms(Stamp interval)const{return 1000.*double(interval)/double(freq);}
+    explicit RuntimeTrace(unsigned seconds):requested(seconds){
+        const fs::path dir=".codex/qa/runtime";
+        fs::create_directories(dir);
+        auto open=[&](std::ofstream& f,const char* name){
+            f.exceptions(std::ios::failbit|std::ios::badbit);
+            f.open(dir/name,std::ios::trunc);
+            f.setf(std::ios::fixed,std::ios::floatfield);
+            f.precision(6);
+        };
+        open(summary,"summary.csv");
+        open(frames,"frames.csv");
+        open(gpu,"gpu.csv");
+        frames<<"frame,qpc_begin,qpc_end,qpc_freq,thread_id,wall_ms,elapsed_s,"
+                "qpc_input,qpc_assets,qpc_update,qpc_draw,qpc_record,qpc_present,"
+                "cycle_begin,cycle_update,cycle_draw,cycle_present,cycle_end,"
+                "logging_ms,input_ms,asset_ms,update_ms,begin_ms,record_ms,present_ms,"
+                "physics_ms,rp_ms,adventure_ms,script_ms,ticks,physics_steps,rp_steps,bodies,contacts,"
+                "barriers,reclaimed,lua_calls,lua_updates,script_count,lua_bytes,dropped_ms,"
+                "draws,triangles,render_edge,resolve_edge,backend,software,gpu_status,"
+                "fence_ms,acquire_ms,allocator_ms,queue_depth,native_draws,command_lists,"
+                "request,reload,load_ms,async_assets,async_jobs,pending_bytes,decoded_bytes,resident_bytes,"
+                "asset_wait_ms,texture_uploads,model_uploads,texture_bytes,mesh_bytes,target_bytes,"
+                "memory_sample,private_bytes,working_bytes,handles,win,tour,scene,score,"
+                "cold,active_s,texture_hits,model_hits,pipeline_init_ms,shader_hits,shader_misses,pso_hits,pso_misses,thread_priority\n";
+        gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
+             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib\n";
+    }
+    void start(){
+        previous=origin=now();
+    }
+    double simulationDelta(){
+        // Start play at the first real image. CPU/GPU startup is retained
+        // as a separate full frame, never charged as missed simulation.
+        if(!firstPresent)return 0.;
+        const auto sample=now();
+        const double delta=ms(sample-simulationAt)*.001;
+        simulationAt=sample;
+        return delta;
+    }
+    void begin(){
+        input=now();
+        cycleBegin=cycles();
+        load.beginRuntimeSample();
+    }
+    void service(Stage& stage,const Project& p,int scene){
+        assets=now();
+        swapped=started=false;
+        loadMs=0;
+        prepared=0;
+        if(firstPresent&&!incoming&&assets>=nextLoad){
+            // A separate stream owns the pending decodes. Keep displaying
+            // the old stage until its replacement is ready to be consumed.
+            queued=assets;
+            incoming=std::make_unique<Stage>();
+            incoming->load(p);
+            if(!incoming->beginLoad(p,scene))
+                throw std::runtime_error("Runtime stream refused background work");
+            ++requests;started=true;
+            nextLoad=queued+10*freq;
+        }
+        if(incoming){
+            const auto state=incoming->streaming();
+            if(!state.pending){
+                if(state.prefetchFailures||!state.asyncTasks||!state.asyncAssets||
+                   !state.readyBytes||!state.readyDecodedBytes||state.next!=scene)
+                    throw std::runtime_error("Incomplete runtime import");
+                if(stage.tryAdopt(*incoming)){
+                    prepared=state.asyncAssets;
+                    loadMs=ms(now()-queued);
+                    incoming.reset();
+                    swapped=true;
+                    ++reloads;loaded+=prepared;
+                }else if(assets-queued>30*freq)throw std::runtime_error("Asset retirement timeout");
+            }else if(assets-queued>30*freq)throw std::runtime_error("Runtime import stalled");
+        }
+        waitBefore=stage.streaming().waitMs;
+        cycleUpdate=cycles();update=now();
+    }
+    void render(){cycleDraw=cycles();draw=now();}
+    void submit(){cyclePresent=cycles();present=now();}
+    bool finishFrame(const Canvas& canvas,const Stage& stage,const Game& game,const FixedClock& clock){
+        const Stamp end=now();
+        const auto cycleEnd=cycles();
+        const auto t=canvas.gpuTiming();
+        const auto pacing=canvas.framePacing();
+        const auto stream=stage.streaming();
+        const auto& world=game.world();
+        if(t.frame!=count+1||!t.passes||!t.draws||!t.triangles||!canvas.spatialResolution())
+            throw std::runtime_error("Missing 3D submission or lost graphics device");
+        if(stream.scene!=world.sceneId||!stream.residentBytes||!stream.decodedBytes||
+           stream.peakDecodedBytes>stream.budget.decodedBytes||stream.bindFailures||stream.prefetchFailures)
+            throw std::runtime_error("Incomplete streaming view");
+        const bool win=world.phase==Phase::Won;
+        if((win&&world.score!=3)||world.phase==Phase::Lost||world.time>30.f)
+            throw std::runtime_error("Runtime court route diverged");
+        ++count;
+        if(win)++wins;
+        load.endRuntimeSample(t.frame);
+        const auto& s=load.runtimeSample();
+        totalTicks+=s.ticks;totalSteps+=s.physicsSteps;calls+=s.luaCalls;rpSteps+=s.rpSteps;
+        if(s.ticks>4||s.luaUpdates!=s.luaCalls)
+            throw std::runtime_error("Runtime step or script count mismatch");
+        const auto skip=(clock.dropped()-lastDropped)*1000.;
+        lastDropped=clock.dropped();
+        dropped+=skip;
+        if(count==1){
+            firstPresent=simulationAt=end;
+            nextLoad=firstPresent+2*freq;
+        }
+        elapsed=ms(end-firstPresent)*.001;
+        const bool sample=end>=nextStats;
+        if(sample){
+            PROCESS_MEMORY_COUNTERS_EX mem{};
+            if(!K32GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem),sizeof(mem))||
+               !GetProcessHandleCount(GetCurrentProcess(),&handles))
+                throw std::runtime_error("Cannot sample runtime memory");
+            privateBytes=mem.PrivateUsage;
+            workingBytes=mem.WorkingSetSize;
+            nextStats=end+freq;
+        }
+        // Query completion is asynchronous. Use the GPU's submission ID,
+        // never the current frame or a zero substituted for a missing value.
+        for(const auto& v:canvas.resolvedTimings()){
+            if(v.status==GpuStatus::Valid&&v.passes&&v.totalMs>0)++valid;
+            gpu<<v.frame<<','<<t.frame<<','<<int(v.status)<<','<<v.totalMs<<','<<v.spatialMs<<','
+               <<v.prepareMs<<','<<v.shadowMs<<','<<v.opaqueMs<<','<<v.postMs<<','
+               <<v.health.busyPct<<','<<v.health.clockMHz<<','<<v.health.temperatureC<<','
+               <<v.health.localUsedMiB<<','<<v.health.localBudgetMiB<<'\n';
+        }
+        const auto pending=incoming?incoming->streaming().pendingBytes:0;
+        // Consecutive end-of-Present boundaries include instrumentation.
+        // Each column from logging_ms to present_ms is disjoint. The
+        // physics/script details are nested in update_ms; fence_ms is
+        // nested in GPU submission and is not additive either.
+        frames<<t.frame<<','<<previous<<','<<end<<','<<freq<<','<<thread<<','<<ms(end-previous)<<','<<ms(end-origin)*.001<<','
+              <<input<<','<<assets<<','<<update<<','<<draw<<','<<record<<','<<present<<','
+              <<cycleBegin<<','<<cycleUpdate<<','<<cycleDraw<<','<<cyclePresent<<','<<cycleEnd<<','
+              <<ms(input-previous)<<','<<ms(assets-input)<<','<<ms(update-assets)<<','<<ms(draw-update)<<','
+              <<ms(record-draw)<<','<<ms(present-record)<<','<<ms(end-present)<<','
+              <<s.componentMs<<','<<s.rpMs<<','<<s.physicsMs<<','<<s.scriptMs<<','<<s.ticks<<','
+              <<s.physicsSteps<<','<<s.rpSteps<<','<<s.bodies<<','<<s.contacts<<','<<s.barriers<<','
+              <<s.reclaimed<<','<<s.luaCalls<<','<<s.luaUpdates<<','<<s.scriptCount<<','<<s.luaBytes<<','<<skip<<','
+              <<t.draws<<','<<t.triangles<<','<<canvas.spatialResolution()<<','<<t.reconstructedEdge<<','
+              <<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','<<int(t.status)<<','
+              <<pacing.fenceMs<<','<<pacing.acquireMs<<','<<pacing.allocatorMs<<','<<pacing.depth<<','
+              <<pacing.nativeDraws<<','<<t.work.commandLists<<','<<started<<','<<swapped<<','<<loadMs<<','
+              <<prepared<<','<<(swapped?stream.asyncTasks:0)<<','<<pending<<','<<stream.decodedBytes<<','
+              <<stream.residentBytes<<','<<stream.waitMs-waitBefore<<','<<t.cache.textureUploads<<','
+              <<t.cache.modelUploads<<','<<t.cache.textureGpuBytes<<','<<t.cache.meshGpuBytes<<','
+              <<t.viewTargetBytes<<','<<sample<<','<<privateBytes<<','<<workingBytes<<','<<handles<<','
+              <<win<<','<<wins+!win<<','<<world.sceneId<<','<<world.score<<','
+              <<(count==1)<<','<<elapsed<<','<<t.cache.textureHits<<','<<t.cache.modelHits<<','
+              <<pacing.pipelineInitMs<<','<<pacing.shaderHits<<','<<pacing.shaderMisses<<','
+              <<pacing.psoHits<<','<<pacing.psoMisses<<','<<GetThreadPriority(GetCurrentThread())<<'\n';
+        if(sample){frames.flush();gpu.flush();}
+        previous=end;
+        if(elapsed<requested)return false;
+        frames.close();gpu.close();load.finishRuntimeSamples();
+        if(!totalTicks||!calls||!rpSteps||(requested>=10&&!reloads)||(requested>=60&&!wins))
+            throw std::runtime_error("Runtime coverage incomplete");
+        summary<<"seconds,frames,ticks,physics_steps,rp_steps,lua_calls,wins,requests,reloads,async_assets,"
+                 "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds\n"
+               <<elapsed<<','<<count<<','<<totalTicks<<','<<totalSteps<<','<<rpSteps<<','<<calls<<','
+               <<wins<<','<<requests<<','<<reloads<<','<<loaded<<','<<valid<<','<<dropped<<','
+               <<freq<<','<<thread<<','<<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','
+               <<count-1<<','<<ms(firstPresent-origin)<<','<<ms(end-origin)*.001<<'\n';
+        summary.close();
+        return true;
+    }
+};
+#endif
+
 int run(HINSTANCE instance, const Options& options) {
     const bool smoke=options.smoke;
     InputReplay replay;
@@ -621,6 +867,14 @@ int run(HINSTANCE instance, const Options& options) {
         throw std::runtime_error(error.empty() ? "Missing or invalid embedded game project" : error);
     }
 
+#if FUYA_TEST_ROUTES
+    std::unique_ptr<RuntimeTrace> trace;
+    if(options.runtimeSeconds){
+        fs::create_directories(".codex/qa/runtime");
+        prepareRuntimeStress(project);
+        trace=std::make_unique<RuntimeTrace>(options.runtimeSeconds);
+    }
+#endif
     Game game;
     if (!game.start(project, error)) {
         if (options.replay) replay.record(0, World{}, error);
@@ -747,10 +1001,21 @@ int run(HINSTANCE instance, const Options& options) {
     auto measuredAt=last;
 #if FUYA_TEST_ROUTES
     auto previousEnd=last;
-#endif
+    if(trace)trace->start();
+    FixedClock clock=trace?FixedClock(120,4):FixedClock(120);
+#else
     FixedClock clock(120);
+#endif
     int frame = 0;
+    FramePriority scheduling;
+    bool interactive=!smoke;
+#if FUYA_TEST_ROUTES
+    interactive=interactive||bool(trace);
+#endif
     while (!window.quit) {
+#if FUYA_TEST_ROUTES
+        if(trace)trace->begin();
+#endif
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) window.quit = true;
@@ -772,10 +1037,17 @@ int run(HINSTANCE instance, const Options& options) {
             if (!game.start(project, error)) throw std::runtime_error(error);
             window.paused = window.restart = false;
             window.clearInput();
-            clock.reset();
-            last = Timer::now();
+#if FUYA_TEST_ROUTES
+            // Count every re-entry in the wall-clock simulation debt.
+            if(!trace)
+#endif
+            {
+                clock.reset();
+                last = Timer::now();
+            }
         }
 #if FUYA_TEST_ROUTES
+        if(trace)trace->service(stage,project,game.world().sceneId);
         if(options.compare){
             auto tap=[&](WPARAM key){
                 SendMessageW(window.handle,WM_KEYDOWN,key,0);
@@ -812,7 +1084,7 @@ int run(HINSTANCE instance, const Options& options) {
                 if(frame==220)SendMessageW(window.handle,WM_KEYDOWN,'W',0);
             }
         }
-        if(options.walk&&!options.stress&&frame==36)SendMessageW(window.handle,WM_KEYDOWN,'W',0);
+        if(options.walk&&!trace&&!options.stress&&frame==36)SendMessageW(window.handle,WM_KEYDOWN,'W',0);
         if(options.mistLoad&&frame==6)SendMessageW(window.handle,WM_KEYDOWN,'C',0);
         if(options.mistLoad&&frame==7)SendMessageW(window.handle,WM_KEYUP,'C',0);
         if(options.resume&&frame==7)SendMessageW(window.handle,WM_KEYDOWN,'C',0);
@@ -839,9 +1111,15 @@ int run(HINSTANCE instance, const Options& options) {
 #endif
         const auto now = Timer::now();
         if (options.replay) replay.begin(frame);
-        const double seconds = (options.walk || options.replay) ? 1.0/30 : smoke ? 1.0 / 60 : std::chrono::duration<double>(now - last).count();
+        const double seconds =
+#if FUYA_TEST_ROUTES
+            trace ? trace->simulationDelta() :
+#endif
+            (options.walk || options.replay) ? 1.0/30 : smoke ? 1.0 / 60 : std::chrono::duration<double>(now - last).count();
         last = now;
         const bool background=!smoke&&GetForegroundWindow()!=window.handle;
+        scheduling.active(interactive&&!background&&!window.paused&&!menu.open&&
+                          game.world().space.enabled&&presented);
         if(background&&presented){
             clock.reset();MsgWaitForMultipleObjects(0,nullptr,FALSE,100,QS_ALLINPUT);
             last=Timer::now();continue;
@@ -879,6 +1157,12 @@ int run(HINSTANCE instance, const Options& options) {
                     }
                 }
                 window.cancelDrag=false;
+#if FUYA_TEST_ROUTES
+                if(trace){
+                    input.up=game.world().time>=1.2f;
+                    trace->load.tick(game,dt,input);
+                }else
+#endif
                 game.tick(dt,input);
                 if (const auto failure = game.error(); !failure.empty()) {
                     if (options.replay) replay.record(frame, game.world(), failure);
@@ -948,6 +1232,7 @@ int run(HINSTANCE instance, const Options& options) {
         }
 #endif
 #if FUYA_TEST_ROUTES
+        if(trace)trace->render();
         const auto startDraw=options.walk?Timer::now():previousEnd;
         if(options.stress&&frame%12==0){
             const auto device=canvas.device();
@@ -966,6 +1251,7 @@ int run(HINSTANCE instance, const Options& options) {
             continue;
         }
 #if FUYA_TEST_ROUTES
+        if(trace)trace->record=RuntimeTrace::now();
         const auto afterBegin=options.walk?Timer::now():previousEnd;
 #endif
         const bool adapting=automatic&&!album&&(!smoke||options.adaptiveWalk);
@@ -1232,6 +1518,9 @@ int run(HINSTANCE instance, const Options& options) {
             }
             complete=++frame==72;
         }
+        else if(trace){
+            ++frame;
+        }
         else if(options.walk){
             if(++frame>400)throw std::runtime_error("Court route timeout");
             complete=game.world().phase!=Phase::Playing;
@@ -1243,11 +1532,17 @@ int run(HINSTANCE instance, const Options& options) {
             canvas.savePng(L".codex/qa/player.png");
         }
 #if FUYA_TEST_ROUTES
+        if(trace)trace->submit();
         const auto startPresent=options.walk?Timer::now():previousEnd;
 #endif
         canvas.end(!smoke);presented=true;
 #if FUYA_TEST_ROUTES
-        if(options.walk&&!options.stress){
+        if(trace){
+            complete=trace->finishFrame(canvas,stage,game,clock);
+            if(!complete&&game.world().phase==Phase::Won){
+                frame=0;window.restart=true;appliedScene=-1;
+            }
+        }else if(options.walk&&!options.stress){
             // Wall time is separate from the synthetic fixed input clock. Do not
             // skip draws, read back screenshots, or force an idle GPU on this path.
             auto done=Timer::now();
@@ -1405,7 +1700,7 @@ int run(HINSTANCE instance, const Options& options) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     fuya::diagnostics::install(fuya::diagnostics::Host::Player);
     const Options options;
-    if(options.invalid){std::fputs("Invalid route duration (1..1800 seconds).\n",stderr);return 2;}
+    if(options.invalid){std::fputs("Invalid route arguments (court 1..1800 s, runtime 1..7200 s).\n",stderr);return 2;}
 #if !FUYA_TEST_ROUTES
     if(options.unsupported){
         constexpr auto message="Unsupported player option. This build only accepts --smoke and --replay.\n";

@@ -53,7 +53,17 @@ jobs:
           persist-credentials: false
       - name: Compile runtime and verify compatibility, physics and stability
         if: matrix.profile == 'headless'
-        run: ./scripts/build.ps1 -Headless
+        run: |
+          ./scripts/build.ps1 -Headless -TraceSteps
+          $dir = '.codex/build-headless/.codex/qa/stability'
+          $expected = [int](Import-Csv "$dir/stability.csv").ticks
+          $timeline = @(Import-Csv "$dir/phases.csv")
+          if ($expected -lt 384 -or $timeline.Count -ne $expected) { throw 'Missing physics timing samples' }
+          foreach ($row in $timeline) {
+            $total = [long]$row.sync_qpc + [long]$row.prepare_qpc + [long]$row.warm_qpc + [long]$row.collision_qpc + [long]$row.solve_qpc + [long]$row.finish_qpc
+            if ($total -ne [long]$row.qpc_end - [long]$row.qpc_begin -or [long]$row.qpc_freq -le 0) { throw 'Invalid physics timeline' }
+          }
+          Write-Host "Verified $expected physics samples"
       - name: Build both hosts and run noninteractive editor regressions
         if: matrix.profile == 'desktop'
         run: |

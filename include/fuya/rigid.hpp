@@ -176,6 +176,9 @@ struct Simulation {
     bool sleeping(int id) const;
     void allowSleep(bool);
     const SolverStats& stats()const{return stats_;}
+    // Explicitly opt in on the simulation being investigated. No clock or
+    // thread-cycle queries are made on the default path.
+    void setStepTracing(bool enabled){traceSteps_=enabled;}
     // 0 = automatic. The calling thread participates. This is an upper
     // bound, never a requirement for making forward progress.
     void setWorkers(unsigned limit){workerLimit_=std::min(limit,8u);}
@@ -208,7 +211,7 @@ struct Simulation {
     std::vector<int> overlap(V3 center,float radius,int ignore=0) const;
     std::vector<Contact> events;
 private:
-    bool spatial_{},jumpHeld_{},canSleep_{true};
+    bool spatial_{},jumpHeld_{},canSleep_{true},traceSteps_{};
     SolverStats stats_{};
     unsigned workerLimit_{};
     // Value semantics are deliberate. Rewind must restore the same impulses,

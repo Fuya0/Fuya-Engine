@@ -1378,6 +1378,7 @@ Project unpack(View bytes, bool fromExecutable=false) {
         if (fromExecutable && (a.kind==Kind::Image || a.kind==Kind::Mesh)) {
             require(!blob.empty(),"内嵌图片或模型为空");
             a.mapped=blob; // Validate and decode on the first scene that uses it.
+            a.mappedRevision=std::make_shared<const std::string_view>(blob);
         } else {
             a.data.assign(blob);
             checkAsset(a);
@@ -1413,8 +1414,13 @@ void addResource(const fs::path& file, std::string& pack) {
 // The stream owns this copy. Neither the mutable editor document nor the
 // executable's immutable asset directory is changed by background preparation.
 void prepareStreamAsset(Asset& asset, std::size_t& remaining) {
+    // Copies may have acquired edited data or a different mapping. Never
+    // transfer the original EXE revision to such a view, even at equal size.
+    if(asset.mappedRevision&&(!asset.data.empty()||asset.mapped.data()!=asset.mappedRevision->data()||
+                              asset.mapped.size()!=asset.mappedRevision->size()))
+        asset.mappedRevision.reset();
     if (!asset.mapped.empty()) {
-        asset.data.assign(asset.mapped);
+        if(asset.data.empty())asset.data.assign(asset.mapped);
         asset.mapped={};
     }
     checkAsset(asset,&asset,&remaining);

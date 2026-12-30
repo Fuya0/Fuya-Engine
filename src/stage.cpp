@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -1480,6 +1481,19 @@ struct Stage::Impl {
 
 Stage::Stage() : impl_(std::make_unique<Impl>()) {}
 Stage::~Stage() = default;
+
+bool Stage::tryAdopt(Stage& prepared) {
+    if(this==&prepared)return false;
+    const auto state=prepared.streaming();
+    if(state.pending||!state.readyBytes||state.prefetchFailures)return false;
+    if(releasing_.valid()){
+        if(releasing_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return false;
+        releasing_.get();
+    }
+    impl_.swap(prepared.impl_);
+    releasing_=prepared.impl_->stream.unloadAsync();
+    return true;
+}
 
 void Stage::load(const Project& project) {
     stop();

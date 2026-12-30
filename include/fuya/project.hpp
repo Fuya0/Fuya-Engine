@@ -33,6 +33,10 @@ struct Asset {
     std::shared_ptr<const GltfModel> parsedGltf{};
     std::shared_ptr<const std::vector<Vertex3D>> parsedObj{};
     std::shared_ptr<const ImagePixels> decoded{};
+    // Only the running module can mint a revision. This tiny source token
+    // stays alive while SceneStream replaces decompressed objects. Its view
+    // is never created from an editable buffer or a temporary file mapping.
+    std::shared_ptr<const std::string_view> mappedRevision{};
 };
 enum class Rigid { Off, Static, Dynamic };
 enum class Surface { Flat, Alloy, Plasma, Reactor, Glass };
@@ -403,6 +407,21 @@ struct World {
     std::vector<ScriptMessage> console; // active scene only, bounded per tick
 };
 namespace physics {
+// Optional per-step instrumentation. QPC counts are elapsed wall time, not
+// nanoseconds. Thread cycles refer to the calling thread only. Do not convert
+// cycles to time using a nominal clock. Zero frequency means no valid sample.
+struct StepPhase {
+    std::uint64_t qpc{},cycles{};
+};
+struct StepTrace {
+    unsigned tid{};
+    std::uint64_t qpcBegin{},qpcEnd{},qpcFrequency{},threadCycles{};
+    StepPhase sync{},prepare{},warm{},collision{},solve{},finish{};
+    // Time inside atomic::wait, nested in warm/solve. A call can complete
+    // without an OS context switch. Reclaimed work is never charged as wait.
+    std::uint64_t waitQpc{},waitCycles{};
+    unsigned waitCalls{};
+};
 // Per public step. Work counters accumulate across substeps. Occupancy and
 // convergence describe the last substep, with the resulting sleep state.
 struct SolverStats {
@@ -411,6 +430,7 @@ struct SolverStats {
     float maxPenetration{},maxResidual{};
     unsigned workers{1},parallelBatches{},colors{},serialRows{},parallelRows{};
     unsigned reclaimedLanes{},blockingBarriers{},assistedBatches{};
+    StepTrace trace{};
 };
 }
 
@@ -420,6 +440,9 @@ struct RuntimeProfile {
     float scriptMs{}, physicsMs{};
     std::size_t luaBytes{}, scriptCount{}, luaCalls{};
     physics::SolverStats solver{};
+    // Subset of physicsMs, excludes controller and camera updates.
+    float rpMs{};
+    unsigned rpSteps{};
 };
 struct PhysicsHistory {
     int first{},cursor{},last{};
@@ -505,6 +528,32 @@ private:
     bool fileKey_{},debugEnabled_{};
     void updateSave(bool automatic);
 };
+
+#if defined(FUYA_TEST_ROUTES) && FUYA_TEST_ROUTES
+// Windowed integration test only. The adventure uses its native RP3D
+// simulation. Component contacts below come from an isolated load probe
+// driven on the same thread by the same fixed-step clock.
+struct RuntimeSample {
+    unsigned ticks{},physicsSteps{},contacts{},bodies{},luaCalls{},scriptCount{},barriers{},reclaimed{},rpSteps{};
+    std::size_t luaBytes{};
+    std::uint64_t luaUpdates{};
+    double physicsMs{},scriptMs{},componentMs{},rpMs{};
+};
+void prepareRuntimeStress(Project&);
+class RuntimeStress {
+public:
+    RuntimeStress();
+    ~RuntimeStress();
+    void beginRuntimeSample();
+    void tick(Game&,float seconds,const Pad&);
+    void endRuntimeSample(std::uint64_t frame);
+    RuntimeSample runtimeSample() const;
+    void finishRuntimeSamples();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+#endif
 
 // Project .fuya document plus editable files under assets/.
 bool saveProject(const Project&,const fs::path& document,std::string& error);

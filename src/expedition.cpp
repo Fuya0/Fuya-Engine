@@ -1,6 +1,7 @@
 #include "expedition.hpp"
 #include "fuya/gltf.hpp"
 #include "space_game.hpp"
+#include <chrono>
 #include <cmath>
 
 namespace fuya::studio {
@@ -417,7 +418,7 @@ bool prepareExpedition(World& w,const Scene& scene,Dynamics& dyn,const World* pr
     w.lives=f.actors.front().hp;
     camera(w,scene,dyn,*m.find(f.player),0);return true;
 }
-void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,float dt){
+void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,float dt,RuntimeProfile& cost){
     auto& f=w.expedition;auto& m=w.space;
     w.atlas=m.frontier.enabled&&p.atlas;
     if(w.atlas){
@@ -447,7 +448,13 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
         if(!f.actors.empty()&&!f.actors.front().hp)animate(w,*m.find(f.player),f.actors.front(),Motion3D::Death,dt);
         return;
     }
-    if(!f.player){dyn.step(m,dt);return;}
+    auto advancePhysics=[&]{
+        const auto begin=std::chrono::steady_clock::now();
+        dyn.step(m,dt);
+        cost.rpMs+=std::chrono::duration<float,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        ++cost.rpSteps;
+    };
+    if(!f.player){advancePhysics();return;}
     if(f.freeze>0){decay(f.freeze,dt);return;}
     auto& hero=*m.find(f.player);auto& user=f.actors.front();
     if((scene.story.entry||scene.story.boss||w.journal.gear)&&adventureInput(w,scene,dyn,hero,p,dt)){
@@ -491,7 +498,7 @@ void advanceExpedition(World& w,const Scene& scene,Dynamics& dyn,const Pad& p,fl
             animate(w,o,a,sprint?Motion3D::Sprint:Motion3D::Run,dt,sprint?1.38f:1.f);
         }else animate(w,o,a,Motion3D::Idle,dt);
     }
-    dyn.step(m,dt);
+    advancePhysics();
     if(m.coordinates.enabled)recenter(w,&dyn,originStep(m,hero.pos));
     for(auto& a:f.actors)if(a.hp>0){
         auto& o=*m.find(a.id);

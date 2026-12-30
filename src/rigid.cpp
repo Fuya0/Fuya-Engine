@@ -4,6 +4,15 @@
 #include <numbers>
 #include <atomic>
 #include <bit>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <cfenv>
 #if defined(_M_X64) || defined(__SSE2__)
 #include <immintrin.h>
@@ -601,6 +610,64 @@ struct StepEnvironment {
 #endif
 };
 
+// QPC bounds can be joined directly to a scheduler trace. Only the caller
+// reads or writes the profile. A cycle counter is not a duration: stalls,
+// CPU frequency and time spent running helper threads affect it differently.
+struct StepTimer {
+    StepTrace& trace;
+    StepPhase first{},last{};
+    bool enabled{};
+    static StepPhase now(){
+#ifdef _WIN32
+        LARGE_INTEGER qpc{};
+        ULONG64 cycles{};
+        if(QueryPerformanceCounter(&qpc)&&QueryThreadCycleTime(GetCurrentThread(),&cycles))
+            return {static_cast<std::uint64_t>(qpc.QuadPart),cycles};
+#endif
+        return {};
+    }
+    StepTimer(StepTrace& sample,bool active):trace(sample),enabled(active){
+        if(enabled)last=first=now();
+    }
+    void mark(StepPhase& phase){
+        if(!enabled)return;
+        const auto current=now();
+        if(!first.qpc||current.qpc<last.qpc||current.cycles<last.cycles){
+            enabled=false;
+            trace={};
+            return;
+        }
+        phase.qpc+=current.qpc-last.qpc;
+        phase.cycles+=current.cycles-last.cycles;
+        last=current;
+    }
+    void synced(){
+        // reset() clears SolverStats on a dimension change. Publish the
+        // starting metadata only after that optional reset.
+        mark(trace.sync);
+#ifdef _WIN32
+        if(enabled){
+            LARGE_INTEGER frequency{};
+            if(!QueryPerformanceFrequency(&frequency)||frequency.QuadPart<=0){
+                trace={};enabled=false;return;
+            }
+            trace.qpcBegin=first.qpc;
+            trace.qpcFrequency=static_cast<std::uint64_t>(frequency.QuadPart);
+            trace.tid=GetCurrentThreadId();
+        }
+#endif
+    }
+    ~StepTimer(){
+        // This object was created before the step's vector scratch space.
+        // Charge its cleanup and the final substep's writeback as well.
+        mark(trace.finish);
+        if(enabled){
+            trace.qpcEnd=last.qpc;
+            trace.threadCycles=last.cycles-first.cycles;
+        }
+    }
+};
+
 // Borrow workers for a group of solver passes. A helper arriving late
 // can take part in the next colour. Never wait for a task still in the queue.
 #if defined(_MSC_VER)
@@ -704,7 +771,18 @@ public:
             if(spin<2048){pause();continue;}
             auto value=s.finished.fetch_or(sealed,std::memory_order_acq_rel)|sealed;
             while(value!=(sealed|target)){
-                s.finished.wait(value,std::memory_order_acquire);
+                if(stats.trace.qpcFrequency){
+                    // A barrier that completes before entering wait counts
+                    // towards blockingBarriers but never towards waitCalls.
+                    const auto begin=StepTimer::now();
+                    s.finished.wait(value,std::memory_order_acquire);
+                    const auto end=StepTimer::now();
+                    if(begin.qpc&&end.qpc>=begin.qpc&&end.cycles>=begin.cycles){
+                        stats.trace.waitQpc+=end.qpc-begin.qpc;
+                        stats.trace.waitCycles+=end.cycles-begin.cycles;
+                        ++stats.trace.waitCalls;
+                    }else stats.trace.qpcFrequency=0;
+                }else s.finished.wait(value,std::memory_order_acquire);
                 value=s.finished.load(std::memory_order_acquire);
             }
             ++stats.blockingBarriers;
@@ -3091,6 +3169,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
     stats_={};
     events.clear();
     if(!std::isfinite(dt)||dt<=0)return;
+    StepTimer timer(stats_.trace,traceSteps_);
     dt=std::min(dt,.25f);
     if(spatial_!=world.space.enabled)reset(world);
     else{
@@ -3098,6 +3177,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
         if(!checkCapacity(world,error))throw std::length_error(error);
         sync(world);
     }
+    timer.synced();
     auto& terrain=world.space.terrain;
     const bool onTerrain=spatial_&&world.space.scripted&&soil_.prepare(terrain);
     Body ground;
@@ -3251,6 +3331,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
     };
     auto advanceAll=[&](float time){for(auto& b:bodies_)if(!b.asleep)integrate(b,time);};
     for(int s=0;s<steps;++s){
+        if(s)timer.mark(stats_.trace.finish);
         // A distant river should not keep every stack in the scene awake.
         for(auto& b:bodies_)if(b.mode==1){
             b.disturbed=false;
@@ -3268,6 +3349,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
         for(auto& b:bodies_)if(b.mode==1&&!b.asleep)control(b,spatial_,pad,jump&&s==0,h);
         for(const auto& water:pools)for(auto& b:bodies_)if(b.mode==1)immerse(b,water,h);
         if(spatial_)driveVehicles(world,pad,h);
+        timer.mark(stats_.trace.prepare);
         for(auto& link:links){
             auto& j=*link.joint;
             j.motorImpulse=j.axialImpulse=0;
@@ -3325,6 +3407,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
         }
         for(auto& b:bodies_)bound(b,spatial_);
 
+        timer.mark(stats_.trace.warm);
         float remaining=h;
         sweptStarts.clear();continuous=true;
         // At each solid impact move the whole scene to time of impact, solve
@@ -3422,6 +3505,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
             }
             rows.push_back({i,j,row});
         }
+        timer.mark(stats_.trace.collision);
         supports_.clear();
         {
             team.recruit(workerLimit_,rows.size());
@@ -3524,6 +3608,7 @@ void Simulation::step(World& world,const Pad& pad,float dt){
                 if(pass+1>=projections&&(error<1e-5f||!links.empty()||!supported.empty()))break;
             }
         }
+        timer.mark(stats_.trace.solve);
         for(const auto& item:rows){
             auto& a=bodies_[item.a];auto& b=bodies_[item.b];
             const auto& row=item.row;

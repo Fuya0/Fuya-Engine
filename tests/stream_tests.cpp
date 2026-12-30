@@ -1,6 +1,7 @@
 #include "fuya/gltf.hpp"
 #include "fuya/stream.hpp"
 #include <windows.h>
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -479,6 +480,49 @@ void lifecycleCycles(){
     std::cout<<"Resource lifecycle: "<<replaced<<" generations, 0 retained image owners\n";
 }
 
+void immutableRevisions(const Project& p){
+    SceneStream first,second;
+    const auto* a=first.bind(p,p).asset("title.png");
+    const auto* b=second.bind(p,p).asset("title.png");
+    check(a&&b&&a->decoded&&b->decoded&&a->decoded!=b->decoded&&a->mappedRevision&&
+          a->mappedRevision==b->mappedRevision,"independent decode with shared GPU revision");
+    std::weak_ptr<const ImagePixels> pixels=a->decoded;
+    first.unload();
+    check(pixels.expired(),"GPU revision retained decoded pixels");
+    first.reset(p);
+    const auto* model=first.bind(p,p.scenes.front()).asset("ranger.glb");
+    check(model&&model->parsedGltf&&model->mappedRevision==p.asset("ranger.glb")->mappedRevision&&
+          model->mappedRevision!=b->mappedRevision,"immutable models require distinct revisions");
+
+    std::weak_ptr<const GltfModel> oldModel=model->parsedGltf;
+    auto released=first.unloadAsync();
+    check(released.valid()&&!first.profile().residentBytes,"outgoing stream still bound");
+    check(!first.unloadAsync().valid(),"empty stream queued for release twice");
+    first.reset(p);
+    check(first.bind(p,p).asset("title.png")->decoded!=nullptr,"cannot reuse retiring stream");
+    released.get();
+    check(oldModel.expired(),"retirement signal preceded model release");
+    auto copy=p;
+    auto it=std::find_if(copy.assets.begin(),copy.assets.end(),[](const Asset& a){return a.name=="title.png";});
+    check(it!=copy.assets.end()&&it->mappedRevision,"mapped fixture");
+    auto& image=*it;
+    // Corrupt a byte without changing size. A copied token cannot outlive an edit.
+    image.data.assign(image.mapped);
+    image.data[0]=0;
+    // Verify stale mapped bytes do not mask the invalid editable replacement.
+    bool rejected=false;
+    try{first.bind(copy,copy);}catch(const std::exception&){rejected=true;}
+    check(rejected,"edited bytes bypassed validation");
+    image.data.assign(image.mapped);
+    first.reset(copy);
+    check(!first.bind(copy,copy).asset("title.png")->mappedRevision,"editable data inherited mapped revision");
+    image.data.clear();
+    std::string replacement{image.mapped};
+    image.mapped=replacement;
+    first.reset(copy);
+    check(!first.bind(copy,copy).asset("title.png")->mappedRevision,"replacement mapping inherited revision");
+}
+
 void exported(const Project& p) {
     std::wstring self(32768,L'\0');
     const auto n=GetModuleFileNameW(nullptr,self.data(),DWORD(self.size()));
@@ -508,7 +552,7 @@ int main(int argc,char** argv) {
         if (argc==2 && std::string_view(argv[1])=="--embedded") {
             Project p;std::string error;
             if (!embeddedProject(p,error,true)) throw std::runtime_error(error);
-            test(p);budgetAndReclaim(p);startup(p);
+            test(p);budgetAndReclaim(p);startup(p);immutableRevisions(p);
             for (auto& a : p.assets) {
                 if (a.kind==Kind::Lua) check(!a.data.empty() && a.mapped.empty(),"global Lua");
                 else check(a.data.empty() && !a.mapped.empty(),"source remains mapped");
