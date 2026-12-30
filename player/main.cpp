@@ -1029,7 +1029,7 @@ struct RuntimeTrace {
             const auto source=pacing.fenceReason?pacing.fenceFrame:0;
             const auto& prior=recentGpu[source%recentGpu.size()];
             const bool matched=source&&prior.frame==source&&source<t.frame;
-            stalls<<t.frame<<','<<ms(end-previous)<<','<<ms(draw-update)<<','<<s.physicsMs<<','
+            stalls<<t.frame<<','<<ms(end-previous)<<','<<ms(draw-update)<<','<<s.componentMs<<','
                   <<ms(record-draw)<<','<<ms(present-record)<<','<<ms(end-present)<<','<<pacing.fenceMs<<','
                   <<pacing.fenceDeferrals<<','<<source<<','<<matched<<',';
             if(matched)stalls<<prior.totalMs<<','<<prior.solidMs<<','<<prior.foliageMs<<','<<prior.postMs;

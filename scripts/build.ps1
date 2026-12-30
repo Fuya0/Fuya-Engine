@@ -294,6 +294,40 @@ namespace Fuya {
 "@
 }
 
+function Test-FuyaStallTrace([string]$data,[long]$expected) {
+    # Single streaming join on capture order. Keep just one frame and one event
+    # live even during a multi-hour soak. Both files contain only numeric data.
+    $frames=[IO.File]::OpenText("$data/frames.csv")
+    try {
+        $events=[IO.File]::OpenText("$data/stalls.csv")
+        try {
+            $cols=$frames.ReadLine().Split(',')
+            $fields=$events.ReadLine().Split(',')
+            $map=foreach($name in 'frame','wall_ms','update_ms','physics_ms','begin_ms','record_ms','present_ms','fence_ms','reload'){
+                $a=[array]::IndexOf($cols,$name)
+                $b=[array]::IndexOf($fields,$name)
+                if($a -lt 0 -or $b -lt 0){return $false}
+                [pscustomobject]@{frame=$a;event=$b}
+            }
+            $seen=0
+            while($null -ne ($line=$frames.ReadLine())){
+                $head=$line.Split([char]',',7)
+                if($head.Count -lt 7){return $false}
+                if($head[0] -eq '1' -or [double]$head[5] -le 50){continue}
+                $event=$events.ReadLine()
+                if(!$event){return $false}
+                $left=$line.Split(',')
+                $right=$event.Split(',')
+                if($right.Count -ne $fields.Count -or $left.Count -ne $cols.Count){return $false}
+                foreach($pair in $map){
+                    if($left[$pair.frame] -cne $right[$pair.event]){return $false}
+                }
+                $seen++
+            }
+            return ($seen -eq $expected -and $null -eq $events.ReadLine())
+        } finally {$events.Dispose()}
+    } finally {$frames.Dispose()}
+}
 function Invoke-FuyaRuntimeStress {
     $started=[DateTime]::UtcNow
     $dir=Join-Path $work ('runtime/'+$version+'-'+$started.ToString('yyyyMMdd-HHmmss-fff'))
@@ -371,10 +405,8 @@ function Invoke-FuyaRuntimeStress {
         (!$TraceAllocations -or ($memory|Where-Object { $_.tag -eq 'graphics' -and [long]$_.allocations -gt 0 }|Select-Object -First 1)))
     $pinned=$null -eq $env:FUYA_DXGI_ADAPTER -or [long]$s.adapter_index -eq [int]$env:FUYA_DXGI_ADAPTER
     $direct=[long]$s.native_output -eq [long]$s.frames -and [long]$s.native_timing -eq [long]$s.frames
-    $stalls=[IO.File]::ReadLines("$data/stalls.csv")
-    $slow=0
-    foreach($line in $stalls){if($slow -or !$line.StartsWith('frame,')){$slow++}}
-    $valid=($slow -eq [long]$s.over50 -and $accounted -and $pinned -and (!$RequireNativeOutput -or $direct) -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
+    $traceMatches=Test-FuyaStallTrace $data ([long]$s.over50)
+    $valid=($traceMatches -and $accounted -and $pinned -and (!$RequireNativeOutput -or $direct) -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
         [long]$s.physics_steps -eq $steps -and [long]$s.lua_calls -eq [long]$s.ticks -and
         [long]$s.rp_steps -gt 0 -and [long]$s.reloads -gt 0 -and [long]$s.async_assets -gt 0 -and
         [long]$s.gpu_valid -gt 0 -and [int]$s.software -eq 0 -and
