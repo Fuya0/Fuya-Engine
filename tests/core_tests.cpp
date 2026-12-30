@@ -59,6 +59,15 @@ void testViewport() {
     check(wide.contains(wide.toWorld({240, 0})), "top left corner");
     check(!wide.contains(wide.toWorld({1680, 540})), "right bar");
 
+    // A rounded float scale must not move the top or left input boundary.
+    const auto fractional = Viewport::fit(800, 504, 800, 600);
+    check(fractional.dx == 64 && fractional.dy == 0 &&
+          fractional.contains(fractional.toWorld({64, 0})), "fractional height fit");
+    const auto rotated = Viewport::fit(504, 800, 600, 800);
+    check(rotated.dx == 0 && rotated.dy == 64 &&
+          rotated.contains(rotated.toWorld({0, 64})), "fractional width fit");
+    check(!Viewport::fit(800, 600, std::numeric_limits<float>::infinity(), 600).contains({}),
+          "reject infinite canvas");
     const auto tall = Viewport::fit(800, 900, 800, 600);
     check(tall.dx == 0 && tall.dy == 150, "tall aspect");
     check(!tall.contains(tall.toWorld({400, 750})), "bottom bar");

@@ -544,11 +544,17 @@ struct Viewport {
     static Viewport fit(int pixelWidth, int pixelHeight, float logicalWidth, float logicalHeight) {
         if (pixelWidth <= 0 || pixelHeight <= 0 || !(logicalWidth > 0) || !(logicalHeight > 0))
             return {};
-        const float w = static_cast<float>(pixelWidth), h = static_cast<float>(pixelHeight);
-        const float s = (std::min)(w / logicalWidth, h / logicalHeight);
-        if (s <= 0 || !std::isfinite(s)) return {};
-        return {s, (w - logicalWidth * s) * 0.5f, (h - logicalHeight * s) * 0.5f,
-                logicalWidth, logicalHeight};
+        // Derive the inset from the aspect ratio before rounding the scale.
+        // Otherwise a fused multiply-add can move the first input pixel outside.
+        const double w = pixelWidth, h = pixelHeight, lw = logicalWidth, lh = logicalHeight;
+        if (!std::isfinite(lw) || !std::isfinite(lh)) return {};
+        const double gap = w * lh - h * lw;
+        const double ratio = gap > 0 ? h / lh : w / lw;
+        if (ratio > (std::numeric_limits<float>::max)()) return {};
+        const float s = static_cast<float>(ratio);
+        if (!(s > 0)) return {};
+        return {s, gap > 0 ? static_cast<float>(0.5 * gap / lh) : 0.f,
+                gap < 0 ? static_cast<float>(-0.5 * gap / lw) : 0.f, logicalWidth, logicalHeight};
     }
 
     Vec2 toWorld(Vec2 pixelPoint) const { return (pixelPoint - Vec2{dx, dy}) / scale; }
