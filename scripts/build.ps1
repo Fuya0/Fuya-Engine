@@ -1,4 +1,4 @@
-param([switch]$HardwareMatrix,[ValidateRange(-1,99999)][int]$AdapterIndex=-1,[string[]]$HardwareReports,[switch]$RequireNativeOutput,
+param([switch]$HardwareMatrix,[string]$RecommendAdapter,[ValidateRange(-1,99999)][int]$AdapterIndex=-1,[string[]]$HardwareReports,[switch]$RequireNativeOutput,
     [switch]$TraceEtw,[switch]$TraceSystem,[switch]$RequireNativeFrame,[ValidateRange(1,15)][int]$HardwareRounds=1,[string]$ReferenceMatrix,
     [ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,[switch]$TraceAllocations,[switch]$RequireStable60,
     [switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
@@ -107,6 +107,36 @@ function Export-FuyaHardwareComparison([string[]]$paths) {
     $key|Set-Content "$folder/protocol.txt" -Encoding UTF8
     Write-Host "Hardware comparison $folder"
 }
+function Get-FuyaAdapterInventory {
+    $inventory=Join-Path $work ('hardware/'+[datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')+'-probe')
+    [void][IO.Directory]::CreateDirectory($inventory)
+    $app=Join-Path $build 'Release/FuyaPlayer.exe'
+    $probe=Start-Process -FilePath $app -WindowStyle Hidden -PassThru -WorkingDirectory $inventory -ArgumentList '--probe-adapters'
+    if(!$probe.WaitForExit(60000)){$probe.Kill();throw 'DXGI probe timeout'}
+    if($probe.ExitCode){throw 'DXGI probe failed'}
+    $available=@(Import-Csv "$inventory/.codex/qa/adapters.csv"|Where-Object {[int]$_.dx12 -eq 1 -and [int]$_.software -eq 0})
+    return [pscustomobject]@{path=$inventory;devices=$available}
+}
+
+if($RecommendAdapter){
+    if($PSBoundParameters.Count -ne 1){throw 'Request an adapter recommendation separately'}
+    $build=Join-Path $work 'build'
+    $inputMatrix=Get-Content -LiteralPath $RecommendAdapter -Raw -Encoding UTF8|ConvertFrom-Json
+    if($inputMatrix.protocol.content -ne (Get-FuyaContentId)){throw 'Gallery inputs changed. Rerun the hardware matrix.'}
+    $probe=Get-FuyaAdapterInventory
+    $devices=@($probe.devices|Group-Object vendor,device,subsystem,revision,dedicated_mib|ForEach-Object {$_.Group[0]})
+    $hosts=@(foreach($gpu in $devices){
+        [pscustomobject]@{index=[int]$gpu.index; host=(Get-FuyaMachine ([int]$gpu.vendor) ([int]$gpu.device))}
+    })
+    $list=Join-Path $probe.path 'devices.json'
+    $choice=Join-Path $probe.path 'recommendation.json'
+    ConvertTo-Json -InputObject $hosts -Depth 6|Set-Content -LiteralPath $list -Encoding UTF8
+    & python -B "$PSScriptRoot/benchmark.py" --recommend $RecommendAdapter --inventory $list --out $choice
+    if($LASTEXITCODE){throw 'No matching local benchmark. Re-run the matrix.'}
+    Get-Content -LiteralPath $choice -Encoding UTF8 -Raw|ConvertFrom-Json
+    return
+}
+
 if($HardwareReports){
     if($RuntimeSeconds -or $CpuBudget -or $Acceptance -or $StabilitySeconds -or $MemoryCheck){throw 'Compare saved hardware results separately'}
     Export-FuyaHardwareComparison $HardwareReports
@@ -142,13 +172,9 @@ function Write-FuyaHardwareSnapshot($s,[string]$dir,[string]$hash,[bool]$valid,[
     return $path
 }
 function Invoke-FuyaHardwareTrials {
-    $inventory=Join-Path $work ('hardware/'+[datetime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')+'-probe')
-    [void][IO.Directory]::CreateDirectory($inventory)
-    $app=Join-Path $build 'Release/FuyaPlayer.exe'
-    $probe=Start-Process -FilePath $app -WindowStyle Hidden -PassThru -WorkingDirectory $inventory -ArgumentList '--probe-adapters'
-    if(!$probe.WaitForExit(60000)){$probe.Kill();throw 'DXGI probe timeout'}
-    if($probe.ExitCode){throw 'DXGI probe failed'}
-    $available=@(Import-Csv "$inventory/.codex/qa/adapters.csv"|Where-Object {[int]$_.dx12 -eq 1 -and [int]$_.software -eq 0})
+    $probe=Get-FuyaAdapterInventory
+    $inventory=$probe.path
+    $available=$probe.devices
     if($AdapterIndex -ge 0){$available=@($available|Where-Object {[int]$_.index -eq $AdapterIndex})}
     if(!$available.Count){throw 'No supported physical DX12 adapter selected'}
     # Virtual displays may expose the same GPU multiple times. One run per

@@ -884,6 +884,24 @@ python -B scripts/benchmark.py --cpu .codex/build-core/Release/fuya_tests.exe --
 
 使用已授权的 Windows 实机执行硬件矩阵，保留 `.codex/hardware` 下的基线文件和 `.codex/runtime` 中的完整轨迹。对不同机器的摘要使用 `-HardwareReports`。回归比较要求两批主机配置、驱动、场景指纹、采集选项和轮数一致，每批只允许一种二进制。按设备比较中位数，平均 FPS 降幅超过 5%、1% Low 降幅超过 10% 或 P99 增幅超过 10% 均会失败。超过 50 ms 的帧数、围栏等待次数、连续超时次数、丢时以及各轮最长连续超时的最大值同时超过 20% 和一个计量单位的增幅时也会失败。之前全部稳定 60 Hz 的分组不允许退步。可额外传 `-RequireStable60` 强制每轮达标。
 
+根据同一台电脑至少三轮的普通硬件基准选择启动设备。优先满足所有轮次的 60 Hz 门槛，其次比较 1% Low、P99、最长连续超时与平均帧率。重新检测当前 DXGI 顺序，同时匹配 GPU、驱动、CPU、系统版本和场景指纹。设备信息不完整、驱动变化、数据不一致或夹带 ETW 的基准会被拒绝。
+
+```powershell
+$choice = ./scripts/build.ps1 -RecommendAdapter $baseline
+# 在推荐设备上独立复核
+./scripts/build.ps1 -SkipTests -AdapterIndex $choice.index -RuntimeSeconds 120 -TraceSteps -RequireNativeFrame
+# 将当前选卡仅传给这一轮编辑器进程
+$saved = $env:FUYA_DXGI_ADAPTER
+try {
+    $env:FUYA_DXGI_ADAPTER = [string]$choice.index
+    Start-Process -FilePath .codex/build/Release/FuyaEngine.exe
+} finally {
+    $env:FUYA_DXGI_ADAPTER = $saved
+}
+```
+
+这是基于以往实测的启动选项，运行中不会迁移已分配的 GPU 资源。外部争用变化后可重新测量。它不会更改系统图形首选项。
+
 ### Windows 时间线诊断
 
 ```powershell

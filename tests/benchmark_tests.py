@@ -39,6 +39,23 @@ class Benchmarks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.gpu([fixture(), row])
 
+    def test_selection_uses_device_not_ordinal_or_mean(self):
+        a,b = fixture(),fixture()
+        b['host']['gpu'].update(device=4,model='Other')
+        b['metrics'].update(mean=99,low=51,p99=19,bursts=8,longest=7)
+        matrix=bench.gpu([a,b]*3)
+        inv=[dict(index=0,host=b['host']),dict(index=3,host=a['host'])]
+        self.assertEqual(bench.recommend(matrix, inv)['index'],3)
+        inv[1]['index']=1
+        self.assertEqual(bench.recommend(matrix, inv)['index'],1)
+        with self.assertRaises(ValueError):
+            bench.recommend(matrix, inv[:1])
+        with self.assertRaises(ValueError):
+            bench.recommend(bench.gpu([a,b]), inv)
+        matrix['groups'][0]['median']['low']=999
+        with self.assertRaises(ValueError):
+            bench.recommend(matrix, inv)
+
     def test_coverage(self):
         for key, value in [('native', 4799), ('mean', float('nan')), ('p99', 0),
                            ('over50', -1), ('peak', 2), ('activeOnly', 4799),

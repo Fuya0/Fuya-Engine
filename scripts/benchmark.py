@@ -125,6 +125,43 @@ def compare(current, reference):
     return issues
 
 
+def recommend(matrix, inventory):
+    """Resolve a previous local sweep against today's DXGI order. Never set a global preference."""
+    require(matrix['schema']=='fuya.matrix.1' and not matrix.get('issues'), 'invalid baseline')
+    require(not matrix['protocol'].get('systemTrace') and matrix['protocol']['etw']=='off',
+            'use a matrix without ETW')
+    rows = []
+    for group in matrix['groups']:
+        for sample in group['samples']:
+            rows.append(dict(schema='fuya.runtime.1',valid=True,host=group['host'],metrics=sample,
+                             game=matrix['game'],protocol=matrix['protocol']))
+    audited = gpu(rows)
+    require(audited['groups']==matrix['groups'], 'matrix summaries do not match the recorded runs')
+    require(len({g['runs'] for g in audited['groups']})==1 and audited['groups'][0]['runs']>=3,
+            'compare at least three trials per adapter')
+    choices = []
+    seen = set()
+    for group in audited['groups']:
+        host = group['host']
+        card = host['gpu']
+        key = (card['vendor'],card['device'])
+        require(key not in seen and card['driver'] and card['driver']!='unknown'
+                and card['model']!='unknown' and host['cpu']['model']!='unknown',
+                'ambiguous or missing device identity')
+        seen.add(key)
+        matching = [r for r in inventory if r['host']==host]
+        require(len(matching)==1, 'hardware, driver or OS changed, rerun the matrix')
+        index = matching[0]['index']
+        require(type(index) is int and 0<=index<=99999, 'invalid DXGI ordinal')
+        m=group['median']
+        rank=(not group['stable60'], -m['low'], m['p99'], group['maxStreak'], -m['mean'], key)
+        choices.append((rank, dict(index=index, device=card, median=m, runs=group['runs'],
+                                   stable60=group['stable60'], maxStreak=group['maxStreak'])))
+    require(len(choices)==len(inventory) and len({c['index'] for _,c in choices})==len(choices),
+            'adapter inventory changed, rerun the matrix')
+    return min(choices, key=lambda pair: pair[0])[1]
+
+
 def split_wait(start, end, first, last):
     """Wall-clock overlap, not GPU occupancy or a claim about preemption."""
     if first <= 0 or last < first or start <= 0 or end < start:
@@ -225,13 +262,20 @@ def main():
     ap.add_argument('--frames',type=Path)
     ap.add_argument('--repeat',type=int,choices=range(1,16),default=3)
     ap.add_argument('--gpu',type=Path,nargs='+')
+    ap.add_argument('--recommend',type=Path)
+    ap.add_argument('--inventory',type=Path)
     ap.add_argument('--reference',type=Path)
     ap.add_argument('--strict60',action='store_true')
     a = ap.parse_args()
-    require(sum(map(bool,(a.cpu,a.frames,a.gpu)))==1 and (a.gpu or not (a.reference or a.strict60)),
+    require(bool(a.inventory)==bool(a.recommend), 'recommendation requires a live device inventory')
+    require(sum(map(bool,(a.cpu,a.frames,a.gpu,a.recommend)))==1 and (a.gpu or not (a.reference or a.strict60)),
             'select one benchmark')
     issues = []
-    if a.frames:
+    if a.recommend:
+        require(a.out.resolve() not in (a.recommend.resolve(),a.inventory.resolve()), 'never replace inputs')
+        result = recommend(json.loads(a.recommend.read_text(encoding='utf-8-sig')),
+                           json.loads(a.inventory.read_text(encoding='utf-8-sig')))
+    elif a.frames:
         result = capture(a.frames)
         print('Frames',result['frames'],'counters',dict(result['stats']))
     elif a.cpu:
