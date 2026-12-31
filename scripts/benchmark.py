@@ -1,0 +1,263 @@
+"""Headless CPU sampling and strict DX12 hardware comparisons. Python 3.9+."""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+from pathlib import Path
+from statistics import median
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def number(value, positive=False):
+    require(type(value) in (int, float) and math.isfinite(value) and
+            (value > 0 if positive else value >= 0), 'invalid measurement')
+    return value
+
+
+def cpu_rows(text):
+    rows = list(csv.DictReader(text.lstrip('\ufeff').splitlines()))
+    require([v['mode'] for v in rows] == ['serial', 'one', 'auto'], 'missing scheduling mode')
+    for r in rows:
+        for k in r.keys() - {'arch', 'mode', 'platform'}:
+            r[k] = number(float(r[k]), True) if k.endswith('_ms') else number(int(r[k]))
+        require((r['schema'], r['items'], r['rounds'], r['visible']) == (1, 65536, 120, 149455),
+                'wrong work or result')
+        require(r['logical'] > 0 and all(r[k] == rows[0][k] for k in ('arch','platform','logical')),
+                'host changed')
+        require(r['median_ms'] <= r['p95_ms'] <= r['p99_ms'] <= r['max_ms'], 'bad quantiles')
+    return rows
+
+
+def cpu(exe, repeats):
+    runs = []
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    for _ in range(repeats):
+        out = subprocess.run([str(exe.resolve()), '--benchmark'], check=True, text=True,
+                             capture_output=True, timeout=120)
+        print(out.stdout.rstrip())
+        runs.append(cpu_rows(out.stdout))
+    require(digest == hashlib.sha256(exe.read_bytes()).hexdigest(), 'executable changed')
+    metrics = []
+    for group in zip(*runs):
+        require(all(all(r[k] == group[0][k] for k in ('platform','arch','logical','workers','mode'))
+                    for r in group), 'inconsistent host')
+        row = dict(group[0])
+        for k in ('median_ms','p95_ms','p99_ms','max_ms','submitted','inlined'):
+            row[k] = median(r[k] for r in group)
+        metrics.append(row)
+    return dict(schema='fuya.cpu.1', sha256=digest, samples=runs, medians=metrics,
+                speedup=metrics[0]['median_ms']/metrics[2]['median_ms'])
+
+
+def gpu(reports):
+    buckets = {}
+    protocol = None
+    binary = None
+    for d in reports:
+        p, m, h = d['protocol'], d['metrics'], d['host']
+        require(d['schema']=='fuya.runtime.1' and d['valid'] is True and
+                p['backend']==12 and p['scene']=='Court' and
+                all(re.fullmatch('[a-fA-F0-9]{64}', v) for v in (p['content'], d['game'])),
+                'unverified hardware capture')
+        require(type(p['steps']) is bool and type(p['audit']) is bool and
+                p['seconds']>=20 and p['bodies'] in (0,256,1024) and p['render']>0 and p['resolve']>0
+                and p['preset'] and p['etw'] in ('off','1','2'), 'invalid workload')
+        if protocol is None:
+            protocol, binary = p, d['game']
+        require(p==protocol and d['game']==binary, 'do not pool different builds or protocols')
+        n = m['frames']
+        require(type(n) is int and n>1 and n==m['native']==m['output']==m['timing']
+                and n-1==m['activeOnly']==m['hudFrames']==m['segmentedFrames'],
+                'missing native frame, HUD or command segment')
+        for k in ('mean','low','p99','peak'):
+            number(m[k], True)
+        require(m['peak']>=m['p99'] and m['low']<=m['mean']+.001, 'invalid percentiles')
+        for k in ('bursts','longest','over50','over100','fences50'):
+            require(type(m[k]) is int and 0<=m[k]<n, 'invalid event count')
+        require(m['over100']<=m['over50'] and bool(m['longest']>=2)==bool(m['bursts']),
+                'invalid stall distribution')
+        number(m['dropped'])
+        adapter = h['gpu']
+        require(adapter['vendor']>0 and adapter['device']>0 and adapter['model'] and h['cpu']['model']
+                and h['cpu']['logical']>0, 'unknown CPU or GPU')
+        identity = json.dumps(h, sort_keys=True, ensure_ascii=False)
+        buckets.setdefault(identity, []).append(m)
+    require(buckets, 'no hardware captures')
+    groups = []
+    for name, samples in sorted(buckets.items()):
+        stats = {k:median(m[k] for m in samples) for k in
+                 ('mean','low','p99','peak','over50','bursts','dropped','fences50')}
+        stable = all(m['mean']>=60 and m['low']>=60 and m['p99']<=1000/60 and
+                     m['bursts']==0 and m['dropped']==0 for m in samples)
+        groups.append(dict(host=json.loads(name), median=stats, runs=len(samples), samples=samples,
+                           maxStreak=max(m['longest'] for m in samples), stable60=stable))
+    return dict(schema='fuya.matrix.1', protocol=protocol, game=binary, groups=groups)
+
+
+def compare(current, reference):
+    require(current['schema']==reference['schema']=='fuya.matrix.1' and
+            current['protocol']==reference['protocol'], 'protocol mismatch')
+    require(len(current['groups'])==len(reference['groups']), 'adapter set changed')
+    issues = []
+    for a,b in zip(current['groups'], reference['groups']):
+        require(a['host']==b['host'] and a['runs']==b['runs'], 'host, driver or trial count changed')
+        label = a['host']['gpu']['model']
+        for k, ratio in [('mean', .95), ('low', .90), ('p99', 1.10)]:
+            now, prior = a['median'][k], number(b['median'][k], True)
+            if (now>ratio*prior if ratio>1 else now<ratio*prior):
+                issues.append(f'{label} {k} {prior} -> {now}')
+        for k in ('over50','bursts','fences50','dropped'):
+            now, prior = a['median'][k], number(b['median'][k])
+            if now>max(prior*1.2,prior+1):
+                issues.append(f'{label} {k} {prior} -> {now}')
+        if a['maxStreak']>max(b['maxStreak']*1.2,b['maxStreak']+1):
+            issues.append(f"{label} streak {b['maxStreak']} -> {a['maxStreak']}")
+        if b['stable60'] and not a['stable60']:
+            issues.append(f'{label} lost stable 60')
+    return issues
+
+
+def split_wait(start, end, first, last):
+    """Wall-clock overlap, not GPU occupancy or a claim about preemption."""
+    if first <= 0 or last < first or start <= 0 or end < start:
+        return None
+    before = max(0, min(end, first) - start)
+    after = max(0, end - max(start, last))
+    return before, end - start - before - after, after
+
+
+def capture(path):
+    """Join delayed results by submission serial with bounded look-ahead."""
+    import heapq
+    from collections import Counter
+    with (path/'summary.csv').open(encoding='utf-8-sig') as file:
+        totals, = csv.DictReader(file)
+    fields = ('native_only native_hud_draws native_hud_items native_hud_bytes native_hud_labels '
+              'copy_batches copy_regions copy_waits copy_bytes native_texture_uploads mip_draws '
+              'gpu_segments native_mesh_uploads field_reuse field_copies bridge_targets bridge_flushes').split()
+    stats, sums, hot = Counter(), Counter(), Counter()
+    recent, peaks = {}, []
+    hz = int(totals['qpc_freq'])
+    require(hz > 0, 'QPC unavailable')
+    with (path/'frames.csv').open(encoding='utf-8-sig') as file, (path/'gpu.csv').open(encoding='utf-8-sig') as query:
+        queries = iter(csv.DictReader(query))
+        result = next(queries,None)
+        prior = 0
+        for n, f in enumerate(csv.DictReader(file), 1):
+            require(n == int(f['frame']) and int(f['cold']) == (n==1), 'frame gap')
+            require(not prior or int(f['qpc_begin'])==prior, 'clock gap')
+            prior = int(f['qpc_end'])
+            while result and int(result['observed_frame'])<=n:
+                key = int(result['frame'])
+                require(key < n and key not in recent and int(result['observed_frame'])==n, 'query ordering')
+                if int(result['status'])==2:
+                    stats['valid'] += 1
+                    if int(result['gpu_start_qpc']) and int(result['gpu_end_qpc']) >= int(result['gpu_start_qpc']):
+                        stats['calibrated'] += 1
+                        recent[key]=result
+                result = next(queries,None)
+            if n%32 == 0:
+                recent={k:v for k,v in recent.items() if k>=n-32}
+            for field in fields:
+                value = int(f[field])
+                require(value>=0, 'negative counter')
+                sums[field] += value
+                if n>1:
+                    hot[field] += value
+            direct = int(f['native_draws']) and int(f['native_output'])
+            bridge = int(f['bridge_targets']) or int(f['bridge_flushes']) or int(f['bridge_lists'])
+            require(bool(int(f['native_only'])) == bool(direct and not bridge), 'inconsistent bridge counter')
+            if n==1:
+                continue
+            stats['hud'] += int(f['native_hud_draws'])>0
+            stats['split'] += int(f['gpu_segments'])>=2
+            wall = float(f['wall_ms'])
+            if wall>50:
+                stats['over50'] += 1
+            if not int(f['fence_reason']):
+                continue
+            a,b = int(f['wait_start_qpc']),int(f['wait_end_qpc'])
+            src = int(f['fence_source'])
+            require(int(f['qpc_draw']) <= a <= b <= int(f['qpc_record']) and 0<src<n, 'bad admission markers')
+            stats['waits'] += 1
+            data = recent.get(src)
+            if data is None:
+                stats['unknown'] += 1
+                continue
+            first,last = int(data['gpu_start_qpc']),int(data['gpu_end_qpc'])
+            parts = split_wait(a,b,first,last)
+            require(parts is not None, 'invalid calibration')
+            values = [v*1000/hz for v in parts]
+            stats['joined'] += 1
+            stats['endsAfterWait1ms'] += last>b+hz/1000
+            if b-a >= hz/60:
+                stats['lateWaits'] += 1
+                for k,v in zip(('beforeMs','overlapMs','afterMs'),values):
+                    stats[k] += v
+            entry = dict(frame=n, source=src, wallMs=wall, waitMs=(b-a)*1000/hz,
+                         gpuMs=float(data['gpu_ms']), beforeMs=values[0], overlapMs=values[1],
+                         afterMs=values[2], calibrationQpc=int(data['calibration_qpc']))
+            heapq.heappush(peaks, (b-a, n, entry))
+            if len(peaks)>12:
+                heapq.heappop(peaks)
+    require(result is None and n==int(totals['frames']), 'incomplete frames or queries')
+    require(all(sums[k]==int(totals[k]) for k in fields), 'frame sums disagree with summary')
+    for k,v in [('hud_frames',stats['hud']),('segmented_frames',stats['split']),
+                ('active_native_only',hot['native_only']),('active_bridge_flushes',hot['bridge_flushes']),
+                ('gpu_valid',stats['valid']),('over50',stats['over50'])]:
+        require(v==int(totals[k]), 'incorrect '+k)
+    return dict(schema='fuya.wait.1', frames=n, counters=sums, active=hot, stats=stats,
+                longest=[item for _,_,item in sorted(peaks, reverse=True)])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--out',type=Path,required=True)
+    ap.add_argument('--cpu',type=Path)
+    ap.add_argument('--frames',type=Path)
+    ap.add_argument('--repeat',type=int,choices=range(1,16),default=3)
+    ap.add_argument('--gpu',type=Path,nargs='+')
+    ap.add_argument('--reference',type=Path)
+    ap.add_argument('--strict60',action='store_true')
+    a = ap.parse_args()
+    require(sum(map(bool,(a.cpu,a.frames,a.gpu)))==1 and (a.gpu or not (a.reference or a.strict60)),
+            'select one benchmark')
+    issues = []
+    if a.frames:
+        result = capture(a.frames)
+        print('Frames',result['frames'],'counters',dict(result['stats']))
+    elif a.cpu:
+        result = cpu(a.cpu,a.repeat)
+    else:
+        require(len({v.resolve() for v in a.gpu})==len(a.gpu), 'duplicate capture')
+        result = gpu(json.loads(v.read_text(encoding='utf-8-sig')) for v in a.gpu)
+        for r in result['groups']:
+            print(r['host']['gpu']['model'],r['runs'],r['median'],'stable60',r['stable60'])
+        if a.reference:
+            require(a.reference.resolve()!=a.out.resolve(), 'never replace the reference')
+            issues = compare(result,json.loads(a.reference.read_text(encoding='utf-8-sig')))
+        if a.strict60 and not all(v['stable60'] for v in result['groups']):
+            issues.append('60 Hz budget exceeded')
+        result['issues'] = issues
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    if a.cpu and os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+            print('### Fuya scheduling · median of',a.repeat,'runs',file=f)
+            print('|Mode|Workers|Median (ms)|P99 (ms)|\n|---|---:|---:|---:|',file=f)
+            for r in result['medians']:
+                print(f"|{r['mode']}|{r['workers']}|{r['median_ms']:.3f}|{r['p99_ms']:.3f}|",file=f)
+    if issues:
+        raise SystemExit('\n'.join(issues))
+
+
+if __name__ == '__main__':
+    main()

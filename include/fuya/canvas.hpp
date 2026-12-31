@@ -25,7 +25,7 @@ struct RenderCacheStats {
     std::uint64_t materialBytes{},materialBudgetBytes{};
     // GPU texture chains, page tables and atlas; mesh/index; instance capacity.
     std::uint64_t textureGpuBytes{},meshGpuBytes{},instanceGpuBytes{};
-    // Extra encoded payload retained for mutable sources, and 16-bit savings.
+    // Retained mutable sources and pending LOD payloads, and 16-bit savings.
     std::uint64_t sourceCopyBytes{},indexBytesSaved{};
     unsigned textures{},models{},textureHits{},textureUploads{},modelHits{},modelUploads{};
     unsigned evictions{},denied{}; // automatic retirements; failed budget admissions
@@ -232,6 +232,17 @@ struct FramePacing {
     // A directly composed spatial frame may subsequently need a 2D HUD.
     // Track those operations independently from swap-chain presentation.
     unsigned nativePresent{},nativeTiming{},bridgeFlushes{},bridgeTargets{};
+    unsigned nativeHudDraws{},nativeHudItems{},nativeHudBytes{},nativeHudLabels{};
+    unsigned nativeTextureUploads{},mipDraws{};
+    // COPY submissions, regions and GPU queue waits. Segments count scene
+    // DIRECT/COMPUTE submissions, excluding COPY, HUD and readback.
+    unsigned copyBatches{},copyRegions{},copyWaits{},gpuSegments{},nativeMeshUploads{},fieldReuse{};
+    std::uint64_t copyBytes{},waitStartQpc{},waitEndQpc{};
+    // Actual frame execution, independent of the selected device. A bridge
+    // flush during cold asset creation is reported separately from hot frames.
+    bool nativeOnly()const{
+        return nativeDraws && nativePresent && !bridgeTargets && !bridgeFlushes && !bridgeLists;
+    }
     // An exact positive axis-aligned mapping is required. Leave letterbox,
     // partial clips, rotation and all editor sub-views to the 2D compositor.
     static bool covers(unsigned width,unsigned height,float x,float y,float w,float h,
@@ -281,9 +292,26 @@ struct FramePacing {
         return fenceStallMs>=timeoutMs?FenceStatus::Timeout:FenceStatus::Blocked;
     }
 };
+// A queue's ticks and host QPC have unrelated epochs. Convert deltas
+// only, in either direction. Zero denotes a missing or stale estimate.
+struct GpuClockSample {
+    std::uint64_t gpu{},cpu{},gpuHz{},qpcHz{};
+    std::uint64_t toQpc(std::uint64_t stamp) const {
+        if(!gpuHz||!qpcHz||!cpu)return 0;
+        const bool forward=stamp>=gpu;
+        const auto ticks=forward?stamp-gpu:gpu-stamp;
+        const double dt=double(ticks)/double(gpuHz);
+        if(dt>2. || qpcHz>(1ull<<52))return 0;
+        const auto delta=std::uint64_t(dt*double(qpcHz)+.5);
+        if(forward)return delta>~std::uint64_t{}-cpu ? 0 : cpu+delta;
+        return delta>=cpu ? 0 : cpu-delta;
+    }
+};
+
 struct GpuTiming {
     std::uint64_t frame{};
     GpuHealth health;
+    std::uint64_t gpuStartQpc{},gpuEndQpc{},calibratedQpc{};
     // For direct output, total spans the first scene command through any
     // overlays. Spatial phases describe the primary view. In a mixed frame
     // containing a later compatibility view the UI split is unavailable.

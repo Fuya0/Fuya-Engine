@@ -407,6 +407,7 @@ struct DrawStream {
 #include "materials.inl"
 #include "gpu_query.inl"
 #include "dx_bridge.inl"
+#include "dx_hud.inl"
 #include "spatial.inl"
 
 struct Halo {
@@ -438,6 +439,7 @@ struct Surface {
     std::map<unsigned,Layer> layers;
     ComPtr<ID3D11RenderTargetView> screen;
     GpuQueries counters;
+    NativeHud hud;
     SpatialPass spatial;
     Materials materials;
     Textures textures;
@@ -576,6 +578,8 @@ struct Surface {
     }
 
     void capture(std::wstring_view path);
+    void captureNative(std::wstring_view path);
+    void writePng(std::wstring_view path,BYTE* data,UINT stride);
 };
 
 void Surface::capture(std::wstring_view path) {
@@ -592,6 +596,71 @@ void Surface::capture(std::wstring_view path) {
     check(device->CreateTexture2D(&desc, nullptr, &staging), "D3D11 CreateTexture2D for PNG capture");
     immediate->CopyResource(staging.Get(), source.Get());
 
+    D3D11_MAPPED_SUBRESOURCE pixels{};
+    check(immediate->Map(staging.Get(),0,D3D11_MAP_READ,0,&pixels),"D3D11 Map for PNG capture");
+    struct Unmap {
+        ID3D11DeviceContext* context;
+        ID3D11Texture2D* texture;
+        ~Unmap(){context->Unmap(texture,0);}
+    } guard{immediate.Get(),staging.Get()};
+    writePng(path,static_cast<BYTE*>(pixels.pData),pixels.RowPitch);
+}
+
+// Explicit PNG requests are synchronous, unlike presentation. Capture the
+// actual swap target after HUD blending and leave it usable by later draws.
+void Surface::captureNative(std::wstring_view path){
+    auto* back=dx->active->target12.Get();
+    const auto source=back->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    dx->device->GetCopyableFootprints(&source,0,1,0,&layout,nullptr,nullptr,nullptr);
+    const UINT64 size=UINT64(layout.Footprint.RowPitch)*height;
+    if(layout.Offset||size>UINT_MAX||!size)throw GraphicsError("PNG footprint",E_INVALIDARG);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type=D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;buffer.Width=size;
+    buffer.Height=buffer.SampleDesc.Count=1;
+    buffer.DepthOrArraySize=buffer.MipLevels=1;
+    buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> staging;
+    check(dx->device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,
+          D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&staging)),"Create native capture buffer");
+    // On timeout, the frame owns the readback until deferred retirement.
+    dx->slot->retained.emplace_back(staging);
+    try{
+        auto* cmd=dx->slot->record(dx->device.Get(),6);
+        if(hud.pending())hud.record(*dx,cmd);
+        D3D12_RESOURCE_BARRIER transition{};
+        transition.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        transition.Transition={back,0,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmd->ResourceBarrier(1,&transition);
+        D3D12_TEXTURE_COPY_LOCATION src{},dst{};
+        src.pResource=back;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource=staging.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint=layout;
+        cmd->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        std::swap(transition.Transition.StateBefore,transition.Transition.StateAfter);
+        cmd->ResourceBarrier(1,&transition);
+        check(cmd->Close(),"Close native capture");
+        dx->submit(cmd);
+        check(dx->queue->Signal(dx->fence.Get(),++dx->sequence),"Signal native capture");
+        dx->wait(dx->sequence);
+    }catch(...){
+        lost=true;
+        throw;
+    }
+    dx->slot->retained.pop_back();
+    D3D12_RANGE range{0,SIZE_T(size)};
+    BYTE* pixels{};
+    check(staging->Map(0,&range,reinterpret_cast<void**>(&pixels)),"Map native capture");
+    struct Unmap {
+        ID3D12Resource* buffer;
+        ~Unmap(){D3D12_RANGE noWrite{};buffer->Unmap(0,&noWrite);}
+    } guard{staging.Get()};
+    writePng(path,pixels,layout.Footprint.RowPitch);
+}
+
+void Surface::writePng(std::wstring_view path,BYTE* data,UINT stride){
     auto* wic = textures.wic();
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapEncoder> encoder;
@@ -607,18 +676,10 @@ void Surface::capture(std::wstring_view path) {
     WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
     check(frame->SetPixelFormat(&format), "WIC SetPixelFormat");
     {
-        D3D11_MAPPED_SUBRESOURCE pixels{};
-        check(immediate->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &pixels), "D3D11 Map for PNG capture");
-        struct Unmap {
-            ID3D11DeviceContext* context;
-            ID3D11Texture2D* texture;
-            ~Unmap() { context->Unmap(texture, 0); }
-        } guard{immediate.Get(), staging.Get()};
         ComPtr<IWICBitmap> bitmap;
         ComPtr<IWICBitmapSource> converted;
         check(wic->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR,
-                                          pixels.RowPitch, pixels.RowPitch * height,
-                                          static_cast<BYTE*>(pixels.pData), &bitmap),
+                                          stride, stride * height, data, &bitmap),
               "WIC CreateBitmapFromMemory");
         check(WICConvertBitmapSource(format, bitmap.Get(), &converted), "WIC Convert RGB");
         check(frame->WriteSource(converted.Get(), nullptr), "WIC WriteSource");
@@ -720,12 +781,27 @@ struct Canvas::Impl {
         }
     }
 
+    NativeHud* hud(){
+        auto& f=frame(false);
+        if(!painting&&!f.lost&&f.dx&&f.dx->pacing.nativePresent&&
+           f.hud.prepare(*f.dx,f.painter.Get(),pendingClips))return &f.hud;
+        return nullptr;
+    }
     Surface& frame(bool paint=true) {
         if (!drawing) throw std::logic_error("Canvas drawing requires a successful begin()");
         if(paint&&!painting){
             // Delay acquiring the wrapped back buffer until a real 2D draw.
             // A full, opaque native view needs neither the clear nor DrawBitmap.
             auto& f=*surface;
+            // Preserve ordering if the caller switches to an unsupported
+            // effect, a second view, an editor layer or the PNG reader.
+            if(f.hud.pending()){
+                auto& dx=*f.dx;
+                auto* list=dx.slot->record(dx.device.Get(),5);
+                f.hud.record(dx,list);
+                check(list->Close(),"Close HUD before interop");
+                dx.submit(list);
+            }
             if(f.dx)f.dx->acquire(f.painter.Get());
             f.counters.compatibility(f.immediate.Get(),f.device.Get());
             auto* dc=f.painter.Get();
@@ -848,11 +924,12 @@ void Canvas::end(bool vsync) {
     try {
         if(impl_->painting)check(frame.painter->EndDraw(),"Direct2D EndDraw");
         ID3D12GraphicsCommandList* tail=nullptr;
-        if(frame.counters.directActive()){
+        if(frame.counters.directActive()||frame.hud.pending()){
             auto& dx=*frame.dx;
             tail=dx.slot->record(dx.device.Get(),4);
+            if(frame.hud.pending())frame.hud.record(dx,tail);
             frame.counters.end(frame.immediate.Get(),tail,dx.sequence+1);
-            check(tail->Close(),"Close native timestamp resolve");
+            check(tail->Close(),"Close native HUD and timestamp resolve");
         }else frame.counters.end(frame.immediate.Get());
         if (frame.lost) {
             if(frame.dx)impl_->legacy=true;
@@ -913,6 +990,7 @@ void Canvas::unclip() {
 
 void Canvas::rect(float x, float y, float w, float h, Color c, float radius) {
     if (w <= 0 || h <= 0 || c.a <= 0) return;
+    if(auto* hud=impl_->hud();hud&&hud->rect(x,y,w,h,c,radius))return;
     auto& f = impl_->frame();
     const auto bounds = D2D1::RectF(x, y, x + w, y + h);
     if (radius > 0) {
@@ -924,6 +1002,7 @@ void Canvas::rect(float x, float y, float w, float h, Color c, float radius) {
 
 void Canvas::outline(float x, float y, float w, float h, Color c, float weight, float radius) {
     if (w <= 0 || h <= 0 || weight <= 0 || c.a <= 0) return;
+    if(auto* hud=impl_->hud();hud&&hud->rect(x,y,w,h,c,radius,weight))return;
     auto& f = impl_->frame();
     const auto bounds = D2D1::RectF(x, y, x + w, y + h);
     if (radius > 0) {
@@ -935,12 +1014,14 @@ void Canvas::outline(float x, float y, float w, float h, Color c, float weight, 
 
 void Canvas::line(float x1, float y1, float x2, float y2, Color c, float weight) {
     if (weight <= 0 || c.a <= 0) return;
+    if(auto* hud=impl_->hud();hud&&hud->line(x1,y1,x2,y2,c,weight))return;
     auto& f = impl_->frame();
     f.painter->DrawLine({x1, y1}, {x2, y2}, f.color(c), weight);
 }
 
 void Canvas::circle(float x, float y, float radius, Color c) {
     if (radius <= 0 || c.a <= 0) return;
+    if(auto* hud=impl_->hud();hud&&hud->circle(x,y,radius,c))return;
     auto& f = impl_->frame();
     f.painter->FillEllipse(D2D1::Ellipse({x, y}, radius, radius), f.color(c));
 }
@@ -951,6 +1032,7 @@ void Canvas::ring(float x, float y, float radius, Color c, float weight) {
 
 void Canvas::ellipse(float x, float y, float rx, float ry, Color c, float weight, float degrees) {
     if (rx <= 0 || ry <= 0 || weight <= 0 || c.a <= 0) return;
+    if(auto* hud=impl_->hud();rx==ry&&hud&&hud->circle(x,y,rx,c,weight))return;
     auto& f = impl_->frame();
     Rotation rotation(f.painter.Get(), {x, y}, degrees);
     f.painter->DrawEllipse(D2D1::Ellipse({x, y}, rx, ry), f.color(c), weight);
@@ -958,6 +1040,7 @@ void Canvas::ellipse(float x, float y, float rx, float ry, Color c, float weight
 
 void Canvas::glow(float x, float y, float radius, Color center) {
     if (radius <= 0 || center.a <= 0) return;
+    if(auto* hud=impl_->hud();hud&&hud->circle(x,y,radius,center,0,true))return;
     auto& f = impl_->frame();
     auto* brush = f.halo(center);
     brush->SetOpacity(center.a);
@@ -976,6 +1059,7 @@ void Canvas::path(std::span<const Vec2> points, Color color, float thickness) {
 
 void Canvas::fillPath(std::span<const Vec2> points, Color color) {
     if (points.size() < 3 || color.a <= 0) return;
+    if(auto* hud=impl_->hud();hud&&hud->polygon(points,color))return;
     auto& f = impl_->frame();
     f.painter->FillGeometry(f.paths.get(points, true), f.color(color));
 }
@@ -1033,8 +1117,10 @@ void Canvas::sprite(ImageView image, float x, float y, float w, float h, unsigne
 void Canvas::text(std::wstring_view s, float x, float y, float w, float h, float size, Color c,
                   Align align, bool bold) {
     if (s.empty() || w <= 0 || h <= 0 || size <= 0 || c.a <= 0) return;
-    auto& f = impl_->frame();
+    auto& f = impl_->frame(false);
     auto* layout = impl_->labels.get(s, w, h, size, align, bold);
+    if(auto* hud=impl_->hud();hud&&hud->text(f.textures.wic(),layout,x,y,c))return;
+    impl_->frame();
     f.painter->DrawTextLayout({x, y}, layout, f.color(c));
 }
 
@@ -1067,6 +1153,7 @@ void Canvas::trimDrawingCache(){
     if(impl_->drawing)throw std::logic_error("Trim drawing resources between frames");
     impl_->labels.trim();
     if(auto& frame=impl_->surface){
+        frame->hud.trim();
         frame->textures.trim();
         frame->paths.trim();
     }
@@ -1234,7 +1321,9 @@ void Canvas::overlay(const std::function<void()>& draw) {
 }
 
 void Canvas::savePng(std::wstring_view path) {
-    impl_->frame().capture(path);
+    auto& f=impl_->frame(false);
+    if(f.dx&&f.dx->pacing.nativePresent&&!impl_->painting&&!f.lost)f.captureNative(path);
+    else impl_->frame().capture(path);
 }
 
 } // namespace fuya

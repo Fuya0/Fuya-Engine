@@ -380,6 +380,37 @@ void testTasks() {
         check(asyncChild&&blockedDrain&&ranges.submit([]{return std::this_thread::get_id();}).get()!=caller,
               "asynchronous child refused despite spare capacity or range context leaked");
     }
+    // Shared ranges can finish on the caller while helpers are starved.
+    // Every borrowed callback must be finished before the input is released.
+    for(unsigned helpers:{0u,1u,3u}){
+        TaskPool shared(helpers);
+        std::array<std::atomic<unsigned>,259> calls{};
+        for(int pass=0;pass<180;++pass){
+            auto input=std::make_unique<unsigned>(1u);
+            shared.parallelForShared(calls.size(),7,[&](size_t lo,size_t hi){
+                check(lo%7==0&&lo<hi&&hi<=lo+7,"shared chunk shape");
+                for(auto i=lo;i<hi;++i)calls[i].fetch_add(*input);
+                if(lo==7)shared.parallelForShared(5,2,[](auto,auto){});
+            });
+            input.reset();
+        }
+        shared.waitIdle();
+        for(auto& c:calls)check(c==180,"shared ranges duplicated or missing");
+        bool thrown=false;
+        try{shared.parallelForShared(500,1,[](auto lo,auto){if(lo==33)throw std::logic_error("job");});}
+        catch(const std::logic_error&){thrown=true;}
+        check(thrown,"shared range lost exception");
+        shared.setHelperLimit(0);
+        size_t last=0;
+        shared.parallelForShared((std::numeric_limits<size_t>::max)(),
+            (std::numeric_limits<size_t>::max)()/2+1,[&](auto,auto end){last=end;});
+        check(last==(std::numeric_limits<size_t>::max)(),"shared range overflow");
+        shared.close();
+        thrown=false;
+        try{shared.parallelForShared(3,1,[](auto,auto){});}
+        catch(const std::logic_error&){thrown=true;}
+        check(thrown,"closed range accepted");
+    }
     check(&taskPool() == &taskPool(), "shared scheduler identity");
 }
 
@@ -570,7 +601,7 @@ void benchmarkHardware() {
         for(std::size_t n=0;n<rounds+10;++n){
             std::fill(hits.begin(),hits.end(),~0u);
             auto start=std::chrono::steady_clock::now();
-            pool.parallelFor(count,1024,[&](std::size_t a,std::size_t b){
+            pool.parallelForShared(count,1024,[&](std::size_t a,std::size_t b){
                 for(auto i=a;i<b;++i)hits[i]=advance(i);
             });
             auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();

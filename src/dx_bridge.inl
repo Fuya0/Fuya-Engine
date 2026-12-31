@@ -1,5 +1,5 @@
-// Native D3D12 queue and flip chain. D3D11On12 is the interoperability
-// layer for the existing raster shaders, Direct2D HUD and ImGui overlays.
+// Native D3D12 queue and flip chain. D3D11On12 remains available for
+// compatibility views, asset preparation and the ImGui editor.
 #include "dx_rays.inl"
 
 struct DxBridge {
@@ -21,8 +21,12 @@ struct DxBridge {
     struct Slot {
         UINT64 pending{},frame{};
         ComPtr<ID3D12CommandAllocator> allocator,computeAllocator;
-        // The last list resolves timestamps after any interop overlay.
-        std::array<ComPtr<ID3D12GraphicsCommandList>,5> lists;
+        // 0..3 scene/compute, 4 HUD and timestamp tail, 5 HUD before interop,
+        // 6 capture, 7..11 additional scene segments.
+        std::array<ComPtr<ID3D12GraphicsCommandList>,12> lists;
+        ComPtr<ID3D12Resource> hudUpload;
+        BYTE* hudData{};
+        UINT hudSize{};
         ComPtr<ID3D12DescriptorHeap> tables,scratch;
         ComPtr<ID3D12Resource> upload;
         BYTE* cpu{};
@@ -318,6 +322,8 @@ struct DxBridge {
         if(admissionStart==Clock::time_point{}){
             const double priorWait=pacing.fenceMs;
             pacing={};warned=false;
+            LARGE_INTEGER qpc{};QueryPerformanceCounter(&qpc);
+            pacing.waitStartQpc=std::uint64_t(qpc.QuadPart);
             pacing.adapterIndex=adapterIndex;pacing.adapterVendor=adapterVendor;pacing.adapterDevice=adapterDevice;
             pacing.uma=uma;pacing.dedicatedMiB=dedicatedMiB;pacing.vrsTier=rateTier;
             admissionStart=entered;
@@ -354,6 +360,8 @@ struct DxBridge {
             ++pacing.fenceDeferrals;
             return false;
         }
+        LARGE_INTEGER qpc{};QueryPerformanceCounter(&qpc);
+        pacing.waitEndQpc=std::uint64_t(qpc.QuadPart);
         for(const auto& s:pool)if(s.pending>done)++pacing.after;
         admissionStart={};
         return true;

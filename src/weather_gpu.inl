@@ -2,34 +2,40 @@
 // hold large-scale cloud structure and the smaller erosion detail.
 struct CloudField {
     ComPtr<ID3D11ShaderResourceView> texture;
+    static constexpr UINT extent=64;
+    static std::vector<BYTE> density(){
+        constexpr int n=extent;
+        std::vector<unsigned char> data(n*n*n*2);
+        std::array<float,32*32*32> lattice;
+        unsigned seed=74790185;
+        for(auto& f:lattice){
+            seed=1664525u*seed+1013904223u;
+            f=float(seed>>8)/16777216.f;
+        }
+        auto value=[&](int x,int y,int z,int size){
+            int mask=size-1;
+            auto cell=[&](int i,int j,int k){return lattice[(i&mask)+32*(j&mask)+1024*(k&mask)];};
+            auto weight=[=](int i){float f=float((i*size)%n)/n;return f*f*(3-2*f);};
+            float u=weight(x),v=weight(y),w=weight(z);
+            int i=x*size/n,j=y*size/n,k=z*size/n;
+            auto mix=[](float a,float b,float t){return a+(b-a)*t;};
+            auto slice=[&](int a){
+                return mix(mix(cell(i,j,a),cell(i+1,j,a),u),mix(cell(i,j+1,a),cell(i+1,j+1,a),u),v);
+            };
+            return mix(slice(k),slice(k+1),w);
+        };
+        for(int z=0;z<n;++z)for(int y=0;y<n;++y)for(int x=0;x<n;++x){
+            float a=value(x,y,z,4),b=value(x,y,z,8),c=value(x,y,z,16),f=value(x,y,z,32);
+            auto index=2*(x+y*n+z*n*n);
+            data[index]=BYTE(255*(.58f*a+.27f*b+.15f*c));
+            data[index+1]=BYTE(255*(.61f*c+.39f*f));
+        }
+        return data;
+    }
     void prepare(ID3D11Device* d){
         if(!texture){
-            constexpr int n=64;
-            std::vector<unsigned char> data(n*n*n*2);
-            std::array<float,32*32*32> lattice;
-            unsigned seed=74790185;
-            for(auto& f:lattice){
-                seed=1664525u*seed+1013904223u;
-                f=float(seed>>8)/16777216.f;
-            }
-            auto value=[&](int x,int y,int z,int size){
-                int mask=size-1;
-                auto cell=[&](int i,int j,int k){return lattice[(i&mask)+32*(j&mask)+1024*(k&mask)];};
-                auto weight=[=](int i){float f=float((i*size)%n)/n;return f*f*(3-2*f);};
-                float u=weight(x),v=weight(y),w=weight(z);
-                int i=x*size/n,j=y*size/n,k=z*size/n;
-                auto mix=[](float a,float b,float t){return a+(b-a)*t;};
-                auto slice=[&](int a){
-                    return mix(mix(cell(i,j,a),cell(i+1,j,a),u),mix(cell(i,j+1,a),cell(i+1,j+1,a),u),v);
-                };
-                return mix(slice(k),slice(k+1),w);
-            };
-            for(int z=0;z<n;++z)for(int y=0;y<n;++y)for(int x=0;x<n;++x){
-                float a=value(x,y,z,4),b=value(x,y,z,8),c=value(x,y,z,16),f=value(x,y,z,32);
-                auto index=2*(x+y*n+z*n*n);
-                data[index]=BYTE(255*(.58f*a+.27f*b+.15f*c));
-                data[index+1]=BYTE(255*(.61f*c+.39f*f));
-            }
+            constexpr int n=extent;
+            const auto data=density();
             D3D11_TEXTURE3D_DESC desc{};
             desc.Width=desc.Height=desc.Depth=n;desc.MipLevels=1;
             desc.Format=DXGI_FORMAT_R8G8_UNORM;desc.Usage=D3D11_USAGE_IMMUTABLE;

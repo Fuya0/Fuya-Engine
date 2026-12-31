@@ -64,6 +64,38 @@ int main()try{
         check(!Coverage::covers(1440,810,0,0,1440,810,1,1,.01f,0,0,0));
         check(!Coverage::covers(1440,810,0,0,1440,810,-1,1,0,0,1440,0));
         check(!Coverage::covers(0,0,0,0,0,0,1,1,0,0,0,0));
+        // A native image alone does not imply native execution. A late
+        // compatibility HUD or an explicit bridge flush must fail this gate.
+        {
+            Coverage frame;
+            check(!frame.nativeOnly());
+            frame.nativePresent=frame.nativeTiming=frame.nativeDraws=1;
+            frame.nativeHudDraws=1;
+            frame.gpuSegments=4;
+            check(frame.nativeOnly());
+            frame.bridgeTargets=1;
+            check(!frame.nativeOnly());
+            frame.bridgeTargets=0;frame.bridgeFlushes=1;
+            check(!frame.nativeOnly());
+            frame.bridgeFlushes=0;frame.bridgeLists=1;
+            check(!frame.nativeOnly());
+            frame.bridgeLists=0;frame.nativePresent=0;
+            check(!frame.nativeOnly());
+        }
+        {
+            using Clock=fuya::GpuClockSample;
+            const Clock invalid{};
+            check(invalid.toQpc(1)==0);
+            // Keep integer precision at large GPU epochs. Map both sides
+            // of the anchor and discard unreliable or stale pairs.
+            constexpr std::uint64_t tick=(1ull<<58)+7;
+            const Clock stamp{tick,100000000u,25000000u,10000000u};
+            check(stamp.toQpc(tick+25)==100000010);
+            check(stamp.toQpc(tick-125)==99999950);
+            check(stamp.toQpc(tick+25000000u*3)==0);
+            check(Clock{100,1,10,1000}.toQpc(99)==0);
+            check(Clock{100,~0ull-1,1000,1000}.toQpc(102)==0);
+        }
         fuya::FramePacing wait;
         wait.planFence(52,108084,48,108083,48);
         check(wait.fenceTarget==52&&wait.fenceFrame==108084&&wait.fenceReason==1);

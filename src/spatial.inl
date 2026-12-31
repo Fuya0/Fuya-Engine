@@ -749,9 +749,9 @@ struct MapPool {
         }else throw GraphicsError("Unsupported native material dimension",E_NOTIMPL);
         device->CreateShaderResourceView(texture,&srv,handle);
     }
-    // Static materials and immutable fields stay checked out on D3D12.
-    // Replacement, eviction and compatibility rendering hand back the
-    // resource with the last direct-queue signal that could read it.
+    // A native material owns its SRV and texture directly. Only imported
+    // editor textures have a bridge owner and need the last direct fence
+    // returned to D3D11 on eviction or renderer changes.
     struct Resident {
         ComPtr<ID3D11On12Device2> bridge;
         ComPtr<ID3D12Fence> fence;
@@ -769,6 +769,7 @@ struct MapPool {
         }
         HRESULT release() noexcept{
             if(!texture)return S_OK;
+            if(!owner){texture.Reset();return S_OK;}
             auto* signal=fence.Get();
             auto hr=bridge->ReturnUnderlyingResource(owner.Get(),lastRead?1u:0u,&lastRead,&signal);
             if(SUCCEEDED(hr))texture.Reset();
@@ -785,6 +786,11 @@ struct MapPool {
         }
     };
     struct Texture:Binding {
+        std::vector<BYTE> staging;
+        UINT width{},height{};
+        DXGI_FORMAT format{};
+        float cutoff{};
+        bool present() const{return view||resident||!staging.empty();}
         std::string bytes;
         ComPtr<ID3D11ShaderResourceView> view;
         unsigned seen{};
@@ -793,13 +799,40 @@ struct MapPool {
         std::weak_ptr<const void> owner;
     };
     std::map<std::string,Texture> textures;
-    // Immutable fields have no D3D11 reader while the main view is native.
-    // Keep the checkout alive, so only the final read needs a return fence.
-    Binding noise,cloud;
+    void realize(Texture& t){
+        if(t.view||!t.present())return;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=t.width;desc.Height=t.height;desc.ArraySize=desc.SampleDesc.Count=1;
+        desc.Format=t.format;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+        desc.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        ComPtr<ID3D11Texture2D> tex;
+        check(device->CreateTexture2D(&desc,nullptr,&tex),"Create preview texture");
+        ComPtr<ID3D11ShaderResourceView> legacy;
+        check(device->CreateShaderResourceView(tex.Get(),nullptr,&legacy),"Create preview SRV");
+        auto& dx=*currentBridge;
+        dx.uploads=true;
+        if(t.resident){
+            // Late transition to an editor view. Copy the completed mip
+            // chain on the same direct queue without CPU readback.
+            D3D11_RESOURCE_FLAGS flags{};flags.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Resource> src;
+            check(dx.bridge->CreateWrappedResource(t.resident->texture.Get(),&flags,
+                D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COMMON,
+                IID_PPV_ARGS(&src)),"Wrap preview texture");
+            dx.immediate->CopyResource(tex.Get(),src.Get());
+            dx.bridge->ReleaseWrappedResources(src.GetAddressOf(),1);
+        }else{
+            auto* upload=dx.immediate.Get();
+            upload->UpdateSubresource(tex.Get(),0,nullptr,t.staging.data(),t.width*4,0);
+            if(t.cutoff>0&&t.cutoff<=1)ColorSource::maskMips(upload,tex.Get(),t.staging.data(),t.width,t.height,t.cutoff);
+            else upload->GenerateMips(legacy.Get());
+        }
+        t.view=std::move(legacy);
+        std::vector<BYTE>{}.swap(t.staging);
+    }
     void returnMaterials(){
-        for(auto& [_,t]:textures)t.giveBack();
-        noise.giveBack();
-        cloud.giveBack();
+        for(auto& [_,t]:textures){realize(t);t.giveBack();}
     }
     ComPtr<IWICImagingFactory> wic;
     ID3D11Device* device{};
@@ -841,29 +874,29 @@ struct MapPool {
         device=d;commands=dc;++serial;
         std::erase_if(textures,[&](const auto& pair){
             auto& t=pair.second;
-            if(t.view&&serial-t.seen<=2)return false;
+            if(t.present()&&serial-t.seen<=2)return false;
             used-=t.accounted;
-            if(t.view)++stats.evictions;
+            if(t.present())++stats.evictions;
             return true;
         });
         admit(0); // Reconcile a newly reduced budget before pinning this view.
     }
-    ID3D11ShaderResourceView* get(std::string key,const std::string& bytes,bool srgb,const studio::ImagePixels* prepared=nullptr,bool baseColor=false,std::shared_ptr<const void> owner={},float cutoff=0){
+    Texture* get(std::string key,const std::string& bytes,bool srgb,const studio::ImagePixels* prepared=nullptr,bool baseColor=false,std::shared_ptr<const void> owner={},float cutoff=0){
         if(bytes.empty())return nullptr;
         bool pageable=baseColor&&colors.enabled;
         if(cutoff>0)key="mask:"+std::to_string(cutoff)+":"+key;
         key.insert(key.begin(),pageable?'v':srgb?'s':'l');
         auto& t=textures[key];
-        if(t.seen==serial)return t.view.Get();
+        if(t.seen==serial)return t.present()?&t:nullptr;
         // No compressed copy for immutable stream assets or model-owned
         // images. A weak identity cannot keep the stream alive. Editable
         // standalone images still compare content, including same-size edits.
-        if(t.view&&(owner?t.owner.lock()==owner:t.bytes==bytes)){
+        if(t.present()&&(owner?t.owner.lock()==owner:t.bytes==bytes)){
             t.seen=serial;++stats.textureHits;
-            return t.view.Get();
+            return t.present()?&t:nullptr;
         }
         used-=t.accounted;
-        if(t.view)++stats.evictions;
+        if(t.present())++stats.evictions;
         t={};t.seen=serial;
         UINT w=0,h=0;
         size_t bytesNeeded=0;
@@ -903,21 +936,29 @@ struct MapPool {
             t.virtualMap->create(device,colors.id(),pixels,w,scratch,cutoff);
             w=h=256;pixels=scratch.data();
         }
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width=w;desc.Height=h;desc.ArraySize=desc.SampleDesc.Count=1;
-        desc.Format=srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
-        desc.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
-        ComPtr<ID3D11Texture2D> tex;
-        check(device->CreateTexture2D(&desc,nullptr,&tex),"Create material texture");
-        check(device->CreateShaderResourceView(tex.Get(),nullptr,&t.view),"Create material view");
-        // Texture preparation is on the owning render thread. Feeding the
-        // immediate uploader avoids a second full mip chain in a deferred list.
-        if(currentBridge)currentBridge->uploads=true;
-        auto* upload=currentBridge?currentBridge->immediate.Get():commands;
-        upload->UpdateSubresource(tex.Get(),0,nullptr,pixels,w*4,0);
-        if(cutoff>0&&cutoff<=1)ColorSource::maskMips(upload,tex.Get(),pixels,w,h,cutoff);
-        else upload->GenerateMips(t.view.Get());
+        if(currentBridge&&currentBridge->persistent&&currentBridge->directOutput&&
+           !currentBridge->blocked&&!pageable&&!colors.enabled){
+            t.width=w;t.height=h;t.cutoff=cutoff;
+            t.format=srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:DXGI_FORMAT_R8G8B8A8_UNORM;
+            if(pixels==scratch.data())t.staging=std::move(scratch);
+            else t.staging.assign(pixels,pixels+size_t(w)*h*4);
+        }else{
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width=w;desc.Height=h;desc.ArraySize=desc.SampleDesc.Count=1;
+            desc.Format=srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+            desc.MiscFlags=D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            ComPtr<ID3D11Texture2D> tex;
+            check(device->CreateTexture2D(&desc,nullptr,&tex),"Create material texture");
+            check(device->CreateShaderResourceView(tex.Get(),nullptr,&t.view),"Create material view");
+            // Texture preparation is on the owning render thread. Feeding the
+            // immediate uploader avoids a second full mip chain in a deferred list.
+            if(currentBridge)currentBridge->uploads=true;
+            auto* upload=currentBridge?currentBridge->immediate.Get():commands;
+            upload->UpdateSubresource(tex.Get(),0,nullptr,pixels,w*4,0);
+            if(cutoff>0&&cutoff<=1)ColorSource::maskMips(upload,tex.Get(),pixels,w,h,cutoff);
+            else upload->GenerateMips(t.view.Get());
+        }
         used+=bytesNeeded;t.accounted=bytesNeeded;t.owner=owner;
         if(!owner)t.bytes=bytes;
         t.gpuBytes=chain(w,h);
@@ -926,9 +967,9 @@ struct MapPool {
             t.gpuBytes+=sizeof(t.virtualMap->slots);
             colors.add(t.view.Get(),t.virtualMap);
         }
-        return t.view.Get();
+        return t.present()?&t:nullptr;
     }
-    ID3D11ShaderResourceView* projectMap(const studio::Project& p,const std::string& key,bool srgb,bool baseColor=false){
+    Texture* projectMap(const studio::Project& p,const std::string& key,bool srgb,bool baseColor=false){
         auto* a=key.empty()?nullptr:p.asset(key);
         if(!a||a->kind!=studio::Kind::Image)return nullptr;
         std::shared_ptr<const void> owner=a->mappedRevision;
@@ -946,8 +987,13 @@ struct Surface {
 struct Section {
     UINT first{},count{},liveSurface{};
     Surface surface;
-    std::array<ID3D11ShaderResourceView*,5> maps{};
-    void bind(UINT i,ID3D11ShaderResourceView* srv){
+    std::array<MapPool::Texture*,5> maps{};
+    std::array<ID3D11ShaderResourceView*,5> legacyViews() const{
+        std::array<ID3D11ShaderResourceView*,5> result{};
+        for(size_t i=0;i<maps.size();++i)if(maps[i])result[i]=maps[i]->view.Get();
+        return result;
+    }
+    void bind(UINT i,MapPool::Texture* srv){
         if(srv){surface.flags|=1u<<i;maps[i]=srv;}
     }
     void overrides(MapPool& cache,const studio::Project& p,const Object3D& o){
@@ -1006,6 +1052,44 @@ struct RayVertex {V3 p;unsigned rgb;};
 struct NativeMesh {
     ComPtr<ID3D12Resource> resource;
     UINT vertices{},indexStart{},indices{};
+    // Immutable streams are packed once. The native path owns just one
+    // GPU buffer; a compatibility view only materializes D3D11 bindings
+    // if it actually draws the same geometry.
+    std::vector<BYTE> source;
+    ComPtr<ID3D11Buffer> legacyVertex,legacyIndex;
+    void materialize(DxBridge& dx,ID3D11Device* device){
+        if(legacyVertex)return;
+        auto make=[&](UINT bind,UINT bytes,UINT offset){
+            ComPtr<ID3D11Buffer> result;
+            D3D11_BUFFER_DESC desc{};
+            desc.Usage=resource?D3D11_USAGE_DEFAULT:D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags=bind;desc.ByteWidth=bytes;
+            D3D11_SUBRESOURCE_DATA input{};
+            if(!resource)input.pSysMem=source.data()+offset;
+            check(device->CreateBuffer(&desc,resource?nullptr:&input,&result),"Create preview geometry");
+            return result;
+        };
+        auto vb=make(D3D11_BIND_VERTEX_BUFFER,vertices,0);
+        ComPtr<ID3D11Buffer> ib;
+        if(indices)ib=make(D3D11_BIND_INDEX_BUFFER,indices,indexStart);
+        if(resource){
+            D3D11_RESOURCE_FLAGS flags{};
+            flags.BindFlags=D3D11_BIND_VERTEX_BUFFER|D3D11_BIND_INDEX_BUFFER;
+            ComPtr<ID3D11Resource> wrapper;
+            check(dx.bridge->CreateWrappedResource(resource.Get(),&flags,D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COMMON,IID_PPV_ARGS(&wrapper)),"Wrap preview geometry");
+            D3D11_BOX range{0,0,0,vertices,1,1};
+            dx.immediate->CopySubresourceRegion(vb.Get(),0,0,0,0,wrapper.Get(),0,&range);
+            if(indices){
+                range.left=indexStart;range.right=indexStart+indices;
+                dx.immediate->CopySubresourceRegion(ib.Get(),0,0,0,0,wrapper.Get(),0,&range);
+            }
+            dx.bridge->ReleaseWrappedResources(wrapper.GetAddressOf(),1);
+        }
+        dx.uploads=true;
+        legacyVertex=std::move(vb);legacyIndex=std::move(ib);
+        std::vector<BYTE>().swap(source);
+    }
     void prepare(DxBridge& dx,ID3D11Buffer* vb,ID3D11Buffer* ib){
         if(resource)return;
         D3D11_BUFFER_DESC desc{};
@@ -1027,6 +1111,19 @@ struct NativeMesh {
         resource=std::move(target);
     }
 };
+struct MeshBuffer {
+    ComPtr<ID3D11Buffer> buffer;
+    std::shared_ptr<NativeMesh> storage;
+    bool indexed{};
+    explicit operator bool()const{return buffer||storage;}
+    ID3D11Buffer* Get()const{
+        if(storage)return indexed?storage->legacyIndex.Get():storage->legacyVertex.Get();
+        return buffer.Get();
+    }
+    std::uintptr_t key()const{
+        return storage?reinterpret_cast<std::uintptr_t>(storage.get()):reinterpret_cast<std::uintptr_t>(buffer.Get());
+    }
+};
 struct Mesh {
     std::shared_ptr<NativeMesh> native;
     // Stable subobjects of a map-owned Model. The proxy keeps the same
@@ -1041,7 +1138,7 @@ struct Mesh {
     std::shared_ptr<ClusterMesh> clusters;
     std::vector<ClusterDraw> runs;
     std::shared_ptr<const std::vector<RayVertex>> traceVertices;
-    ComPtr<ID3D11Buffer> geometry,indexBuffer;
+    MeshBuffer geometry,indexBuffer;
     DXGI_FORMAT indexFormat{DXGI_FORMAT_R32_UINT};
     size_t gpuBytes{},savedBytes{};
     unsigned vertices{},start{},page{};
@@ -1148,6 +1245,8 @@ struct Mesh {
         // original index units for the main pass and every shadow cascade.
         const auto* data=&sourceData;
         native=mutableGrid?nullptr:std::make_shared<NativeMesh>();
+        auto* staged=native&&currentBridge&&currentBridge->slot&&!currentBridge->blocked&&currentBridge->directOutput?
+            &native->source:nullptr;
         std::vector<Vertex> packed;
         if(triangleList&&sourceData.size()>=72){
             std::array<UINT,4096> recent{};
@@ -1177,8 +1276,16 @@ struct Mesh {
                     savedBytes=ib.ByteWidth;
                     initial.pSysMem=compact.data();
                 }
-                check(device->CreateBuffer(&ib,&initial,&indexBuffer),"Upload triangle indices");
-                gpuBytes=ib.ByteWidth;
+                if(!staged){
+                    check(device->CreateBuffer(&ib,&initial,&indexBuffer.buffer),"Upload triangle indices");
+                    gpuBytes=ib.ByteWidth;
+                }else{
+                    indexBuffer.storage=native;indexBuffer.indexed=true;
+                    native->indices=ib.ByteWidth;
+                    native->indexStart=(UINT(packed.size()*sizeof(Vertex))+3u)&~3u;
+                    staged->resize(size_t(native->indexStart)+native->indices);
+                    std::memcpy(staged->data()+native->indexStart,initial.pSysMem,ib.ByteWidth);
+                }
                 data=&packed;
             }
         }
@@ -1187,8 +1294,15 @@ struct Mesh {
         desc.ByteWidth=UINT(data->size()*sizeof(Vertex));
         desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
         D3D11_SUBRESOURCE_DATA init{data->data(),0,0};
-        check(device->CreateBuffer(&desc,&init,&geometry),"Upload 3D mesh");
-        gpuBytes+=desc.ByteWidth;
+        if(!staged){
+            check(device->CreateBuffer(&desc,&init,&geometry.buffer),"Upload 3D mesh");
+            gpuBytes+=desc.ByteWidth;
+        }else{
+            geometry.storage=native;
+            native->vertices=desc.ByteWidth;
+            if(!native->indices)staged->resize(desc.ByteWidth);
+            std::memcpy(staged->data(),init.pSysMem,desc.ByteWidth);
+        }
         if constexpr(std::is_same_v<Vertex,GltfVertex>){
             bounds={};
             plain=!clusters;
@@ -1432,6 +1546,24 @@ struct DrawList{
         unsigned region{};
     };
     std::vector<Candidate> pending;
+    void preparePreview(DxBridge& dx,ID3D11Device* device){
+        auto restore=[&](Mesh* m){
+            if(m&&m->geometry.storage)m->geometry.storage->materialize(dx,device);
+        };
+        for(auto* m:batches){
+            restore(m);restore(m->coarse);restore(m->eyeProxy);
+        }
+        if(ground.geometry.storage&&!fieldIndices&&!retainedIndices.empty()){
+            D3D11_BUFFER_DESC desc{};
+            desc.BindFlags=D3D11_BIND_INDEX_BUFFER;
+            desc.Usage=D3D11_USAGE_IMMUTABLE;
+            desc.ByteWidth=UINT(retainedIndices.size()*sizeof(unsigned));
+            D3D11_SUBRESOURCE_DATA initial{retainedIndices.data(),0,0};
+            check(device->CreateBuffer(&desc,&initial,&fieldIndices),"Create preview terrain indices");
+            ground.gpuBytes+=desc.ByteWidth;
+            dx.uploads=true;
+        }
+    }
     void begin(ID3D11Device* device,ID3D11DeviceContext* commands,const Camera& camera){
         detailEye=camera.eyeTime;
         wideWind=camera.windData.z>0;
@@ -1539,7 +1671,7 @@ struct DrawList{
     Mesh& surface(Mesh& sourceMesh,const studio::Project& p,const Object3D& item){
         if(!painted(item)&&(item.uvScale==1||sourceMesh.sections.empty()))return sourceMesh;
         auto [it,added]=overrides.try_emplace(MaterialKey{
-            reinterpret_cast<std::uintptr_t>(sourceMesh.geometry.Get()),item.uvScale,item.liveSurface,
+            sourceMesh.geometry.key(),item.uvScale,item.liveSurface,
             {item.albedoMap,item.normalMap,item.metalRoughMap,item.aoMap,item.emissiveMap}});
         auto& result=it->second;
         if(!added)return result;
@@ -1686,8 +1818,11 @@ struct DrawList{
             desc.Usage=D3D11_USAGE_IMMUTABLE;
             desc.ByteWidth=UINT(indices.size()*sizeof(unsigned));
             D3D11_SUBRESOURCE_DATA init{indices.data(),0,0};
-            check(d->CreateBuffer(&desc,&init,fieldIndices.ReleaseAndGetAddressOf()),"Upload terrain indices");
-            ground.gpuBytes+=desc.ByteWidth;
+            fieldIndices.Reset();
+            if(!ground.geometry.storage||indices.size()>1024*1024){
+                check(d->CreateBuffer(&desc,&init,&fieldIndices),"Upload terrain indices");
+                ground.gpuBytes+=desc.ByteWidth;
+            }
             ++fieldRevision;
             // Keep a bounded CPU source for sparse terrain draws. Giant
             // maps use streamed pages or the immutable range fallback.
@@ -1783,7 +1918,7 @@ struct DrawList{
         work.candidates+=unsigned(pending.size());
         work.groups+=unsigned((pending.size()+groupSize-1)/groupSize);
         if(pending.size()>=grain*2){
-            taskPool().parallelFor(pending.size(),grain,cull);
+            taskPool().parallelForShared(pending.size(),grain,cull);
             work.jobs+=unsigned((pending.size()+grain-1)/grain);
         }else cull(0,pending.size());
         // Commit in submission order, even if the last worker finished first.
@@ -2442,6 +2577,7 @@ struct Heap {
         return {heap->GetCPUDescriptorHandleForHeapStart().ptr+SIZE_T(step)*i};
     }
 };
+#include "dx_upload.inl"
 enum Image:UINT { Color, Sun, Z, Flux, Probes, Fog, AO, Past0, Past1, Depth0, Depth1, Light, Temp, Final, HiZ, Contacts, LightBins, Count };
 struct View {
     std::array<ComPtr<Resource>,Count> textures;
@@ -2641,8 +2777,9 @@ struct Programs {
         pyramid=kernel("buildHiZ");visibility=kernel("cullInstances");
         ready=true;
     }
-    ID3D12PipelineState* pipeline(DxBridge& dx,const char* vs,const char* ps,Layout mode,bool skin=false,bool indexed=false){
-        auto& state=programs[{vs,ps,UINT(mode)+(skin?4u:0u)+(indexed?8u:0u)}];
+    ID3D12PipelineState* pipeline(DxBridge& dx,const char* vs,const char* ps,Layout mode,bool skin=false,bool indexed=false,
+                                  DXGI_FORMAT colorFormat=bgra){
+        auto& state=programs[{vs,ps,UINT(mode)+(skin?4u:0u)+(indexed?8u:0u)+(UINT(colorFormat)<<4)}];
         if(state)return state.Get();
         // Programs::init only creates compute pipelines. Measure lazy
         // graphics shader/PSO creation too, without timing steady-state hits.
@@ -2692,7 +2829,7 @@ struct Programs {
         p.SampleDesc.Count=1;p.SampleMask=UINT_MAX;
         if(!prime&&(!shadow||pixel=="fluxPS")){
             p.NumRenderTargets=1;
-            p.RTVFormats[0]=shadow?DXGI_FORMAT_R8G8B8A8_UNORM:field?half4:pixel=="ambient"?DXGI_FORMAT_R16G16_FLOAT:bgra;
+            p.RTVFormats[0]=shadow?DXGI_FORMAT_R8G8B8A8_UNORM:field?half4:pixel=="ambient"?DXGI_FORMAT_R16G16_FLOAT:colorFormat;
             if(pixel=="temporal"){p.NumRenderTargets=2;p.RTVFormats[1]=linearZ;}
         }
         state=dx.cache.graphics(dx.device.Get(),p,roots[mode].bytes.Get());
@@ -2781,10 +2918,69 @@ struct Recorder {
         return slot.upload->GetGPUVirtualAddress()+slot.write(&value,sizeof(value));
     }
     std::unordered_map<ID3D11ShaderResourceView*,MapPool::Binding*> sources;
-    void materialSources(MapPool& pool){
+    void materialSources(MapPool& pool,UploadBatch& uploads){
         if(!dx.persistent)return;
-        for(auto& [_,t]:pool.textures)if(t.view&&!t.virtualMap)
-            sources.emplace(t.view.Get(),&t);
+        for(auto& [_,t]:pool.textures)if(t.seen==pool.serial){
+            if(t.view&&!t.virtualMap)sources.emplace(t.view.Get(),&t);
+            else if(!t.staging.empty()){
+                uploads.image(t);
+                buildMips(t);
+            }else if(t.resident){
+                slot.retained.emplace_back(t.resident->texture);
+                ++dx.pacing.textureReuse;
+            }
+        }
+    }
+    void buildMips(MapPool::Texture& t){
+        auto* image=t.resident->texture.Get();
+        const UINT count=image->GetDesc().MipLevels;
+        if(count<=1||(t.cutoff>0&&t.cutoff<=1))return;
+        // A single-mip SRV prevents read/write aliasing. Hardware sRGB
+        // decode and encode keep filtering in linear light.
+        Heap targets;
+        targets.init(d,D3D12_DESCRIPTOR_HEAP_TYPE_RTV,count-1);
+        slot.retained.emplace_back(targets.heap);
+        UINT base=reserve(count-1+25);
+        d->CopyDescriptorsSimple(25,cpu(base+count-1),programs.blanks.at(1),type);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Transition.pResource=image;
+        auto transition=[&](UINT i,State from,State to){
+            barrier.Transition.Subresource=i;
+            barrier.Transition.StateBefore=from;barrier.Transition.StateAfter=to;
+            cmd->ResourceBarrier(1,&barrier);
+        };
+        transition(0,common,read);
+        for(UINT i=1;i<count;++i){
+            // The screen root exposes 26 SRVs. Grow the table backwards so
+            // unused slots contain only null views or earlier read-only
+            // levels, never the mip currently bound as an RTV.
+            const auto src=base+count-1-i;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format=t.format;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels=1;srv.Texture2D.MostDetailedMip=i-1;
+            d->CreateShaderResourceView(image,&srv,cpu(src));
+            D3D12_RENDER_TARGET_VIEW_DESC out{};
+            out.Format=t.format;out.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2D;
+            out.Texture2D.MipSlice=i;
+            auto rtv=targets.at(i-1);
+            d->CreateRenderTargetView(image,&out,rtv);
+            transition(i,common,rt);
+            cmd->OMSetRenderTargets(1,&rtv,FALSE,nullptr);
+            viewport(std::max(t.width>>i,1u),std::max(t.height>>i,1u));
+            program("temporalVertex","finalDisplay",Programs::Screen,src,false,false,t.format);
+            cmd->DrawInstanced(3,1,0,0);
+            transition(i,rt,read);
+            ++dx.pacing.mipDraws;
+        }
+        cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+        transition(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,read,common);
+    }
+    void texture(UINT dst,MapPool::Texture* map){
+        if(!map)return;
+        if(map->view)return texture(dst,map->view.Get());
+        if(!map->resident)throw GraphicsError("Unprepared native texture",E_FAIL);
+        d->CopyDescriptorsSimple(1,cpu(dst),map->resident->table->GetCPUDescriptorHandleForHeapStart(),type);
     }
     void texture(UINT dst,ID3D11ShaderResourceView* view){
         if(!view)return;
@@ -2822,42 +3018,13 @@ struct Recorder {
         auto descriptor=item.resident?item.resident->table->GetCPUDescriptorHandleForHeapStart():scratch.at(item.id);
         d->CopyDescriptorsSimple(1,cpu(dst),descriptor,type);
     }
-    // The slot remains in flight until its fence passes. Only this direct
-    // queue uses the destination, in submission order. Do not return a
-    // resource to 11on12 every frame with another queued fence dependency.
-    void field(UINT image,DXGI_FORMAT format,UINT side,const void* data,UINT rowBytes){
-        auto& dst=target.textures[image];
-        if(!dst){
-            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_RESOURCE_DESC desc{};
-            desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            desc.Width=desc.Height=side;
-            desc.DepthOrArraySize=desc.MipLevels=1;
-            desc.SampleDesc.Count=1;
-            desc.Format=format;
-            check(d->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,common,nullptr,
-                IID_PPV_ARGS(&dst)),"Create camera field");
-            d->CreateShaderResourceView(dst.Get(),nullptr,target.views.at(image));
-        }
-        constexpr UINT pitch=D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-        UINT strideBytes=(rowBytes+pitch-1)&~(pitch-1);
-        UINT offset=slot.reserveUpload(size_t(strideBytes)*side,D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-        for(UINT row=0;row<side;++row)
-            std::memcpy(slot.cpu+offset+row*strideBytes,static_cast<const BYTE*>(data)+row*rowBytes,rowBytes);
-        D3D12_TEXTURE_COPY_LOCATION src{},out{};
-        src.pResource=slot.upload.Get();
-        src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        src.PlacedFootprint.Offset=offset;
-        src.PlacedFootprint.Footprint={format,side,side,1,strideBytes};
-        out.pResource=dst.Get();
-        out.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        target.to(cmd,image,D3D12_RESOURCE_STATE_COPY_DEST);
-        cmd->CopyTextureRegion(&out,0,0,0,&src,nullptr);
-        ++dx.pacing.fieldCopies;
-        target.to(cmd,image,read);
+    void field(UploadBatch& transfers,UINT image,DXGI_FORMAT format,UINT side,const void* data,UINT rowBytes){
+        auto* texture=transfers.field(image-Contacts,format,side,data,rowBytes);
+        d->CreateShaderResourceView(texture,nullptr,target.views.at(image));
     }
     void view(UINT dst,UINT src){
-        if(target.textures[src])d->CopyDescriptorsSimple(1,cpu(dst),target.views.at(src),type);
+        if(src==Contacts||src==LightBins||target.textures[src])
+            d->CopyDescriptorsSimple(1,cpu(dst),target.views.at(src),type);
     }
     void viewport(UINT w,UINT h,float minDepth=0.f){
         D3D12_VIEWPORT vp{0,0,float(w),float(h),minDepth,1};D3D12_RECT sc{0,0,LONG(w),LONG(h)};
@@ -2909,13 +3076,14 @@ struct Recorder {
     static_assert(offsetof(MaterialPacket,address)==sizeof(IndirectQueue::Packet));
     UINT materialBase{};
     bool indexedMaps{};
-    void program(const char* vs,const char* ps,Programs::Layout mode,UINT descriptors,bool skin=false,bool indirect=false){
+    void program(const char* vs,const char* ps,Programs::Layout mode,UINT descriptors,bool skin=false,bool indirect=false,
+                 DXGI_FORMAT colorFormat=bgra){
         if(root!=mode){
             cmd->SetGraphicsRootSignature(programs.roots[mode].handle.Get());
             root=mode;cmd->SetGraphicsRootConstantBufferView(3,empty);
         }
         const bool indexed=indirect&&indexedMaps;
-        auto* pipeline=programs.pipeline(dx,vs,ps,mode,skin,indexed);
+        auto* pipeline=programs.pipeline(dx,vs,ps,mode,skin,indexed,colorFormat);
         if(last!=pipeline){cmd->SetPipelineState(pipeline);last=pipeline;}
         cmd->SetGraphicsRootDescriptorTable(0,gpu(descriptors));
         cmd->SetGraphicsRootConstantBufferView(1,camera);
@@ -3031,6 +3199,36 @@ class Renderer {
     ComPtr<ID3D11PixelShader> modelSolidPS_,modelMaskPS_,terrainSinglePS_,propSolidPS_,propMaskPS_;
     ComPtr<ID3D11PixelShader> worldPS_,skyPS_,auraPS_,cutoutPS_,landscapePS_,solidPS_,waterPS_,graphPS_,livingWaterPS_;
     ComPtr<ID3D11ShaderResourceView> noiseField_;
+    static constexpr UINT noiseExtent=512;
+    static std::vector<BYTE> noiseLattice(){
+        // A periodic scalar lattice shared by weathering, moving clouds,
+        // foliage and the sky. Centre the non-repeating domain on the origin.
+        constexpr int n=noiseExtent;
+        std::vector<BYTE> lattice(n*n);
+        auto frac=[](float value){return value-std::floor(value);};
+        for(int v=-n/2;v<n/2;++v)for(int u=-n/2;u<n/2;++u){
+            float x=frac(u*.1031f),y=frac(v*.103f),z=frac(u*.0973f);
+            float add=x*(y+33.33f)+y*(z+33.33f)+z*(x+33.33f);
+            float value=frac((x+add+y+add)*(z+add));
+            lattice[((v+n)%n)*n+(u+n)%n]=BYTE(value*255+.5f);
+        }
+        return lattice;
+    }
+    void prepareNoise(ID3D11Device* d){
+        if(noiseField_)return;
+        constexpr int n=noiseExtent;
+        const auto lattice=noiseLattice();
+        D3D11_TEXTURE2D_DESC noise{};
+        noise.Width=noise.Height=n;
+        noise.MipLevels=noise.ArraySize=noise.SampleDesc.Count=1;
+        noise.Format=DXGI_FORMAT_R8_UNORM;
+        noise.Usage=D3D11_USAGE_IMMUTABLE;
+        noise.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA noiseData{lattice.data(),n,0};
+        ComPtr<ID3D11Texture2D> scalar;
+        check(d->CreateTexture2D(&noise,&noiseData,&scalar),"Create noise lattice");
+        check(d->CreateShaderResourceView(scalar.Get(),nullptr,&noiseField_),"Create noise view");
+    }
     ComPtr<ID3D11InputLayout> layout_,skinLayout_,pageLayout_;
     ComPtr<ID3D11VertexShader> pageVS_,pageShadowVS_,pageWaterVS_;
     ComPtr<ID3D11Buffer> constants_,bones_,surface_,liveBuffer_;
@@ -3056,6 +3254,7 @@ class Renderer {
     }
     std::shared_ptr<native::Programs> pipelines_;
     std::shared_ptr<native::View> view_;
+    std::shared_ptr<native::TransferQueue> transfers_;
     struct CachedView {
         std::shared_ptr<native::View> item;
         UINT64 bytes,stamp;
@@ -3136,23 +3335,24 @@ class Renderer {
         if(!nativeLast_){history.params.settings.z=history.params.stationary=0;history.next=0;}
         slot.owners.emplace_back(view_);
         auto& v=*view_;
+        if(!transfers_)transfers_=std::make_shared<TransferQueue>();
+        slot.owners.emplace_back(transfers_);
+        UploadBatch transfers(dx,*transfers_);
         auto prepare=[&](Mesh* m){
             if(!m->native||!m->geometry)throw GraphicsError("Non-static mesh",E_NOTIMPL);
-            m->native->prepare(dx,m->geometry.Get(),m->indexBuffer.Get());
+            transfers.mesh(*m->native,m->geometry.Get(),m->indexBuffer.Get());
         };
         for(auto* m:list_.batches){
             if(m->casters[0]&&m!=&list_.primitives[aura])prepare(m->coarse?m->coarse:m);
             if(!m->colors.empty()||!m->batch.empty())prepare(m->eyeProxy?m->eyeProxy:m);
         }
-        // Uploads already use the isolated immediate context. Publish them
-        // before borrowing textures, without finishing a D3D11 command list.
-        // A pre-submit retry can still consume the current bindings.
         image.instances.onNative();
-        if(dx.uploads||!nativeLast_||!dx.persistent)dx.flush();
+        // Only editor-originated assets need a compatibility handoff.
+        if(dx.uploads||!dx.persistent)dx.flush();
         Recorder r(dx,p,v);
-        r.materialSources(list_.images);
-        r.sources.emplace(noiseField_.Get(),&list_.images.noise);
-        if(atmosphere)r.sources.emplace(clouds_.texture.Get(),&list_.images.cloud);
+        transfers.constantImage(0,DXGI_FORMAT_R8_UNORM,noiseExtent,1,noiseExtent,noiseLattice);
+        if(atmosphere)transfers.constantImage(1,DXGI_FORMAT_R8G8_UNORM,CloudField::extent,
+            CloudField::extent,CloudField::extent*2,CloudField::density);
         const bool tracing=timer.current().status==GpuStatus::Pending&&
             timer.native.start(dx.device.Get(),dx.queue.Get(),timer.current().frame);
         auto mark=[&](UINT i){if(tracing)timer.native.mark(r.cmd,i);};
@@ -3165,10 +3365,11 @@ class Renderer {
         const UINT pose=list_.stream.empty()?0u:slot.write(list_.stream.data(),list_.stream.size()*sizeof(studio::GltfBone));
         const auto upload=slot.upload->GetGPUVirtualAddress();
         const bool hasLights=camera.scene.x>=4&&camera.scene.y>=.5f;
-        if(space.terrain.valid())r.field(Contacts,DXGI_FORMAT_R8_UNORM,contactSide,footprints_.data(),contactSide);
-        if(hasLights)r.field(LightBins,DXGI_FORMAT_R32G32B32A32_UINT,gridSide,lights_.data(),gridSide*sizeof(Cell));
+        if(space.terrain.valid())r.field(transfers,Contacts,DXGI_FORMAT_R8_UNORM,contactSide,footprints_.data(),contactSide);
+        if(hasLights)r.field(transfers,LightBins,DXGI_FORMAT_R32G32B32A32_UINT,gridSide,lights_.data(),gridSide*sizeof(Cell));
         if(camera.splits.w>0)camera.shadowVP=camera.atlasVP[0];
         r.camera=r.constant(camera);
+        r.materialSources(list_.images,transfers);
         auto surface=[](const Section& sec){
             auto value=sec.surface;
             if(sec.maps[2]&&sec.maps[2]==sec.maps[3])value.flags|=32u;
@@ -3230,8 +3431,8 @@ class Renderer {
                 r.view(base,Sun);
                 if(space.terrain.valid())r.view(base+7,Contacts);
                 if(hasLights)r.view(base+8,LightBins);
-                r.texture(base+9,noiseField_.Get());
-                if(atmosphere)r.texture(base+10,clouds_.texture.Get());
+                r.d->CopyDescriptorsSimple(atmosphere?2u:1u,r.cpu(base+9),
+                    transfers_->staticViews.at(0),Recorder::type);
                 if(size.flux){
                     r.view(base+14,Flux);
                     if(lighting)r.view(base+15,Probes);
@@ -3326,6 +3527,9 @@ class Renderer {
         for(auto* m:list_.batches)if(m!=glow)draw(m,true);
         r.shadowDraws=r.draws;
         mark(2);
+        auto* shadows=r.cmd;
+        check(shadows->Close(),"Close shadow segment");
+        r.begin(7);
         v.to(r.cmd,Sun,read);
         auto field=[&](const char* ps,UINT index,UINT w,UINT h){
             auto out=paint(index);
@@ -3417,6 +3621,11 @@ class Renderer {
         };
         const bool asynchronous=hz.rows&&dx.separate(n);
         List *head=r.cmd,*compute=nullptr,*skyList=nullptr;
+        if(!asynchronous){
+            check(head->Close(),"Close opaque segment");
+            r.begin(8);
+            if(!n)bindScene();
+        }
         if(n){
             r.cmd->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
             v.to(r.cmd,Z,asynchronous?csRead|D3D12_RESOURCE_STATE_DEPTH_READ:csRead);
@@ -3444,15 +3653,20 @@ class Renderer {
         draw(&list_.primitives[aura],false);
         mark(6);
         const UINT geometry=r.draws;
+        auto* foliage=r.cmd;
+        check(foliage->Close(),"Close visibility and foliage segment");
+        r.begin(9);
         r.effects(history,grade,focus);
         for(auto& [_,entry]:r.lease.all)if(!entry.resident)barrier(r.cmd,entry.texture.Get(),read,common);
         mark(7);
-        check(r.cmd->Close(),"Close native view");
+        check(r.cmd->Close(),"Close composition segment");
+        transfers.finish();
         // All recording and allocation finished. Failure from here on is fatal
         // for the current frame, never replay an already submitted scene.
         auto work=list_.work;
         work.mergedDraws+=r.merged;work.mergedShadows+=r.mergedShadow;
-        work.commandLists=asynchronous?4u:1u;
+        dx.pacing.gpuSegments=asynchronous?6u:4u;
+        work.commandLists=dx.pacing.gpuSegments+UINT(transfers.list!=nullptr);
         const bool directTicks=dx.directOutput&&tracing&&timer.direct();
         if(directTicks)++work.commandLists;
         work.hiZLevels=hz.rows?2u:0u;work.hiZTexels=hz.texels();
@@ -3471,8 +3685,21 @@ class Renderer {
         dx.pacing.nativeDraws=r.draws;
         for(auto& [_,t]:list_.images.textures)if(t.resident)dx.pacing.nativeResidentBytes+=t.gpuBytes;
         r.lease.submitted=true;
-        dx.submit(head);
-        if(asynchronous){dx.dispatch(compute,skyList);dx.submit(r.cmd);}
+        transfers.submit();
+        // The isolated shadow segment can overlap camera-field copies. A
+        // geometry upload, however, must complete before the shadow draw.
+        // Submit adjacent, dependency-free lists together so the driver can
+        // pipeline them instead of forcing one hard boundary per pass.
+        ID3D12CommandList* lists[]{shadows,head,foliage,r.cmd};
+        const bool overlap=transfers.list&&transfers.staged.empty()&&transfers.images.empty();
+        if(overlap)dx.submit(shadows);
+        transfers.join();
+        const UINT first=overlap?1u:0u;
+        dx.queue->ExecuteCommandLists((asynchronous?2u:4u)-first,lists+first);
+        if(asynchronous){
+            dx.dispatch(compute,skyList);
+            dx.queue->ExecuteCommandLists(2,lists+2);
+        }
         check(dx.queue->Signal(dx.fence.Get(),++dx.sequence),"Return graphics resources");
         r.lease.retireAt=dx.sequence;
         check(r.lease.release(),"Return native textures");
@@ -3575,27 +3802,6 @@ class Renderer {
         sampler.MaxAnisotropy=4;
         check(d->CreateSamplerState(&sampler,&tile_),"Create material sampler");
 
-        // A periodic scalar lattice shared by weathering, moving clouds,
-        // foliage and the sky. Centre the non-repeating domain on the origin.
-        constexpr int n=512;
-        std::vector<BYTE> lattice(n*n);
-        auto frac=[](float value){return value-std::floor(value);};
-        for(int v=-n/2;v<n/2;++v)for(int u=-n/2;u<n/2;++u){
-            float x=frac(u*.1031f),y=frac(v*.103f),z=frac(u*.0973f);
-            float add=x*(y+33.33f)+y*(z+33.33f)+z*(x+33.33f);
-            float value=frac((x+add+y+add)*(z+add));
-            lattice[((v+n)%n)*n+(u+n)%n]=BYTE(value*255+.5f);
-        }
-        D3D11_TEXTURE2D_DESC noise{};
-        noise.Width=noise.Height=n;
-        noise.MipLevels=noise.ArraySize=noise.SampleDesc.Count=1;
-        noise.Format=DXGI_FORMAT_R8_UNORM;
-        noise.Usage=D3D11_USAGE_IMMUTABLE;
-        noise.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA noiseData{lattice.data(),n,0};
-        ComPtr<ID3D11Texture2D> scalar;
-        check(d->CreateTexture2D(&noise,&noiseData,&scalar),"Create noise lattice");
-        check(d->CreateShaderResourceView(scalar.Get(),nullptr,&noiseField_),"Create noise view");
         D3D11_RASTERIZER_DESC raster{};
         raster.FillMode=D3D11_FILL_SOLID;
         raster.CullMode=D3D11_CULL_NONE;
@@ -3762,7 +3968,7 @@ class Renderer {
         snapshot.textures=snapshot.models=0;
         for(auto& entry:pool.textures){
             auto& t=entry.second;
-            if(!t.view)continue;
+            if(!t.present())continue;
             ++snapshot.textures;
             snapshot.textureGpuBytes+=t.gpuBytes;
             snapshot.sourceCopyBytes+=t.bytes.size();
@@ -3772,6 +3978,11 @@ class Renderer {
         snapshot.meshGpuBytes=snapshot.indexBytesSaved=0;
         auto count=[&](const Mesh& mesh){
             snapshot.meshGpuBytes+=mesh.gpuBytes;
+            if(mesh.geometry.storage){
+                auto& asset=*mesh.geometry.storage;
+                if(asset.legacyVertex)snapshot.meshGpuBytes+=asset.vertices+asset.indices;
+                snapshot.sourceCopyBytes+=asset.source.size();
+            }
             if(mesh.native&&mesh.native->resource)snapshot.meshGpuBytes+=mesh.native->resource->GetDesc().Width;
             snapshot.indexBytesSaved+=mesh.savedBytes;
         };
@@ -3808,7 +4019,7 @@ class Renderer {
 public:
     unsigned skinCount{},textureCount{},lightCount{},resolution{},displayEdge{};
     void trim(){
-        view_.reset();cachedViews_.clear();nativeLast_=false;
+        transfers_.reset();view_.reset();cachedViews_.clear();nativeLast_=false;
         list_={};clusters_={};terrain_={};
         solidQueue_.clear();maskQueue_.clear();
         std::vector<unsigned>().swap(compactIndices_);
@@ -3900,7 +4111,6 @@ public:
             camera.weather={weather.turbidity,weather.cloudCover,weather.mist,weather.wind};
             camera.lake={weather.waveHeight,weather.clarity,1.f/image.width,1.f/image.height};
             camera.waterInfo.y=float(samples);
-            clouds_.prepare(device);
         }
         image.water.update(space,camera,time);
         for(auto* mesh:list_.batches){
@@ -3914,7 +4124,7 @@ public:
         std::vector<Mesh*> feedback;
         if(space.virtualTextures){
             for(auto* mesh:list_.batches)if(!mesh->batch.empty()||!mesh->colors.empty()){
-                for(auto& s:mesh->sections)if(colors.find(s.maps[0])&&!s.liveSurface){
+                for(auto& s:mesh->sections)if(colors.find(s.maps[0]?s.maps[0]->view.Get():nullptr)&&!s.liveSurface){
                     feedback.push_back(mesh);break;
                 }
             }
@@ -3965,7 +4175,10 @@ public:
         }
         // A second editor view or an unsupported pass must hand resources
         // back before any compatibility commands can reference them.
+        if(dx)list_.preparePreview(*dx,device);
         pool.returnMaterials();
+        prepareNoise(device);
+        if(atmosphere)clouds_.prepare(device);
         if(space.terrain.valid())bindContacts(device);
         if(camera.scene.x>=4&&camera.scene.y>=.5f)bindLights(device);
         image.create(device,painter);
@@ -4056,7 +4269,7 @@ public:
         struct Bindings {
             ID3D11PixelShader* ps{};
             Surface material;
-            std::array<ID3D11ShaderResourceView*,5> textures{};
+            std::array<MapPool::Texture*,5> textures{};
             bool validPS{},validMaterial{},validTextures{};
         } bindings;
         auto draw=[&](Mesh* m){
@@ -4078,7 +4291,7 @@ public:
             constexpr UINT offsets[]={0,0};
             dc->IASetVertexBuffers(0,2,streams,stride,offsets);
             auto section=[&](const Section& s){
-                auto* vt=depthPass||s.liveSurface?nullptr:colors.find(s.maps[0]);
+                auto* vt=depthPass||s.liveSurface?nullptr:colors.find(s.maps[0]?s.maps[0]->view.Get():nullptr);
                 if(!vt&&demandPass)return;
                 bool mask=(s.surface.flags&1)&&s.surface.alphaCutoff>0;
                 bool live=s.liveSurface&&s.liveSurface<=space.surfaces.size();
@@ -4115,7 +4328,7 @@ public:
                         bindings.material=material;bindings.validMaterial=true;
                     }else ++list_.work.bindsSkipped;
                     if(!bindings.validTextures||bindings.textures!=s.maps){
-                        dc->PSSetShaderResources(1,UINT(s.maps.size()),s.maps.data());
+                        dc->PSSetShaderResources(1,UINT(s.maps.size()),s.legacyViews().data());
                         bindings.textures=s.maps;bindings.validTextures=true;
                     }else ++list_.work.bindsSkipped;
                 }
@@ -4195,7 +4408,7 @@ public:
             }
             if(!depthPass&&!water){
                 dc->UpdateSubresource(surface_.Get(),0,nullptr,&earth.surface,0,0);
-                dc->PSSetShaderResources(1,UINT(earth.maps.size()),earth.maps.data());
+                dc->PSSetShaderResources(1,UINT(earth.maps.size()),earth.legacyViews().data());
                 if(earth.surface.flags)++textureCount;
             }
             terrain_.draw(dc,depthPass?list_.lightFrustum:list_.eyeFrustum,water,space.weather.waveHeight,draws,triangles);

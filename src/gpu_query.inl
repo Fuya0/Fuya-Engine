@@ -9,6 +9,18 @@ class NativeStamps {
     std::array<Slot,count> slots_{};
     UINT active_=count,cursor_{};
     UINT64 frequency_{};
+    GpuClockSample correlation_{};
+    std::uint64_t refreshAt_{};
+    void calibrate() {
+        LARGE_INTEGER now{},freq{};
+        if(!QueryPerformanceCounter(&now)||std::uint64_t(now.QuadPart)<refreshAt_)return;
+        correlation_={};
+        if(!QueryPerformanceFrequency(&freq)||freq.QuadPart<=0)return;
+        refreshAt_=std::uint64_t(now.QuadPart+freq.QuadPart/2);
+        UINT64 gpu{},cpu{};
+        if(SUCCEEDED(queue_->GetClockCalibration(&gpu,&cpu))&&cpu)
+            correlation_={gpu,cpu,frequency_,std::uint64_t(freq.QuadPart)};
+    }
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12QueryHeap> queries_;
@@ -17,7 +29,7 @@ class NativeStamps {
     bool init(ID3D12Device* device,ID3D12CommandQueue* queue){
         if(device_.Get()==device&&queue_.Get()==queue)return results_!=nullptr;
         for(auto& slot:slots_)if(slot.serial)return false;
-        device_=device;queue_=queue;
+        device_=device;queue_=queue;correlation_={};refreshAt_=0;
         queries_.Reset();results_.Reset();
         if(queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT||
            FAILED(queue->GetTimestampFrequency(&frequency_))||!frequency_)return false;
@@ -41,6 +53,7 @@ public:
         for(UINT i=0;i<count;++i){
             UINT slot=(cursor_+i)%count;
             if(slots_[slot].serial)continue;
+            calibrate();
             slots_[slot]={serial,0};active_=slot;cursor_=(slot+1)%count;
             return true;
         }
@@ -75,7 +88,7 @@ public:
     void retire(std::uint64_t serial){
         for(auto& s:slots_)if(s.serial==serial){s={};return;}
     }
-    bool durations(std::uint64_t serial,std::array<float,marks-1>& phases,float* full=nullptr) const{
+    bool durations(std::uint64_t serial,std::array<float,marks-1>& phases,float* full=nullptr,GpuTiming* details=nullptr) const{
         for(UINT i=0;i<count;++i){
             auto& slot=slots_[i];
             const UINT n=full?stride:marks;
@@ -88,6 +101,16 @@ public:
             D3D12_RANGE empty{};
             results_->Unmap(0,&empty);
             if(t[marks-1]<=t.front()||!std::is_sorted(t.begin(),t.begin()+n))return false;
+            if(details){
+                // Match the actual query markers, not the time the host
+                // observed their fence. No wait is introduced for telemetry.
+                const auto start=correlation_.toQpc(t.front()),end=correlation_.toQpc(t[n-1]);
+                if(start&&end>=start){
+                    details->gpuStartQpc=start;
+                    details->gpuEndQpc=end;
+                    details->calibratedQpc=correlation_.cpu;
+                }
+            }
             if(full)*full=float(double(t.back()-t.front())*1000./double(frequency_));
             for(UINT j=0;j<marks-1;++j)
                 phases[j]=float(double(t[j+1]-t[j])*1000./double(frequency_));
@@ -283,7 +306,7 @@ class GpuQueries {
             if(completed<r.directFence)return false;
             auto& value=r.value;
             std::array<float,7> phases{};
-            if(completed==UINT64_MAX||!native.durations(value.frame,phases,&value.totalMs)){
+            if(completed==UINT64_MAX||!native.durations(value.frame,phases,&value.totalMs,&value)){
                 value.status=GpuStatus::Disjoint;
                 return true;
             }

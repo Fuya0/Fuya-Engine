@@ -4,7 +4,7 @@ Windows x64 原生 2D / 3D 游戏编辑器。编辑器和独立游戏共享 C++ 
 
 [模块依赖与接入方式](#引擎模块与依赖方向) · [组件生命周期](#组件生命周期与运行接口) · [插件契约](#编辑器插件接口-v1) · [验收标准](#长期验收标准) · [任务调度](#任务调度与并行渲染准备) · [性能与画质](#性能与画质验收)
 
-## 使用编辑器（3.19.0）
+## 使用编辑器（3.20.0）
 
 使用 Windows 工具包时，先将整个 ZIP 解压到可写目录，再运行 `FuyaEngine.exe`。请保留同目录的 `FuyaPlayer.exe`、`SDL3.dll` 和 `assets`。不同安装目录各自保存项目和布局。已有工程可直接打开原来的 `.fuya` 文件。
 
@@ -199,7 +199,7 @@ end
 
 ### 版本对照和帧率
 
-- **F7 → B** 将镜头对准当前书签。左边显示 2.3.0 同机位的原始 PNG，右边实时渲染 3.19.0。按住鼠标左键拖动分界线，**1–5** 切换机位。**B** 收起分屏，右键或滚轮也会退出分屏。**Tab** 比较内置与外部素材，**L** 切换光照和后处理。
+- **F7 → B** 将镜头对准当前书签。左边显示 2.3.0 同机位的原始 PNG，右边实时渲染 3.20.0。按住鼠标左键拖动分界线，**1–5** 切换机位。**B** 收起分屏，右键或滚轮也会退出分屏。**Tab** 比较内置与外部素材，**L** 切换光照和后处理。
 - 在自己的项目中也可使用版本对照。为主场景设置观察机位，按顺序导入同宽高比的 `reference_1.png`、`reference_2.png` 等图片，导出 EXE 后按 **F7**，在对应机位按 **B**。参考图按文件名读取，清理未引用资源时请保留。
 - **F3** 切换帧率、最近最多 60 帧的帧时间 P95、图形后端和 3D 渲染长边像素数。P95 代表 95% 的帧耗时不超过这个值。界面文字保持窗口分辨率。
 - 《暮光石庭》独立游戏默认启动自动画质，以 60 FPS 为调度目标，以 1056 像素长边起步，默认在 960 至 1152 之间调节，受实际窗口尺寸限制。**F4** 在流畅、场景原画质、精细和自动之间切换。**F7** 固定使用工程的画质设置。画面质量也受机器和其他程序占用影响。
@@ -843,7 +843,7 @@ fuya.plugin("编辑工具", "1.0", "组件检查", {
 | --- | --- |
 | `-CoreOnly` | 仅标准库构建，核心、组件目录与图、材质三组测试 |
 | `-Headless` | 前三组加曲线、物理、模型、资源流、工程和运行时。覆盖 2D / 3D、旧句柄、重复启停、延迟加载、回退以及脚本错误 |
-| `-PlayerOnly` | 编译无编辑器、无 SDL 和无专用测试路线的播放器。独立产物位于 `.codex/player-3.19.0` |
+| `-PlayerOnly` | 编译无编辑器、无 SDL 和无专用测试路线的播放器。独立产物位于 `.codex/player-3.20.0` |
 | 默认 FULL | 原生窗口、编辑器、插件事务、全套旧工程与首次创建 / 恢复 / 导出的自动化测试。画廊资源存在时会另跑五项图形测试 |
 | 两种播放器 | 对同一工程分别导出，比较同输入下的运行记录及车辆 CSV，要求逐字节相符。发行播放器还须拒绝专用测试参数 |
 
@@ -863,7 +863,44 @@ fuya.plugin("编辑工具", "1.0", "组件检查", {
 
 Windows 播放器完成第一帧后，前台 3D 游戏的主线程从普通优先级升一级，在失焦、暂停、进入菜单或退出后复原。进程、其他程序、工作线程和电源策略保持原状。已有外部调度设置的线程沿用原值。设置环境变量 `FUYA_FRAME_PRIORITY=0` 可关闭这项行为。联合测试走同一调度逻辑，逐帧记录 thread_priority。无界面性能基线保留普通优先级。
 
-### 原生呈现与统一调度（3.19）
+### 3.20 全屏 DX12、上传与性能回归
+
+默认全屏三维路径在直接队列中分段录制阴影、场景、可见性、植被和后处理。分段命令列表可以组合提交，列表边界不能保证 Windows 在此处切换 GPU 工作。CPU 视锥剔除使用 `parallelForShared` 动态领取固定大小的分块，调用线程可完成未被领取的工作，函数返回前等待所有实际使用输入的协作线程。需要固定分工的客户端仍可使用 `parallelFor`。
+
+- 几何、材质和动态场数据通过独立 COPY 队列提交。直接队列在首次使用时等待上传围栏。相同的相机场数据可复用，`field_copies` 只计实际更新，`field_reuse` 计复用。检查 `copy_batches`、`copy_bytes`、`copy_waits`、`native_mesh_uploads` 和 `mip_draws` 可以区分启动与运行期开销。
+- 满足变换与裁剪条件的 HUD 通过原生实例批次叠加，DirectWrite 字形覆盖缓存由 CPU 生成。设 `FUYA_NATIVE_HUD=0` 可以复测兼容模式。编辑器局部视图、复杂混合绘制、独立 D3D11 和设备初始化仍保留兼容后端。
+- `-RequireNativeFrame` 对暮光石庭的每个活动帧检查三维绘制、原生合成、分段、计时、原生 HUD 以及兼容交接次数。冷启动单独核对，不能用原生输出次数代替整帧覆盖。用于验收与基线的 Python 工具要求 Python 3.9 或更新版本，仅使用标准库。
+
+```powershell
+# 推送、PR 和定时 CI 在 Linux x64、Linux ARM64 和 Windows x64 重复运行调度基准
+python -B tests/benchmark_tests.py
+python -B scripts/benchmark.py --cpu .codex/build-core/Release/fuya_tests.exe --out .codex/cpu.json
+
+# 物理设备依次测试。奇偶轮次反转选卡顺序，输出路径见 Hardware baseline
+./scripts/build.ps1 -SkipTests -RuntimeSeconds 120 -TraceSteps -HardwareMatrix -HardwareRounds 3 -RequireNativeFrame
+# 复跑时传入同机、同驱动、同配置生成的历史 matrix.json
+./scripts/build.ps1 -SkipTests -RuntimeSeconds 120 -TraceSteps -HardwareMatrix -HardwareRounds 3 -ReferenceMatrix $baseline
+```
+
+使用已授权的 Windows 实机执行硬件矩阵，保留 `.codex/hardware` 下的基线文件和 `.codex/runtime` 中的完整轨迹。对不同机器的摘要使用 `-HardwareReports`。回归比较要求两批主机配置、驱动、场景指纹、采集选项和轮数一致，每批只允许一种二进制。按设备比较中位数，平均 FPS 降幅超过 5%、1% Low 降幅超过 10% 或 P99 增幅超过 10% 均会失败。超过 50 ms 的帧数、围栏等待次数、连续超时次数、丢时以及各轮最长连续超时的最大值同时超过 20% 和一个计量单位的增幅时也会失败。之前全部稳定 60 Hz 的分组不允许退步。可额外传 `-RequireStable60` 强制每轮达标。
+
+### Windows 时间线诊断
+
+```powershell
+./scripts/trace.ps1 -Probe
+./scripts/trace.ps1 -SelfTest
+./scripts/build.ps1 -SkipTests -RuntimeSeconds 60 -TraceSteps -RequireNativeFrame -TraceEtw
+# 通过系统探测后，在允许系统级 ETW 的主机联采调度与 DxgKrnl 队列
+./scripts/build.ps1 -SkipTests -RuntimeSeconds 60 -TraceSteps -RequireNativeFrame -TraceEtw -TraceSystem
+```
+
+`-TraceEtw` 只跟踪被测程序的帧标记、D3D12 与 DXGI API 区间。ETL 是容量有限的环形文件，适合短测。系统模式需要额外的 Windows 权限，权限不足时明确失败。测试不自动提权，也不停止外部会话。请将所有 ETL 和原始日志保留在本机。系统调度和 GPU 驱动包信息的覆盖情况见 `trace-summary.json`，缺失样本不作零耗时处理。
+
+`gpu.csv` 记录基于直接队列时钟校准得到的 QPC 起止估计。按来源帧连接 `frames.csv` 的等候区间，用 `python -B scripts/benchmark.py --frames $runtimeDirectory --out .codex/waits.json` 可复核等待时刻与来源 GPU 时间区间的交集。`$runtimeDirectory` 指向对应的 `.codex/qa/runtime` 目录。时间区间可能包含驱动排队或抢占，交集不代表 GPU 独占时间。CPU API 耗时、GPU 时间戳跨度和显示延迟应分开解释。
+
+设计参考 [DirectXTK12 批量绘制](https://github.com/microsoft/DirectXTK12/blob/main/Src/SpriteBatch.cpp)、[DirectXTK12 上传批次](https://github.com/microsoft/DirectXTK12/blob/main/Src/ResourceUploadBatch.cpp)、[Tracy D3D12 时钟校准](https://github.com/wolfpld/tracy/blob/master/public/tracy/TracyD3D12.hpp) 及 [PresentMon ETW 会话](https://github.com/GameTechDev/PresentMon/blob/main/PresentData/PresentMonTraceSession.cpp)。
+
+### 3.19 兼容基线与统一调度
 
 - 全窗口三维视图满足尺寸和变换要求时，DX12 直接合成到交换链，原生时间戳从主场景命令覆盖到叠加层提交之后。查询数据随提交围栏退休，主线程不等查询。窗口局部视图、离屏视图或裁剪等场合仍可走兼容合成。2D、文字、HUD 与部分网格和贴图导入仍使用 D2D、D3D11On12。设置 `FUYA_NATIVE_PRESENT=0` 可测量原有呈现链。
 - 联合验收逐帧记录 `native_output`、`native_timing`、`bridge_targets`、`bridge_flushes`。原生合成与 HUD 交接可以在同一帧发生。前两项表示实际选用的路径，已取回且有效的查询数量另见 `gpu_valid`。跨版本以 `wall_ms` 为主，旧版兼容查询和新版原生查询的计时起点不同。
@@ -1204,13 +1241,13 @@ Windows x64 开发者试用前，仍需在以下范围逐项验证。单台开�
 
 ```powershell
 .\scripts\build.ps1
-.\.codex\bin-3.19.0\FuyaEngine.exe
+.\.codex\bin-3.20.0\FuyaEngine.exe
 ```
 
 - 首次开发流程测试 `first_create` 和 `first_recover` 在独立进程中操作启动器、引导、撤销与重做、后台备份和恢复，验证原项目未改写。`first_win` 和 `first_loss` 在独立目录运行导出的 EXE，向游戏窗口发送按键并验证胜负。截图在 `.codex/build/.codex/qa/first`。
 - `scripts\build.ps1 -CoreOnly` 只编译和测试纯 C++ 核心、图与材质。其他平台可用 CMake 配置 `-DFUYA_DESKTOP=OFF`，本次仅验证了 Windows。
 - `scripts\smoke.ps1` 检查三座庭院、轨道编辑器、两个物理实验和主编辑器。在隐藏窗口中检查布局切换与恢复、树节点拖放与子对象变换、空白建项目、试玩、Lua 错误回退、按键与鼠标操作、诊断和导出，再将十六个导出物各自放入空目录独立启动。《星潮信使》通过独立窗口按键走完两关，校验 6 分结算。《裂核行动》用实际窗口鼠标消息连续完成两关，校验 5 个目标的结算。插件从空白 3D 工程生成的小游戏在无插件环境下收集 3 颗晶体通关。《云端回路》用独立窗口键盘消息收集 9 颗晶体并走完三关。新建的冒险小关卡检查 GLB 导入、实例化和通关。《风塔遗迹》通过播放器键盘消息完成两关战斗与探索，校验 6 枚符石和 7 名守卫。《长风谷》检查地形编辑、撤销与重做、光源和蒙皮渲染计数、两区 6 枚风印和 9 名敌人。《逐光之誓》验证三章剧情、Boss 战、结局和重启后继续旅程。《雾海行纪》验证七个地点、分区回收、首领、结局及重启后恢复手记。《苍岚远境》验证十一处地标、地图导航、笔刷撤销、材质、分区、通关和跨进程读档。《潮汐之境》另测多级地形、材质图、双骨架映射、场景批量操作、跨进程自动存档和分页 GPU 时间。《曙光边境》另测外域起步、笔刷撤销、工坊、匹配、越界、13 个地标、终局与重启恢复。《霜岭遗境》检查双精度坐标、跨原点物理、地表接缝、光追统计、13 处地点和结局读档。《岩冠之境》另测扫描模型、观察机位、v14 渲染选项和带扫描资产的独立游戏通关。截图在项目 .codex/qa。
-- `scripts\package.ps1` 依次执行 Release 构建、CTest、窗口测试和打包，产出 `.codex\artifacts\3.19.0` 内的工具包 ZIP、单文件示例 Summit.exe 与 SHA-256 校验值。提供城堡素材时还生成 Court.exe 和 CREDITS.txt。
+- `scripts\package.ps1` 依次执行 Release 构建、CTest、窗口测试和打包，产出 `.codex\artifacts\3.20.0` 内的工具包 ZIP、单文件示例 Summit.exe 与 SHA-256 校验值。提供城堡素材时还生成 Court.exe 和 CREDITS.txt。
 
 ## 依赖与参考
 

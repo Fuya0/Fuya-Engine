@@ -43,6 +43,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#if FUYA_TEST_ROUTES
+#include "runtime_trace.inl"
+#endif
 
 #if defined(FUYA_ALLOCATION_AUDIT) && FUYA_TEST_ROUTES
 // Only linked into the optional QA executable. No process-wide hooks in the
@@ -807,6 +810,32 @@ FrameTimeStats runtimeDurations(std::size_t expected){
 struct RuntimeTrace {
     RuntimeStress load;
     RuntimeLog log;
+    fuya::diagnostics::EtwCapture etw;
+    struct PipelineCounters {
+        std::array<std::uint64_t,14> values{};
+        std::uint64_t activeOnly{},hud{},segmented{},hotFlushes{};
+        static void emit(std::ostream& out,const std::array<std::uint64_t,14>& row){
+            for(size_t i=0;i<row.size();++i){
+                if(i)out<<',';
+                out<<row[i];
+            }
+        }
+        void append(std::ostream& out,const FramePacing& p,bool hot){
+            const std::array<std::uint64_t,14> row{
+                p.nativeOnly(),p.nativeHudDraws,p.nativeHudItems,p.nativeHudBytes,p.nativeHudLabels,
+                p.copyBatches,p.copyRegions,p.copyWaits,p.copyBytes,p.gpuSegments,p.nativeMeshUploads,p.fieldReuse,
+                p.nativeTextureUploads,p.mipDraws};
+            emit(out,row);
+            for(size_t i=0;i<row.size();++i)values[i]+=row[i];
+            if(hot){
+                activeOnly+=p.nativeOnly();
+                hotFlushes+=p.bridgeFlushes;
+                hud+=p.nativeHudDraws!=0;
+                segmented+=p.gpuSegments>=2;
+            }
+        }
+        void print(std::ostream& out) const {emit(out,values);}
+    } pipeline;
     std::ostringstream frames,gpu,memory,stalls;
     // A fence can reference an older submission. Never borrow timings from
     // the same-numbered CPU frame or wait for a not-yet-ready query.
@@ -841,7 +870,7 @@ struct RuntimeTrace {
     Stamp origin{},firstPresent{},simulationAt{},previous{},input{},assets{},update{},draw{},record{},present{},nextLoad{},queued{},nextStats{};
     ULONG64 cycleBegin{},cycleUpdate{},cycleDraw{},cyclePresent{};
     std::uint64_t count{},valid{},wins{},reloads{},requests{},loaded{},totalTicks{},totalSteps{},calls{},rpSteps{};
-    std::uint64_t nativeFrames{},temporaryTextures{},fieldCopies{},bridgeLists{},deferred{},overruns{};
+    std::uint64_t nativeFrames{},temporaryTextures{},fieldCopies{},fieldReuses{},bridgeLists{},deferred{},overruns{};
     std::uint64_t nativeOutput{},nativeTiming{},bridged{},flushes{},over50{},over100{},runtimeDelays{};
     unsigned adapterIndex{~0u},renderEdge{},resolveEdge{};
     std::unique_ptr<Stage> incoming;
@@ -865,6 +894,7 @@ struct RuntimeTrace {
         memory<<"frame,active_s,tag,live_bytes,peak_bytes,growth_bytes,allocations,frees,failures,cpp_audit,private_bytes,handles\n";
         summary.open(dir/"summary.csv",std::ios::trunc);
         log.start(dir);
+        etw.start(dir);
         frames<<"frame,qpc_begin,qpc_end,qpc_freq,thread_id,wall_ms,elapsed_s,"
                 "qpc_input,qpc_assets,qpc_update,qpc_draw,qpc_record,qpc_present,"
                 "cycle_begin,cycle_update,cycle_draw,cycle_present,cycle_end,"
@@ -879,9 +909,10 @@ struct RuntimeTrace {
                 "cold,active_s,texture_hits,model_hits,pipeline_init_ms,shader_hits,shader_misses,pso_hits,pso_misses,thread_priority,temporary_textures,field_copies,"
                 "fence_target,fence_before,fence_after,fence_source,fence_deferrals,fence_progress,fence_reason,fence_max_gap_ms,fence_overshoots,bridge_lists,prepass_draws,prepass_triangles,"
                 "native_output,native_timing,bridge_targets,bridge_flushes,adapter_index,task_active,task_pending,"
-                "helpers,assists,assist_denied,assist_yields,local_slices\n";
+                "helpers,assists,assist_denied,assist_yields,local_slices,"
+                "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,wait_start_qpc,wait_end_qpc\n";
         gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
-             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms,gpu_process_pct,gpu_age_ms,health_sample\n";
+             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms,gpu_process_pct,gpu_age_ms,health_sample,gpu_start_qpc,gpu_end_qpc,calibration_qpc,ui_ms\n";
     }
     void start(){
         previous=origin=now();
@@ -963,6 +994,7 @@ struct RuntimeTrace {
         nativeFrames+=pacing.nativeDraws!=0;
         temporaryTextures+=pacing.temporaryTextures;
         fieldCopies+=pacing.fieldCopies;
+        fieldReuses+=pacing.fieldReuse;
         bridgeLists+=pacing.bridgeLists;
         deferred+=pacing.fenceDeferrals;
         overruns+=pacing.fenceOvershoots;
@@ -1023,7 +1055,8 @@ struct RuntimeTrace {
                <<v.health.busyPct<<','<<v.health.clockMHz<<','<<v.health.temperatureC<<','
                <<v.health.localUsedMiB<<','<<v.health.localBudgetMiB<<','
                <<v.solidMs<<','<<v.occlusionMs<<','<<v.foliageMs<<','<<v.overlayMs<<','
-               <<v.health.processBusyPct<<','<<v.health.ageMs<<','<<v.health.sample<<'\n';
+               <<v.health.processBusyPct<<','<<v.health.ageMs<<','<<v.health.sample<<','
+               <<v.gpuStartQpc<<','<<v.gpuEndQpc<<','<<v.calibratedQpc<<','<<v.uiMs<<'\n';
         }
         if(count>1&&ms(end-previous)>50.){
             const auto source=pacing.fenceReason?pacing.fenceFrame:0;
@@ -1037,6 +1070,7 @@ struct RuntimeTrace {
             stalls<<','<<tasks.queued<<','<<tasks.helpers<<','<<tasks.assistYields<<','
                   <<cycleEnd-cycleBegin<<','<<swapped<<'\n';
         }
+        etw.frame(t.frame,previous,update,draw,record,present,end,pacing.fenceFrame,pacing.fenceMs,cycleEnd-cycleBegin);
         const auto pending=incoming?incoming->streaming().pendingBytes:0;
         // Consecutive end-of-Present boundaries include instrumentation.
         // Each column from logging_ms to present_ms is disjoint. The
@@ -1069,7 +1103,9 @@ struct RuntimeTrace {
               <<pacing.prepassDraws<<','<<pacing.prepassTriangles<<','
               <<pacing.nativePresent<<','<<pacing.nativeTiming<<','<<pacing.bridgeTargets<<','<<pacing.bridgeFlushes<<','
               <<adapterIndex<<','<<tasks.running<<','<<tasks.queued<<','<<tasks.helpers<<','<<tasks.assists<<','
-              <<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<'\n';
+              <<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<',';
+        pipeline.append(frames,pacing,count>1);
+        frames<<','<<pacing.waitStartQpc<<','<<pacing.waitEndQpc<<'\n';
         if(sample||count%128==0||elapsed>=requested)
             log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows(),std::move(memory).str(),std::move(stalls).str());
         previous=end;
@@ -1082,7 +1118,8 @@ struct RuntimeTrace {
         summary<<"seconds,frames,ticks,physics_steps,rp_steps,lua_calls,wins,requests,reloads,async_assets,"
                  "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms,cpp_audit,fence_deferrals,fence_overshoots,bridge_lists,mean_fps,p99_ms,low_fps,over_60,bursts_60,longest_60,peak_ms,"
                  "render_edge,resolve_edge,adapter_index,gpu_vendor,gpu_device,uma,dedicated_mib,native_output,native_timing,"
-                 "bridge_targets,bridge_flushes,over50,over100,fences50,workers,helper_limit,peak_helpers,assists,assist_denied,assist_yields,local_slices\n"
+                 "bridge_targets,bridge_flushes,over50,over100,fences50,workers,helper_limit,peak_helpers,assists,assist_denied,assist_yields,local_slices,"
+                 "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,active_native_only,hud_frames,segmented_frames,active_bridge_flushes\n"
                <<elapsed<<','<<count<<','<<totalTicks<<','<<totalSteps<<','<<rpSteps<<','<<calls<<','
                <<wins<<','<<requests<<','<<reloads<<','<<loaded<<','<<valid<<','<<dropped<<','
                <<freq<<','<<thread<<','<<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','
@@ -1093,16 +1130,18 @@ struct RuntimeTrace {
                <<renderEdge<<','<<resolveEdge<<','<<adapterIndex<<','<<pacing.adapterVendor<<','<<pacing.adapterDevice<<','
                <<pacing.uma<<','<<pacing.dedicatedMiB<<','<<nativeOutput<<','<<nativeTiming<<','<<bridged<<','<<flushes<<','
                <<over50<<','<<over100<<','<<runtimeDelays<<','<<tasks.workers<<','<<tasks.helperLimit<<','<<tasks.peakHelpers<<','
-               <<tasks.assists<<','<<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<'\n';
+               <<tasks.assists<<','<<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<',';
+        pipeline.print(summary);
+        summary<<','<<pipeline.activeOnly<<','<<pipeline.hud<<','<<pipeline.segmented<<','<<pipeline.hotFlushes<<'\n';
         summary.close();
-        // This court uses a ground contact texture on every native pass.
+        // The contact field can come from a completed, byte-identical cached image.
         // Repeated short checkouts accumulate return-fence work in 11on12.
         // Respect the explicit nonresident mode used for A/B profiling.
         wchar_t mode[2]{};
         const bool transient=GetEnvironmentVariableW(L"FUYA_RESIDENT",mode,2)==1&&mode[0]==L'0';
         if(canvas.d3d12()&&bridgeLists)
             throw std::runtime_error("Unbounded compatibility command list churn");
-        if(nativeFrames&&(fieldCopies<nativeFrames||(!transient&&temporaryTextures)))
+        if(nativeFrames&&(fieldCopies+fieldReuses<nativeFrames||(!transient&&temporaryTextures)))
             throw std::runtime_error("Court native field upload or residency regression");
         return true;
     }

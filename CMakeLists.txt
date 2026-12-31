@@ -42,7 +42,7 @@ function(fuya_module_contract)
   fuya_module(FuyaBake "d3dcompiler fuya_boundaries" bake_programs.cpp)
   fuya_module(FuyaSceneShaders "FuyaBake")
   fuya_module(fuya_graphics "fuya_data FuyaSceneShaders bcrypt d3d12 d3d11 d3dcompiler dxgi d2d1 dwrite windowscodecs ole32"
-    canvas.hpp canvas.cpp materials.inl gpu_query.inl dx_probe.hlsl dx_bridge.inl dx_rays.inl
+    canvas.hpp canvas.cpp materials.inl gpu_query.inl dx_probe.hlsl dx_bridge.inl dx_rays.inl dx_hud.inl dx_upload.inl
     spatial.inl instance_cache.inl postprocess.inl temporal.inl lighting_gpu.inl pbr.inl
     frontier_sky.inl atmosphere.inl lake_optics.inl complexion.inl live_material.inl radiance.inl
     ray_transport.inl ray_scene.inl sanctuary.inl terrain_gpu.inl virtual_clusters.inl virtual_color.inl
@@ -51,7 +51,7 @@ function(fuya_module_contract)
   fuya_module(fuya "fuya_core fuya_curve fuya_graphics SDL3::SDL3 ole32"
     runtime.hpp runtime.cpp effects.hpp effects.cpp)
   fuya_module(FuyaPlayer "fuya_stage fuya_gameplay fuya_project shell32 ole32 imm32"
-    main.cpp player.rc lookbook.inl quality_benchmark.inl summit_benchmark.inl windows_diagnostics.hpp)
+    main.cpp player.rc runtime_trace.inl lookbook.inl quality_benchmark.inl summit_benchmark.inl windows_diagnostics.hpp)
 
   set(includes "module,source,dependency,header\n")
   file(GLOB_RECURSE units RELATIVE "${root}" "${root}/src/*" "${root}/include/*" "${root}/player/*")
@@ -179,7 +179,7 @@ if(CMAKE_SCRIPT_MODE_FILE)
   return()
 endif()
 
-project(FuyaEngine VERSION 3.19.0 LANGUAGES CXX)
+project(FuyaEngine VERSION 3.20.0 LANGUAGES CXX)
 include(CTest)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)

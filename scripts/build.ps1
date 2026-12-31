@@ -1,4 +1,5 @@
 param([switch]$HardwareMatrix,[ValidateRange(-1,99999)][int]$AdapterIndex=-1,[string[]]$HardwareReports,[switch]$RequireNativeOutput,
+    [switch]$TraceEtw,[switch]$TraceSystem,[switch]$RequireNativeFrame,[ValidateRange(1,15)][int]$HardwareRounds=1,[string]$ReferenceMatrix,
     [ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,[switch]$TraceAllocations,[switch]$RequireStable60,
     [switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
     [ValidateRange(0,7200)][int]$BudgetSoakSeconds=0,[long]$CpuMask=15,[ValidateRange(0,8)][int]$LoadThreads=3,
@@ -6,6 +7,12 @@ param([switch]$HardwareMatrix,[ValidateRange(-1,99999)][int]$AdapterIndex=-1,[st
     [ValidateRange(0,1800)][int]$SoakSeconds=0,[ValidateSet('Auto','Integrated','Discrete','High')][string]$GpuTier='Auto')
 $ErrorActionPreference='Stop'
 if($args.Count){throw "Unexpected arguments: $args"}
+if(($TraceEtw -or $TraceSystem) -and !$RuntimeSeconds){throw 'ETW requires -RuntimeSeconds'}
+if($HardwareRounds -gt 1 -or $ReferenceMatrix){
+    if(!$HardwareMatrix -and $AdapterIndex -lt 0){throw 'Hardware rounds require -HardwareMatrix or -AdapterIndex'}
+    $RequireNativeFrame=[switch]$true
+}
+if($RequireNativeFrame){$RequireNativeOutput=[switch]$true}
 if($HardwareMatrix -and $AdapterIndex -ge 0){throw 'Select one adapter or the full matrix'}
 if($HardwareMatrix -or $AdapterIndex -ge 0 -or $RequireNativeOutput){$RequireNative=[switch]$true}
 if($RuntimeSeconds -and ($RuntimeSeconds -lt 20 -or $CpuBudget -or $CoreOnly -or $Headless -or $PlayerOnly -or $Acceptance -or $MemoryCheck)){
@@ -81,12 +88,16 @@ function Export-FuyaHardwareComparison([string[]]$paths) {
             if($null -eq $d.protocol.$_){throw "Missing test condition $_"}
             "$_=$($d.protocol.$_)"
         }) -join ';'
+        $current+=';etw='+$(if($d.protocol.etw){$d.protocol.etw}else{'off'})
+        $current+=';systemTrace='+[bool]$d.protocol.systemTrace
         if($key -and $key -cne $current){throw 'Cannot compare different scenes, dimensions, durations, workloads or profiling modes'}
         $key=$current
         [pscustomobject]@{version=$d.version;cpu=$d.host.cpu.model;logical=$d.host.cpu.logical;gpu=$d.host.gpu.model
             vendor=$d.host.gpu.vendor;device=$d.host.gpu.device;driver=$d.host.gpu.driver;uma=$d.uma
             frames=$s.frames;fps=$s.mean;p99_ms=$s.p99;low_fps=$s.low;peak_ms=$s.peak;bursts=$s.bursts;over100=$s.over100
             dropped_ms=$s.dropped;fences50=$s.fences50;native_output=$s.output;timing_frames=$s.timing
+            active_native_only=$s.activeOnly;hud_frames=$s.hudFrames;segmented_frames=$s.segmentedFrames
+            copy_bytes=$s.copyBytes;field_reuse=$s.fieldReuse;longest=$s.longest;over50=$s.over50
             bridge_targets=$s.bridgeTargets;bridge_flushes=$s.bridgeFlushes;private_drift_mib=$s.drift
             worker_limit=$s.limit;peak_helpers=$s.peakHelpers;stable60=$d.stable60;binary=$d.game}
     }
@@ -104,7 +115,7 @@ if($HardwareReports){
 function Write-FuyaHardwareSnapshot($s,[string]$dir,[string]$hash,[bool]$valid,[bool]$stable,[double]$drift) {
     if([int]$s.backend -ne 12 -or [int]$s.software -or [long]$s.native_frames -ne [long]$s.frames){return}
     $machine=Get-FuyaMachine ([int]$s.gpu_vendor) ([int]$s.gpu_device)
-    $profile=foreach($name in 'PREPASS','VRS','ASYNC','GPU_MATERIALS','RESIDENT','QUEUE_LIMIT','FRAME_PRIORITY','LOD','NATIVE_PRESENT'){
+    $profile=foreach($name in 'PREPASS','VRS','ASYNC','GPU_MATERIALS','RESIDENT','QUEUE_LIMIT','FRAME_PRIORITY','LOD','NATIVE_PRESENT','NATIVE_HUD'){
         $value=[Environment]::GetEnvironmentVariable("FUYA_$name")
         if($null -ne $value){
             if($value -notmatch '^(auto|[0-9]{1,8})$'){throw "Unsupported hardware profile switch FUYA_$name"}
@@ -112,13 +123,17 @@ function Write-FuyaHardwareSnapshot($s,[string]$dir,[string]$hash,[bool]$valid,[
         }
     }
     $profile='fixed-v1,'+($profile -join ',')
+    $traceMode=if($TraceEtw){'2'}elseif($env:FUYA_ETW -in '1','2'){$env:FUYA_ETW}else{'off'}
     $protocol=[ordered]@{scene='Court';content=(Get-FuyaContentId);seconds=$RuntimeSeconds;bodies=$RuntimeBodies
         steps=[bool]$TraceSteps;audit=[bool]$TraceAllocations;render=[int]$s.render_edge;resolve=[int]$s.resolve_edge
-        backend=[int]$s.backend;preset=$profile}
+        backend=[int]$s.backend;preset=$profile;etw=$traceMode;systemTrace=[bool]$TraceSystem}
     $metrics=[ordered]@{frames=[long]$s.frames;native=[long]$s.native_frames;output=[long]$s.native_output
         timing=[long]$s.native_timing;bridgeTargets=[long]$s.bridge_targets;bridgeFlushes=[long]$s.bridge_flushes
         mean=[double]$s.mean_fps;p99=[double]$s.p99_ms;low=[double]$s.low_fps;peak=[double]$s.peak_ms
         bursts=[long]$s.bursts_60;over100=[long]$s.over100;dropped=[double]$s.dropped_ms;fences50=[long]$s.fences50
+        longest=[long]$s.longest_60;over50=[long]$s.over50;activeOnly=[long]$s.active_native_only
+        hudFrames=[long]$s.hud_frames;segmentedFrames=[long]$s.segmented_frames;copyBytes=[long]$s.copy_bytes
+        copyBatches=[long]$s.copy_batches;copyWaits=[long]$s.copy_waits;fieldReuse=[long]$s.field_reuse
         drift=$drift;limit=[int]$s.helper_limit;peakHelpers=[int]$s.peak_helpers}
     $path=Join-Path $dir 'hardware.json'
     [ordered]@{schema='fuya.runtime.1';version=$version;game=$hash;protocol=$protocol;host=$machine;adapter=[int]$s.adapter_index
@@ -142,21 +157,36 @@ function Invoke-FuyaHardwareTrials {
     $previousDevice=$env:FUYA_DXGI_ADAPTER
     $reports=@();$issues=@()
     try{
-        foreach($gpu in $devices){
-            $env:FUYA_DXGI_ADAPTER=$gpu.index
-            Write-Host "Testing DXGI $($gpu.index) vendor $($gpu.vendor) device $($gpu.device)"
-            try {
-                $trial=Invoke-FuyaRuntimeStress
-                if(!$trial){throw 'Missing hardware report'}
-                $reports+=$trial
-            }catch{
-                $issues+="DXGI $($gpu.index) - $($_.Exception.Message)"
-                Write-Warning $issues[-1]
+        $ordered=@($devices)
+        for($round=0;$round -lt $HardwareRounds;$round++){
+            # Alternate card order to reduce warm-up and time-of-run bias.
+            if($round){[array]::Reverse($ordered)}
+            foreach($gpu in $ordered){
+                $env:FUYA_DXGI_ADAPTER=$gpu.index
+                Write-Host "Testing DXGI $($gpu.index) vendor $($gpu.vendor) device $($gpu.device)"
+                try {
+                    $trial=Invoke-FuyaRuntimeStress
+                    if(!$trial){throw 'Missing hardware report'}
+                    $reports+=$trial
+                }catch{
+                    $issues+="DXGI $($gpu.index) - $($_.Exception.Message)"
+                    Write-Warning $issues[-1]
+                }
             }
         }
     }finally{$env:FUYA_DXGI_ADAPTER=$previousDevice}
     if($reports.Count){Export-FuyaHardwareComparison $reports}
     if($issues.Count){throw ($issues -join ' / ')}
+    if($RequireNativeFrame){
+        $matrixPath=Join-Path $inventory 'matrix.json'
+        $options=@('-B',"$PSScriptRoot/benchmark.py",'--out',$matrixPath)
+        if($ReferenceMatrix){$options+=@('--reference',$ReferenceMatrix)}
+        $options+='--gpu'
+        $options+=$reports
+        Write-Host "Hardware baseline $matrixPath"
+        & python @options
+        if($LASTEXITCODE){throw "Hardware validation failed. See $matrixPath"}
+    }
 }
 
 function Get-FuyaAcceptanceInputs {
@@ -344,19 +374,26 @@ function Invoke-FuyaRuntimeStress {
         throw "Court export failed. Check FUYA_GALLERY assets and $dir/.codex/qa/studio-error.txt"
     }
     $hash=(Get-FileHash -LiteralPath $app).Hash
+    $oldEtw=$env:FUYA_ETW
+    if($TraceSystem){& "$PSScriptRoot/trace.ps1" -Probe -RequireSystem | Out-Host}
     $oldBodies=$env:FUYA_STRESS_BODIES
     $oldNative=$env:FUYA_NATIVE
     $child=$null;$sampler=$null
     try{
         $env:FUYA_STRESS_BODIES="$RuntimeBodies"
+        if($TraceEtw){$env:FUYA_ETW='2'}
         if($RequireNative){$env:FUYA_NATIVE='strict'}
         $child=Start-Process -FilePath $app -PassThru -WindowStyle Hidden -WorkingDirectory $dir `
             -ArgumentList @('--stress-runtime',"$RuntimeSeconds") -RedirectStandardOutput "$dir/run.log" -RedirectStandardError "$dir/error.log"
         if($TraceSteps){$sampler=[Fuya.ThreadSampler]::new($child.Id,"$dir/scheduler.csv")}
+        if($TraceSystem){
+            & "$PSScriptRoot/trace.ps1" -Runtime "$dir/.codex/qa/runtime" -ProcessId $child.Id -Seconds $RuntimeSeconds -RequireSystem | Out-Host
+        }
         if(!$child.WaitForExit(1000*($RuntimeSeconds+240))){throw "Runtime watchdog timeout $dir"}
         $child.WaitForExit()
         $status=$child.ExitCode
     }finally{
+        $env:FUYA_ETW=$oldEtw
         $env:FUYA_STRESS_BODIES=$oldBodies
         $env:FUYA_NATIVE=$oldNative
         if($child -and !$child.HasExited){$child.Kill();$child.WaitForExit()}
@@ -370,9 +407,16 @@ function Invoke-FuyaRuntimeStress {
        (Compare-Object $runtimeInputs @(Get-FuyaAcceptanceInputs) -Property path,sha256 -CaseSensitive)){
         throw 'Build or source changed during the runtime test'
     }
+    if($TraceEtw -or $TraceSystem){
+        & "$PSScriptRoot/trace.ps1" -Runtime $data -RequireFrames:$TraceEtw -RequireSystem:$TraceSystem | Out-Host
+        $etwInfo=Get-Content "$data/trace-summary.json" -Raw|ConvertFrom-Json
+        if($TraceEtw -and (!$etwInfo.apiEnabled -or !$etwInfo.metrics.executePairs -or !$etwInfo.metrics.presentPairs)){
+            throw 'Application ETW lacks D3D12 or DXGI API pairs'
+        }
+    }
     $steps=if($RuntimeBodies){[long]$s.ticks}else{0}
     $native=([int]$s.backend -eq 12 -and [long]$s.native_frames -eq [long]$s.frames -and
-        [long]$s.temporary_textures -eq 0 -and [long]$s.field_copies -ge [long]$s.frames)
+        [long]$s.temporary_textures -eq 0 -and ([long]$s.field_copies+[long]$s.field_reuse) -ge [long]$s.frames)
     $memory=Import-Csv "$data/memory.csv"
     $tags=@($memory.tag|Sort-Object -Unique)
     $samples=@($memory|Where-Object tag -eq 'lua')
@@ -406,18 +450,27 @@ function Invoke-FuyaRuntimeStress {
     $pinned=$null -eq $env:FUYA_DXGI_ADAPTER -or [long]$s.adapter_index -eq [int]$env:FUYA_DXGI_ADAPTER
     $direct=[long]$s.native_output -eq [long]$s.frames -and [long]$s.native_timing -eq [long]$s.frames
     $traceMatches=Test-FuyaStallTrace $data ([long]$s.over50)
-    $valid=($traceMatches -and $accounted -and $pinned -and (!$RequireNativeOutput -or $direct) -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
+    $allNative=([long]$s.active_native_only -eq [long]$s.active_frames -and
+        [long]$s.hud_frames -eq [long]$s.active_frames -and [long]$s.segmented_frames -eq [long]$s.active_frames -and
+        [long]$s.active_bridge_flushes -eq 0 -and [long]$s.copy_bytes -gt 0 -and [long]$s.copy_batches -gt 0)
+    $valid=($traceMatches -and (!$RequireNativeFrame -or $allNative) -and $accounted -and $pinned -and (!$RequireNativeOutput -or $direct) -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
         [long]$s.physics_steps -eq $steps -and [long]$s.lua_calls -eq [long]$s.ticks -and
         [long]$s.rp_steps -gt 0 -and [long]$s.reloads -gt 0 -and [long]$s.async_assets -gt 0 -and
         [long]$s.gpu_valid -gt 0 -and [int]$s.software -eq 0 -and
         (!$TraceSteps -or $sampler.Tid -eq [int]$s.thread_id))
     $files=foreach($name in 'frames','gpu','physics','memory','stalls','summary'){Get-FileHash -LiteralPath "$data/$name.csv"}
     if($TraceSteps){$files+=Get-FileHash -LiteralPath "$dir/scheduler.csv"}
+    if($TraceEtw -or $TraceSystem){$files+=Get-FileHash -LiteralPath "$data/trace-summary.json"}
+    if($TraceEtw){$files+=Get-FileHash -LiteralPath "$data/fuya.etl","$data/etw-status.json"}
     $runtimeInputs|Export-Csv -LiteralPath "$dir/inputs.csv" -Encoding UTF8 -NoTypeInformation
     [pscustomobject]@{version=$version;started=$started.ToString('o');requested=$RuntimeSeconds;
         bodies=$RuntimeBodies;sampled=$TraceSteps.IsPresent;summary=$s;files=$files;executables=$check;
         stable60=$stable;requireStable60=$RequireStable60.IsPresent;privateDriftMiB=$drift;risingIntervals=$rises;sustainedGrowth=$growth;
-        game=$hash;allocationAudit=$TraceAllocations.IsPresent;requireNative=$RequireNative.IsPresent;nativeCoverage=$native;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
+        requireNativeFrame=$RequireNativeFrame.IsPresent;nativeFrameCoverage=$allNative;game=$hash;allocationAudit=$TraceAllocations.IsPresent;requireNative=$RequireNative.IsPresent;nativeCoverage=$native;coverage=$valid} | ConvertTo-Json -Depth 5 | Set-Content "$dir/results.json" -Encoding UTF8
+    if($RequireNativeFrame){
+        & python -B "$PSScriptRoot/benchmark.py" --frames $data --out "$dir/waits.json" | Write-Host
+        if($LASTEXITCODE){throw "Frame counter or timeline validation failed $dir"}
+    }
     $report=Write-FuyaHardwareSnapshot $s $dir $hash ($valid -and !$growth) $stable $drift
     if(!$valid){throw "Incomplete hardware runtime coverage $dir"}
     if($growth){throw "Sustained private memory growth $dir"}

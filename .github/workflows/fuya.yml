@@ -34,6 +34,8 @@ jobs:
       - name: Measure portable scheduling on the current CPU
         shell: bash
         run: |
+          python3 -B tests/benchmark_tests.py
+          python3 -B scripts/benchmark.py --cpu .codex/linux/fuya_tests --out .codex/linux/measurements.json
           .codex/linux/fuya_tests --benchmark > .codex/linux/hardware.csv
           cat .codex/linux/hardware.csv
           awk -F, 'NR>1 {if ($7!=65536 || $8!=120 || $9!=149455 || $10<=0 || $12<$10) exit 1} END {if(NR!=4)exit 1}' .codex/linux/hardware.csv
@@ -46,6 +48,7 @@ jobs:
             .codex/linux/core.xml
             .codex/linux/hardware.csv
             .codex/linux/cpu.txt
+            .codex/linux/measurements.json
             .codex/linux/.codex/qa/modules/*.csv
           include-hidden-files: true
           retention-days: 14
@@ -77,6 +80,10 @@ jobs:
             if ($total -ne [long]$row.qpc_end - [long]$row.qpc_begin -or [long]$row.qpc_freq -le 0) { throw 'Invalid physics timeline' }
           }
           Write-Host "Verified $expected physics samples"
+          python -B tests/benchmark_tests.py
+          if ($LASTEXITCODE) { throw 'Benchmark checks failed' }
+          python -B scripts/benchmark.py --cpu .codex/build-headless/Release/fuya_tests.exe --out .codex/build-headless/measurements.json
+          if ($LASTEXITCODE) { throw 'Benchmark collection failed' }
           & .codex/build-headless/Release/fuya_tests.exe --benchmark | Tee-Object -FilePath .codex/build-headless/hardware.csv
           if ($LASTEXITCODE) { throw 'Portable workload failed' }
           $rows = @(Import-Csv .codex/build-headless/hardware.csv)
@@ -106,6 +113,7 @@ jobs:
             .codex/acceptance/headless.xml
             .codex/build-headless/hardware.csv
             .codex/build-headless/cpu.txt
+            .codex/build-headless/measurements.json
             .codex/build/desktop.xml
             .codex/build*/.codex/qa/modules/*.csv
             .codex/build-headless/.codex/qa/physics/metrics.csv

@@ -446,6 +446,76 @@ public:
         if (error) std::rethrow_exception(error);
     }
 
+    // Dynamic, unordered ownership for independent chunks (e.g. visibility).
+    // Keep parallelFor's fixed lanes for order-sensitive clients. Workers
+    // which have not started by the time the owner finishes need not wake up
+    // before the caller can reuse the range. They retain only a closed gate.
+    template<class F>
+    void parallelForShared(std::size_t count, std::size_t grain, F&& fn,
+                           TaskPriority priority = TaskPriority::Render) {
+        if(!grain)throw std::invalid_argument("Zero task grain");
+        if(!count)return;
+        const std::size_t chunks=1+(count-1)/grain;
+        constexpr std::uint64_t sealed=std::uint64_t{1}<<63;
+        std::size_t helpers=0;
+        {
+            std::lock_guard lock(mutex_);
+            if(closed_)throw std::logic_error("Task pool closed");
+            // Amortize dispatch over at least four chunks per lane.
+            if(!current_&&!inRange_&&availableLocked(false))
+                helpers=(std::min)({(chunks-1)/4,std::size_t{63},
+                    stats_.workers-stats_.running-stats_.queued,stats_.helperLimit-stats_.helpers});
+        }
+        if(!helpers){
+            RangeScope scope;
+            for(std::size_t lo=0;lo<count;){
+                const auto hi=lo+(std::min)(count-lo,grain);
+                std::invoke(fn,lo,hi);
+                lo=hi;
+            }
+            return;
+        }
+        struct Work {
+            std::atomic<std::size_t> next{};
+            std::atomic<std::uint64_t> gate{};
+        };
+        auto state=std::make_shared<Work>();
+        auto consume=[state,grain,count,chunks,work=std::addressof(fn)]{
+            RangeScope scope;
+            auto& cursor=state->next;
+            auto i=cursor.load(std::memory_order_relaxed);
+            while(i<chunks){
+                if(!cursor.compare_exchange_weak(i,i+1,std::memory_order_relaxed))continue;
+                const auto lo=i*grain;
+                std::invoke(*work,lo,lo+(std::min)(count-lo,grain));
+                i=cursor.load(std::memory_order_relaxed);
+            }
+        };
+        std::vector<std::future<void>> running;
+        running.reserve(helpers);
+        std::exception_ptr error;
+        try {
+            for(std::size_t i=0;i<helpers;++i){
+                if(state->next.load(std::memory_order_relaxed)>=chunks)break;
+                const auto bit=std::uint64_t{1}<<i;
+                auto task=tryAssist([state,consume,bit]{
+                    if(!(state->gate.fetch_or(bit,std::memory_order_acq_rel)&sealed))consume();
+                },priority);
+                if(!task)break;
+                running.emplace_back(std::move(*task));
+            }
+            consume();
+        }catch(...){error=std::current_exception();}
+        // Atomic order guarantees that each worker either sees 'sealed'
+        // before dereferencing fn or is joined here, including on failure.
+        const auto started=state->gate.fetch_or(sealed,std::memory_order_acq_rel);
+        for(std::size_t i=0;i<running.size();++i)if(started&(std::uint64_t{1}<<i)){
+            try{running[i].get();}
+            catch(...){if(!error)error=std::current_exception();}
+        }
+        if(error)std::rethrow_exception(error);
+    }
+
     void close() {
         std::lock_guard lock(mutex_);
         closed_ = true;
