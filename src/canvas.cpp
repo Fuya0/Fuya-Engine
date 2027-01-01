@@ -953,6 +953,25 @@ void Canvas::end(bool vsync) {
     }
 }
 
+bool Canvas::finishStartup(unsigned waitMs) {
+    if(impl_->drawing)throw std::logic_error("Finish startup before Canvas::end");
+    if(!d3d12())return true;
+    auto& dx=*impl_->surface->dx;
+    if(!dx.slot||!dx.slot->pending)return true;
+    // This is the signal from release(), after all copy dependencies and
+    // mip generation. No additional signal, queue flush, or slot rotation.
+    const auto target=dx.slot->pending;
+    try{
+        return dx.completedValue()>=target||
+               dx.waitSlice(target,FramePacing::slice(waitMs))>=target;
+    }catch(const GraphicsError& error){
+        if(!deviceLost(error.code))throw;
+        impl_->legacy=true;
+        impl_->surface.reset();
+        return true;
+    }
+}
+
 void Canvas::transform(float scale, float dx, float dy) {
     impl_->frame(false).painter->SetTransform(D2D1::Matrix3x2F(scale, 0, 0, scale, dx, dy));
 }

@@ -2725,8 +2725,11 @@ struct Programs {
         materialCommands=dx.gpuBinding&&SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&sm,sizeof(sm)))&&
                          sm.HighestShaderModel>=D3D_SHADER_MODEL_5_1;
         commandStride=materialCommands?32u:20u;
-        blanks.init(d,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,26);
-        for(UINT i=0;i<26;++i){
+        // The scene table mixes several SRV types. Give the indexed map
+        // range its own contiguous array of null Texture2D descriptors.
+        const UINT count=26+(materialCommands?mapCount:0);
+        blanks.init(d,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,count);
+        for(UINT i=0;i<count;++i){
             D3D12_SHADER_RESOURCE_VIEW_DESC s{};
             s.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             s.Format=i==8?DXGI_FORMAT_R32G32B32A32_UINT:i==24?DXGI_FORMAT_R32_UINT:DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -2893,10 +2896,20 @@ struct Recorder {
     UINT draws{},triangles{},shadowDraws{},textured{},merged{},mergedShadow{};
     ID3D12PipelineState* last{};
     Programs::Layout root{Programs::Cull};
+    UINT boundTable{},boundMaps{};
+    D3D12_GPU_VIRTUAL_ADDRESS boundCamera{},boundMaterial{};
+    bool mapsValid{};
+    D3D12_CPU_DESCRIPTOR_HANDLE cpuBase{};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuBase{};
+    D3D12_GPU_VIRTUAL_ADDRESS uploadBase{};
     Recorder(DxBridge& bridge,Programs& p,View& v):
         dx(bridge),programs(p),target(v),slot(*dx.slot),lease{bridge,{}},d(dx.device.Get()){
         stride=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        slot.resources(d);begin(0);
+        slot.resources(d);
+        cpuBase=slot.tables->GetCPUDescriptorHandleForHeapStart();
+        gpuBase=slot.tables->GetGPUDescriptorHandleForHeapStart();
+        uploadBase=slot.upload->GetGPUVirtualAddress();
+        begin(0);
         Surface clear{};empty=material=constant(clear);
     }
     void begin(UINT i){
@@ -2905,8 +2918,8 @@ struct Recorder {
         if(i!=1)cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         last=nullptr;root=Programs::Cull;
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu(UINT i)const{return {slot.tables->GetCPUDescriptorHandleForHeapStart().ptr+SIZE_T(i)*stride};}
-    D3D12_GPU_DESCRIPTOR_HANDLE gpu(UINT i)const{return {slot.tables->GetGPUDescriptorHandleForHeapStart().ptr+UINT64(i)*stride};}
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu(UINT i)const{return {cpuBase.ptr+SIZE_T(i)*stride};}
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu(UINT i)const{return {gpuBase.ptr+UINT64(i)*stride};}
     UINT reserve(UINT count){
         UINT start=slot.descriptors;
         if(count>slot.entries-start)throw GraphicsError("Scene descriptor budget",E_OUTOFMEMORY);
@@ -2921,7 +2934,7 @@ struct Recorder {
         return base;
     }
     template<typename T>D3D12_GPU_VIRTUAL_ADDRESS constant(const T& value){
-        return slot.upload->GetGPUVirtualAddress()+slot.write(&value,sizeof(value));
+        return uploadBase+slot.write(&value,sizeof(value));
     }
     std::unordered_map<ID3D11ShaderResourceView*,MapPool::Binding*> sources;
     void materialSources(MapPool& pool,UploadBatch& uploads){
@@ -3084,17 +3097,36 @@ struct Recorder {
     bool indexedMaps{};
     void program(const char* vs,const char* ps,Programs::Layout mode,UINT descriptors,bool skin=false,bool indirect=false,
                  DXGI_FORMAT colorFormat=bgra){
-        if(root!=mode){
+        // A new command list or root layout invalidates every binding.
+        // A PSO change alone does not invalidate root parameters.
+        const bool changed=root!=mode;
+        if(changed){
             cmd->SetGraphicsRootSignature(programs.roots[mode].handle.Get());
             root=mode;cmd->SetGraphicsRootConstantBufferView(3,empty);
+            mapsValid=false;
         }
         const bool indexed=indirect&&indexedMaps;
         auto* pipeline=programs.pipeline(dx,vs,ps,mode,skin,indexed,colorFormat);
         if(last!=pipeline){cmd->SetPipelineState(pipeline);last=pipeline;}
-        cmd->SetGraphicsRootDescriptorTable(0,gpu(descriptors));
-        cmd->SetGraphicsRootConstantBufferView(1,camera);
-        if(indexed)cmd->SetGraphicsRootDescriptorTable(4,gpu(materialBase));
-        if(!indirect||!programs.materialCommands)cmd->SetGraphicsRootConstantBufferView(2,material);
+        if(changed||boundTable!=descriptors){
+            cmd->SetGraphicsRootDescriptorTable(0,gpu(descriptors));
+            boundTable=descriptors;
+        }
+        if(changed||boundCamera!=camera){
+            cmd->SetGraphicsRootConstantBufferView(1,camera);
+            boundCamera=camera;
+        }
+        if(indexed&&(!mapsValid||boundMaps!=materialBase)){
+            cmd->SetGraphicsRootDescriptorTable(4,gpu(materialBase));
+            mapsValid=true;boundMaps=materialBase;
+        }
+        // ExecuteIndirect resets the CBV written by the material signature
+        // to null. A subsequent direct draw must rebind even the same CBV.
+        if(indirect&&programs.materialCommands)boundMaterial=0;
+        else if(changed||boundMaterial!=material){
+            cmd->SetGraphicsRootConstantBufferView(2,material);
+            boundMaterial=material;
+        }
     }
     void visible(IndirectQueue& indirect,IndirectQueue::Packet& packet,HiZPlan hz,UINT instanceAt,UINT size){
         const UINT n=indirect.candidates;
@@ -3371,7 +3403,7 @@ class Renderer {
             if(page.used)offsets[i]=slot.write(page.records.data(),page.used*sizeof(Instance));
         }
         const UINT pose=list_.stream.empty()?0u:slot.write(list_.stream.data(),list_.stream.size()*sizeof(studio::GltfBone));
-        const auto upload=slot.upload->GetGPUVirtualAddress();
+        const auto upload=r.uploadBase;
         const bool hasLights=camera.scene.x>=4&&camera.scene.y>=.5f;
         if(space.terrain.valid())r.field(transfers,Contacts,DXGI_FORMAT_R8_UNORM,contactSide,footprints_.data(),contactSide);
         if(hasLights)r.field(transfers,LightBins,DXGI_FORMAT_R32G32B32A32_UINT,gridSide,lights_.data(),gridSide*sizeof(Cell));
@@ -3391,8 +3423,7 @@ class Renderer {
             r.indexedMaps=tail.firstDraw+tail.drawCount<=Programs::mapCount/5;
             if(r.indexedMaps){
                 r.materialBase=r.reserve(Programs::mapCount);
-                for(UINT j=0;j<Programs::mapCount;++j)
-                    r.d->CopyDescriptorsSimple(1,r.cpu(r.materialBase+j),p.blanks.at(1),Recorder::type);
+                r.d->CopyDescriptorsSimple(Programs::mapCount,r.cpu(r.materialBase),p.blanks.at(26),Recorder::type);
             }
             const Section fallback{};
             for(UINT k=0;k<indirect.used;++k){
@@ -3415,9 +3446,20 @@ class Renderer {
         struct Table {Maps maps;bool shadow,skin,lit;UINT base;};
         std::vector<Table> tables;
         tables.reserve(32);
+        // Consecutive sections often differ only in texture handles. Keep
+        // constants immutable for the list lifetime and reuse identical bytes.
+        Surface previousSurface{};
+        D3D12_GPU_VIRTUAL_ADDRESS previousAddress{};
         auto descriptors=[&](const Section* section,bool shadow,bool skin,bool gpuDraw=false){
             if(section){
-                if(!gpuDraw||!p.materialCommands)r.material=r.constant(surface(*section));
+                if(!gpuDraw||!p.materialCommands){
+                    auto value=surface(*section);
+                    if(!previousAddress||std::memcmp(&previousSurface,&value,sizeof(value))!=0){
+                        previousAddress=r.constant(value);
+                        previousSurface=value;
+                    }
+                    r.material=previousAddress;
+                }
                 if(!shadow&&section->surface.flags)++r.textured;
             }else r.material=r.empty;
             const auto maps=section&&!(gpuDraw&&r.indexedMaps)?section->maps:Maps{};
@@ -3692,7 +3734,11 @@ class Renderer {
         dx.pacing.nativeTiming=directTicks;
         dx.pacing.nativeDraws=r.draws;
         for(auto& [_,t]:list_.images.textures)if(t.resident)dx.pacing.nativeResidentBytes+=t.gpuBytes;
-        r.lease.submitted=true;
+        // A frame that owns all its resources only needs the slot fence
+        // signalled by release(). Interop leases still need an earlier
+        // signal to transfer ownership before the HUD and presentation.
+        r.lease.submitted=!r.lease.all.empty();
+        const auto submitStart=std::chrono::steady_clock::now();
         transfers.submit();
         // The isolated shadow segment can overlap camera-field copies. A
         // geometry upload, however, must complete before the shadow draw.
@@ -3708,10 +3754,16 @@ class Renderer {
             dx.dispatch(compute,skyList);
             dx.queue->ExecuteCommandLists(2,lists+2);
         }
-        check(dx.queue->Signal(dx.fence.Get(),++dx.sequence),"Return graphics resources");
+        if(r.lease.submitted){
+            check(dx.queue->Signal(dx.fence.Get(),++dx.sequence),"Return graphics resources");
+            r.lease.retireAt=dx.sequence;
+            check(r.lease.release(),"Return native textures");
+        }
+        dx.pacing.queueSubmitMs+=std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-submitStart).count();
+        // Direct queue calls for this view; COPY and compute are separate.
+        dx.pacing.sceneSubmits+=1u+unsigned(overlap)+unsigned(asynchronous);
         transfers.publishFields();
-        r.lease.retireAt=dx.sequence;
-        check(r.lease.release(),"Return native textures");
         if(dx.directOutput)dx.pacing.nativePresent=1;
         else{
             dx.display=v.shared;

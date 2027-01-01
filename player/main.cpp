@@ -957,6 +957,8 @@ struct RuntimeTrace {
     std::unique_ptr<Stage> incoming;
     bool swapped{},started{};
     double elapsed{},dropped{},lastDropped{},waitBefore{},loadMs{};
+    double startupWaitMs{},firstTenMs{},queueSubmitMs{};
+    std::uint64_t debtFrames{},sceneSubmits{};
     unsigned prepared{};
     SIZE_T privateBytes{},workingBytes{};
     DWORD handles{};
@@ -995,7 +997,7 @@ struct RuntimeTrace {
                 "fence_target,fence_before,fence_after,fence_source,fence_deferrals,fence_progress,fence_reason,fence_max_gap_ms,fence_overshoots,bridge_lists,prepass_draws,prepass_triangles,"
                 "native_output,native_timing,bridge_targets,bridge_flushes,adapter_index,task_active,task_pending,"
                 "helpers,assists,assist_denied,assist_yields,local_slices,"
-                "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,wait_start_qpc,wait_end_qpc,direct_fields,direct_field_bytes,gpu_shared,other_gpu_pct,adaptive,scale_changes,scale_undo,queue_limit\n";
+                "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,wait_start_qpc,wait_end_qpc,direct_fields,direct_field_bytes,gpu_shared,other_gpu_pct,adaptive,scale_changes,scale_undo,queue_limit,startup_wait_ms,queue_submit_ms,scene_submits,bridge_scopes,pending_tick\n";
         gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
              "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms,gpu_process_pct,gpu_age_ms,health_sample,gpu_start_qpc,gpu_end_qpc,calibration_qpc,ui_ms,health_start_qpc,health_end_qpc,app_node,node_busy_pct,node_process_pct,node_switches,app_switches\n";
     }
@@ -1076,6 +1078,9 @@ struct RuntimeTrace {
             runtimeDelays+=pacing.fenceMs>=50.;
         }
         sharedFrames+=pacing.sharedGpu;
+        queueSubmitMs+=pacing.queueSubmitMs;
+        sceneSubmits+=pacing.sceneSubmits;
+        debtFrames+=clock.pending();
         directFields+=pacing.directFields;
         directFieldBytes+=pacing.directFieldBytes;
         nativeOutput+=pacing.nativePresent!=0;
@@ -1102,6 +1107,7 @@ struct RuntimeTrace {
         if((win&&world.score!=3)||world.phase==Phase::Lost||world.time>30.f)
             throw std::runtime_error("Runtime court route diverged");
         ++count;
+        if(count<=10)firstTenMs=ms(end-origin);
         if(win)++wins;
         load.endRuntimeSample(t.frame);
         const auto& s=load.runtimeSample();
@@ -1173,7 +1179,8 @@ struct RuntimeTrace {
         }
         etw.frame(t.frame,previous,update,draw,record,present,end,pacing.fenceFrame,pacing.fenceMs,cycleEnd-cycleBegin);
         const auto pending=incoming?incoming->streaming().pendingBytes:0;
-        // Consecutive end-of-Present boundaries include instrumentation.
+        // Frame boundaries include instrumentation. On the cold frame,
+        // startup_wait_ms is a subset of present_ms, not additive.
         // Each column from logging_ms to present_ms is disjoint. The
         // physics/script details are nested in update_ms; fence_ms is
         // nested in GPU submission and is not additive either.
@@ -1209,7 +1216,8 @@ struct RuntimeTrace {
         frames<<','<<pacing.waitStartQpc<<','<<pacing.waitEndQpc<<','
               <<pacing.directFields<<','<<pacing.directFieldBytes<<','<<unsigned(pacing.sharedGpu)<<','
               <<pacing.externalGpuPct<<','<<unsigned(adaptive)<<','<<policy.changes<<','<<policy.ineffective
-              <<','<<pacing.limit<<'\n';
+              <<','<<pacing.limit<<','<<(count==1?startupWaitMs:0.)<<','<<pacing.queueSubmitMs
+              <<','<<pacing.sceneSubmits<<','<<pacing.bridgeScopes<<','<<clock.pending()<<'\n';
         if(sample||count%128==0||elapsed>=requested)
             log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows(),std::move(memory).str(),std::move(stalls).str());
         previous=end;
@@ -1223,7 +1231,7 @@ struct RuntimeTrace {
                  "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms,cpp_audit,fence_deferrals,fence_overshoots,bridge_lists,mean_fps,p99_ms,low_fps,over_60,bursts_60,longest_60,peak_ms,"
                  "render_edge,resolve_edge,adapter_index,gpu_vendor,gpu_device,uma,dedicated_mib,native_output,native_timing,"
                  "bridge_targets,bridge_flushes,over50,over100,fences50,workers,helper_limit,peak_helpers,assists,assist_denied,assist_yields,local_slices,"
-                 "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,active_native_only,hud_frames,segmented_frames,active_bridge_flushes,direct_fields,direct_field_bytes,shared_frames,adaptive,low_edge,scale_changes,scale_undo\n"
+                 "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,active_native_only,hud_frames,segmented_frames,active_bridge_flushes,direct_fields,direct_field_bytes,shared_frames,adaptive,low_edge,scale_changes,scale_undo,startup_wait_ms,first_ten_ms,first_ten_frames,queue_submit_ms,scene_submits,pending_frames,pending_tick\n"
                <<elapsed<<','<<count<<','<<totalTicks<<','<<totalSteps<<','<<rpSteps<<','<<calls<<','
                <<wins<<','<<requests<<','<<reloads<<','<<loaded<<','<<valid<<','<<dropped<<','
                <<freq<<','<<thread<<','<<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','
@@ -1238,7 +1246,9 @@ struct RuntimeTrace {
         pipeline.print(summary);
         summary<<','<<pipeline.activeOnly<<','<<pipeline.hud<<','<<pipeline.segmented<<','<<pipeline.hotFlushes<<','
                <<directFields<<','<<directFieldBytes<<','<<sharedFrames<<','<<unsigned(adaptive)<<','
-               <<lowEdge<<','<<policy.changes<<','<<policy.ineffective<<'\n';
+               <<lowEdge<<','<<policy.changes<<','<<policy.ineffective<<','
+               <<startupWaitMs<<','<<firstTenMs<<','<<(std::min)(count,std::uint64_t{10})<<','
+               <<queueSubmitMs<<','<<sceneSubmits<<','<<debtFrames<<','<<clock.pending()<<'\n';
         summary.close();
         // The contact field can come from a completed, byte-identical cached image.
         // Repeated short checkouts accumulate return-fence work in 11on12.
@@ -1433,6 +1443,7 @@ int run(HINSTANCE instance, const Options& options) {
 #endif
     int frame = 0;
     FramePriority scheduling;
+    double lastRenderCpuMs{};
     bool interactive=!smoke;
 #if FUYA_TEST_ROUTES
     interactive=interactive||bool(trace);
@@ -1571,7 +1582,9 @@ int run(HINSTANCE instance, const Options& options) {
         }
         if(album)album->input(window,project);
         else if (!window.paused&&!background&&!menu.open) {
-            clock.advance(seconds, [&](float dt) {
+            const bool budgetTicks=interactive&&presented&&game.world().space.enabled;
+            const auto stepStart=Timer::now();
+            clock.advanceBudgeted(seconds, [&](float dt) {
                 if (game.world().phase != Phase::Playing) return;
                 auto input = options.replay ? replay.held : window.sample();
                 if(!options.replay && window.cancelDrag && game.world().aiming) {
@@ -1595,6 +1608,13 @@ int run(HINSTANCE instance, const Options& options) {
                     throw std::runtime_error(failure);
                 }
                 if (!smoke) for (const auto& sound : game.world().sounds) stage.play(sound);
+            },[&](int done){
+                if(!budgetTicks||game.world().phase!=Phase::Playing)return false;
+                const double spent=std::chrono::duration<double,std::milli>(Timer::now()-stepStart).count();
+                // Reserve recent CPU recording and present cost only, never
+                // fence time: simulation can overlap a queued GPU frame.
+                constexpr double budget=1000./60;
+                return spent+spent/done+std::min(lastRenderCpuMs,budget*.60)>budget;
             });
         }
         if (options.replay && !replay.capture) {
@@ -1704,6 +1724,7 @@ int run(HINSTANCE instance, const Options& options) {
         if(trace)trace->record=RuntimeTrace::now();
         const auto afterBegin=options.walk?Timer::now():previousEnd;
 #endif
+        const auto recordStart=Timer::now();
         const bool adapting=boundedTest||(automatic&&!album&&(!smoke||options.adaptiveWalk));
         const bool custom=!album&&menu.enabled;
         auto& controller=budget.controller;
@@ -1997,7 +2018,31 @@ int run(HINSTANCE instance, const Options& options) {
         if(trace)trace->submit();
         const auto startPresent=options.walk?Timer::now():previousEnd;
 #endif
-        canvas.end(!smoke);presented=true;
+        canvas.end(!smoke);
+        lastRenderCpuMs=std::chrono::duration<double,std::milli>(Timer::now()-recordStart).count();
+        if(!presented&&interactive&&canvas.framePacing().needsStartup(presented)){
+            // Present once, then let the first image become GPU-ready before
+            // starting play. Do not render a hidden duplicate, tick scripts,
+            // or advance the simulation while its immutable assets are built.
+            const auto waiting=Timer::now();
+            while(!canvas.finishStartup()){
+                for(unsigned n=0;n<64&&PeekMessageW(&message,nullptr,0,0,PM_REMOVE);++n){
+                    if(message.message==WM_QUIT){window.quit=true;break;}
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                    if(window.quit)break;
+                }
+                if(window.quit)break;
+                if(Timer::now()-waiting>=std::chrono::milliseconds(FramePacing::timeoutMs)&&!canvas.finishStartup(0))
+                    throw std::runtime_error("GPU startup fence timeout");
+            }
+            if(window.quit)break;
+            last=Timer::now();
+#if FUYA_TEST_ROUTES
+            if(trace)trace->startupWaitMs=std::chrono::duration<double,std::milli>(last-waiting).count();
+#endif
+        }
+        presented=true;
 #if FUYA_TEST_ROUTES
         if(trace){
             complete=trace->finishFrame(canvas,stage,game,clock,controller);

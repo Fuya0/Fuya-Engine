@@ -485,6 +485,36 @@ void testClock() {
         check(clock.dropped() == 0 && near(clock.alpha(), 0), "no drift");
     }
 
+    // A costly step may defer one tick. Pending work cannot be forgiven
+    // by the next frame, even if it arrives at the normal catch-up cap.
+    {
+        FixedClock elastic(100,3);
+        unsigned steps=0;
+        auto run=[&](float dt){check(near(dt,.01),"fixed step changed");++steps;};
+        auto slow=[](int n){return n==1;};
+        check(elastic.advanceBudgeted(.025,run,slow)==1&&elastic.pending()==1&&
+              near(elastic.alpha(),.5),"defer without losing fractional time");
+        check(elastic.advanceBudgeted(.030,run,slow)==3&&elastic.pending()==1&&
+              elastic.dropped()==0,"saturated frame keeps its single debt");
+        check(elastic.advanceBudgeted(.01,run,slow)==2&&elastic.pending()==0&&
+              steps==6,"pay outstanding tick before another deferral");
+        check(elastic.advanceBudgeted(.02,run,slow)==1,"second deferral");
+        check(elastic.advance(.001,run)==1&&steps==8&&elastic.pending()==0,"drain on fast frame");
+        check(elastic.advanceBudgeted(.04,run,slow)==3&&near(elastic.dropped(),.01),"respect cap");
+        elastic.advanceBudgeted(.02,run,slow);
+        elastic.reset();
+        check(!elastic.pending()&&!elastic.dropped()&&!elastic.alpha(),"clock reset clears debt");
+        // Account for each delivered tick independently of scheduling.
+        for(unsigned i=0;i<2000;++i){
+            const auto elapsed=(i*17%37+1)/1000.;
+            unsigned atStart=steps;
+            double balance=elastic.pending()+elastic.alpha()+100*elapsed;
+            double loss=elastic.dropped();
+            elastic.advanceBudgeted(elapsed,run,slow);
+            check(near(balance,(steps-atStart)+elastic.alpha()+elastic.pending()+
+                       (elastic.dropped()-loss)*100)&&elastic.pending()<=1&&steps-atStart<=3,"tick conservation");
+        }
+    }
     FixedClock clock(100, 3);
     int calls = 0;
     const auto count = [&](float) { ++calls; };

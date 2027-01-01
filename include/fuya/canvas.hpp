@@ -277,6 +277,8 @@ struct FramePacing {
     // DIRECT/COMPUTE submissions, excluding COPY, HUD and readback.
     unsigned copyBatches{},copyRegions{},copyWaits{},gpuSegments{},nativeMeshUploads{},fieldReuse{};
     unsigned directFields{},directFieldBytes{};
+    double queueSubmitMs{}; // scene submission calls inside CPU recording
+    unsigned sceneSubmits{};
     bool sharedGpu{};
     float externalGpuPct{-1.f};
     std::uint64_t copyBytes{},waitStartQpc{},waitEndQpc{};
@@ -284,6 +286,13 @@ struct FramePacing {
     // flush during cold asset creation is reported separately from hot frames.
     bool nativeOnly()const{
         return nativeDraws && nativePresent && !bridgeTargets && !bridgeFlushes && !bridgeLists && !bridgeScopes;
+    }
+    bool needsStartup(bool presented)const{
+        // Ignore small field updates and later streaming batches. Readiness
+        // covers only the first scene's bulk geometry and texture transfers.
+        constexpr std::uint64_t bulk=8u*1024u*1024u;
+        return !presented&&nativeOnly()&&copyBatches&&copyBytes>=bulk&&
+               (nativeMeshUploads||nativeTextureUploads);
     }
     // An exact positive axis-aligned mapping is required. Leave letterbox,
     // partial clips, rotation and all editor sub-views to the 2D compositor.
@@ -383,8 +392,13 @@ struct RenderLoad {
     GpuCompetition competition;
     // A small dynamic image in an otherwise empty COPY batch would add
     // an entire signal/wait pair right before its first graphics consumer.
-    static constexpr bool directField(bool unified,bool pressure,bool hasBatch,std::size_t bytes){
-        return (unified||pressure)&&!hasBatch&&bytes<=64u*1024u;
+    static constexpr bool directField(bool hasBatch,std::size_t bytes){
+        return !hasBatch && bytes && bytes<=64u*1024u;
+    }
+    // Preserve the 3.21 API. Small, immediately consumed regions no longer
+    // require an architecture or pressure hint to use the direct queue.
+    static constexpr bool directField(bool,bool,bool hasBatch,std::size_t bytes){
+        return directField(hasBatch,bytes);
     }
     bool saturated{},costlyVisibility{},heavyOpaque{};
     unsigned expensive{},visibility{},opaque{},missing{};
@@ -682,6 +696,9 @@ public:
     // Pending resources stay owned until retirement or actual device loss.
     FrameStart tryBegin(Color clear,unsigned waitMs);
     void end(bool vsync);
+    // After end(), poll the first image's existing fence for at most one
+    // slice. A false result means the host can pump messages before retrying.
+    bool finishStartup(unsigned waitMs=16);
     bool software() const;
     bool d3d12() const;
     bool dxrSupported() const; // Advertised tier on the selected device.

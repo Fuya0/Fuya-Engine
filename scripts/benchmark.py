@@ -284,6 +284,69 @@ def memory_windows(rows):
                 heapErrors=len(errors))
 
 
+class FrameWork:
+    """Disjoint CPU stage and chained miss counters. Keep constant space."""
+    def __init__(self):
+        self.n = self.chains = self.after_wait = self.record_physics = 0
+        self.first = self.ten = self.startup_wait = self.submit = self.max_submit = 0.
+        self.record5 = self.physics4 = self.pending_frames = self.calls = self.pending = 0
+        self.previous = None
+        self.run = 0
+
+    def add(self, row):
+        wall, present, record, update, wait = (
+            number(float(row[k])) for k in ('wall_ms','present_ms','record_ms','physics_ms','fence_ms'))
+        startup = number(float(row.get('startup_wait_ms',0)))
+        submit = number(float(row.get('queue_submit_ms',0)))
+        pending = int(row.get('pending_tick',0))
+        scopes = int(row.get('bridge_scopes',0))
+        require(startup <= present+.00001 and (not self.n or not startup), 'bad startup wait')
+        require(submit <= record+.00001, 'queue submission is nested in recording')
+        require(scopes >= 0 and not (scopes and int(row['native_only'])), 'native frame touched D3D11 state')
+        require(pending in (0,1) and (not pending or int(row['ticks'])>0), 'unbounded tick backlog')
+        self.pending = pending
+        self.pending_frames += pending
+        self.submit += submit
+        self.calls += number(int(row.get('scene_submits',0)))
+        self.n += 1
+        if self.n <= 10:
+            self.ten += wall
+        if self.n == 1:
+            self.first, self.startup_wait = wall,startup
+            return
+        self.max_submit = max(self.max_submit,submit)
+        self.run = self.run+1 if wall > 1000/60 else 0
+        slow_record = record > 5
+        slow_step = int(row['ticks']) > 0 and update > 4*int(row['ticks'])
+        self.record5 += slow_record
+        self.physics4 += slow_step
+        if self.run == 2:
+            self.chains += 1
+            self.after_wait += self.previous[0] and self.previous[1]
+            self.record_physics += self.previous[0] and slow_step
+        self.previous = (slow_record,wait>3)
+
+    def finish(self, totals):
+        if 'startup_wait_ms' in totals:
+            require(abs(self.first-float(totals['startup_ms']))<.00001 and
+                    abs(self.startup_wait-float(totals['startup_wait_ms']))<.00001 and
+                    abs(self.ten-float(totals['first_ten_ms']))<.00002 and
+                    min(self.n,10)==int(totals['first_ten_frames']), 'startup coverage')
+            require(abs(self.submit-float(totals['queue_submit_ms']))<(self.n+1)*.000001,
+                    'submission coverage')
+        require(self.n==int(totals['frames']) and self.chains==int(totals['bursts_60']), 'burst coverage')
+        for key,value in [('pending_frames',self.pending_frames),('pending_tick',self.pending),
+                          ('scene_submits',self.calls)]:
+            if key in totals:
+                require(value==int(totals[key]), 'summary mismatch: '+key)
+        return dict(chains=self.chains,recordThenPhysics=self.record_physics,drawAfterWait=self.after_wait,
+                    record5=self.record5,physics4=self.physics4,pendingFrames=self.pending_frames,
+                    pending=self.pending,sceneSubmits=self.calls if 'scene_submits' in totals else None,
+                    maxSubmitMs=self.max_submit if 'scene_submits' in totals else None,
+                    startup=dict(firstMs=self.first,firstTenMs=self.ten,
+                                 waitMs=self.startup_wait if 'startup_wait_ms' in totals else None))
+
+
 def capture(path):
     """Join delayed results by submission serial with bounded look-ahead."""
     import heapq
@@ -297,6 +360,7 @@ def capture(path):
         fields.extend(['direct_fields','direct_field_bytes'])
     stats, sums, hot = Counter(), Counter(), Counter()
     deadline, levels, controls = Counter(), Counter(), {}
+    stages = FrameWork()
     recent, peaks = {}, []
     hz = int(totals['qpc_freq'])
     require(hz > 0, 'QPC unavailable')
@@ -326,8 +390,10 @@ def capture(path):
                 if n>1:
                     hot[field] += value
             direct = int(f['native_draws']) and int(f['native_output'])
-            bridge = int(f['bridge_targets']) or int(f['bridge_flushes']) or int(f['bridge_lists'])
+            bridge = (int(f['bridge_targets']) or int(f['bridge_flushes']) or int(f['bridge_lists']) or
+                      int(f.get('bridge_scopes',0)))
             require(bool(int(f['native_only'])) == bool(direct and not bridge), 'inconsistent bridge counter')
+            stages.add(f)
             measure_controls(f,totals,controls)
             if n==1:
                 continue
@@ -384,7 +450,7 @@ def capture(path):
         with (path/'memory.csv').open(encoding='utf-8-sig') as file:
             memory=memory_windows(csv.DictReader(file))
     return dict(schema='fuya.wait.1', frames=n, counters=sums, active=hot, stats=stats, memory=memory,
-                deadline=deadline, levels=levels, controls=controls,
+                deadline=deadline, levels=levels, controls=controls, stages=stages.finish(totals),
                 longest=longest, nodes=nodes)
 
 

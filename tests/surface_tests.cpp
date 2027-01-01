@@ -73,7 +73,22 @@ int main()try{
             frame.nativeHudDraws=1;
             frame.gpuSegments=4;
             check(frame.nativeOnly());
+            // Startup readiness applies only to the first substantial
+            // native asset upload. Recurring scene streams remain asynchronous.
+            constexpr std::uint64_t large=8u*1024*1024;
+            frame.copyBytes=large;
+            frame.copyBatches=1;
+            check(!frame.needsStartup(false));
+            frame.nativeTextureUploads=1;
+            check(frame.needsStartup(false));
+            check(!frame.needsStartup(true));
+            frame.nativeTextureUploads=0;frame.nativeMeshUploads=1;
+            check(frame.needsStartup(false));
+            frame.copyBytes=large-1;check(!frame.needsStartup(false));
+            frame.copyBytes=large;frame.copyBatches=0;check(!frame.needsStartup(false));
+            frame.copyBatches=1;
             frame.bridgeTargets=1;
+            check(!frame.needsStartup(false));
             check(!frame.nativeOnly());
             frame.bridgeTargets=0;frame.bridgeFlushes=1;
             check(!frame.nativeOnly());
@@ -174,10 +189,13 @@ int main()try{
         h.windowEnd=1000;h.nodeBusyPct=25;h.nodeProcessPct=18;h.processBusyPct=0;
         for(unsigned i=0;i<6;++i){++h.sample;g.update(h);}
         check(!g.shared&&g.foreignPct==7);
-        check(fuya::RenderLoad::directField(true,false,false,65536));
-        check(!fuya::RenderLoad::directField(false,false,false,65536));
-        check(!fuya::RenderLoad::directField(true,true,true,128));
-        check(!fuya::RenderLoad::directField(true,true,false,65537));
+        check(fuya::RenderLoad::directField(false,65536));
+        check(fuya::RenderLoad::directField(false,65536));
+        check(!fuya::RenderLoad::directField(true,4096));
+        check(!fuya::RenderLoad::directField(false,0));
+        check(!fuya::RenderLoad::directField(false,65537));
+        check(!fuya::RenderLoad::directField(true,128));
+        check(!fuya::RenderLoad::directField(false,65537));
     }
     {
         fuya::ResolutionController g;

@@ -253,7 +253,7 @@ struct UploadBatch {
         out.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         // This version is owned exclusively by this submission. Avoid a
         // separate empty-to-small COPY packet for immediate consumption.
-        if(RenderLoad::directField(dx.uma==1,dx.load.competition.shared||dx.load.saturated,list!=nullptr,changed)){
+        if(RenderLoad::directField(list!=nullptr,changed)){
             barrier(graphics,item.image.Get(),common,D3D12_RESOURCE_STATE_COPY_DEST);
             graphics->CopyTextureRegion(&out,left,top,0,&src,nullptr);
             barrier(graphics,item.image.Get(),D3D12_RESOURCE_STATE_COPY_DEST,common);

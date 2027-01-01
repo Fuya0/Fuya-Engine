@@ -23,6 +23,27 @@ def fixture():
 
 
 class Benchmarks(unittest.TestCase):
+    def test_frame_work_excludes_cold_wait_and_counts_only_streak_entries(self):
+        s=bench.FrameWork()
+        row=dict(physics_ms=1.2,ticks=1,record_ms=1.6,wall_ms=11,present_ms=.5,input_ms=.3,
+                 startup_wait_ms=0,queue_submit_ms=.1,fence_ms=6,bridge_scopes=0,native_only=1)
+        s.add(dict(row,wall_ms=54,present_ms=33,startup_wait_ms=32,queue_submit_ms=0))
+        s.add(dict(row,wall_ms=19,record_ms=6))
+        s.add(dict(row,wall_ms=22,physics_ms=10,ticks=2))
+        s.add(dict(row,wall_ms=20))
+        s.add(row)
+        total=dict(frames=5,startup_ms=54,first_ten_ms=126,first_ten_frames=5,
+                   startup_wait_ms=32,queue_submit_ms=.4,bursts_60=1)
+        q=s.finish(total)
+        self.assertEqual((q['chains'],q['recordThenPhysics'],q['drawAfterWait']),(1,1,1))
+        self.assertEqual((q['record5'],q['physics4'],q['startup']['firstTenMs']),(1,1,126))
+        for k in ('startup_wait_ms','first_ten_ms','first_ten_frames','queue_submit_ms','bursts_60'):
+            with self.assertRaises(ValueError):
+                s.finish(dict(total,**{k:1234}))
+        for k,v in [('queue_submit_ms',2.7),('startup_wait_ms',.1),('record_ms',float('nan')),('bridge_scopes',1)]:
+            with self.assertRaises(ValueError):
+                s.add(dict(row,**{k:v}))
+
     def test_wait_interval_join(self):
         # Wait [100,160] overlaps only the middle 30 ticks of GPU [120,150].
         self.assertEqual(bench.split_wait(100,160,120,150), (20,30,10))

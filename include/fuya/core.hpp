@@ -716,6 +716,14 @@ public:
 
     template<class Update>
     int advance(double elapsedSeconds, Update&& update) {
+        return advanceBudgeted(elapsedSeconds,update,[](int){return false;});
+    }
+
+    // Only the last tick may be moved to the next frame. Preserve the same
+    // per-delta drop cap, and never grow a queue on consecutive slow frames.
+    // The callback is evaluated after at least one actual simulation step.
+    template<class Update,class Defer>
+    int advanceBudgeted(double elapsedSeconds, Update&& update, Defer&& defer) {
         if (!(elapsedSeconds > 0) || !std::isfinite(elapsedSeconds)) return 0;
 
         // Work in ticks so that interpolation and the catch-up budget are independent.
@@ -738,8 +746,19 @@ public:
             whole = maxSteps_;
         }
 
-        const int count = static_cast<int>(whole);
-        for (int i = 0; i < count; ++i) update(static_cast<float>(1 / hz_));
+        int count = static_cast<int>(whole);
+        const bool paying = pending_;
+        if(paying && count < maxSteps_){
+            ++count;
+            pending_ = false;
+        }
+        for (int i = 0; i < count; ++i) {
+            if(!paying && i>0 && i==count-1 && defer(i)){
+                pending_ = true;
+                return i;
+            }
+            update(static_cast<float>(1 / hz_));
+        }
         return count;
     }
 
@@ -747,13 +766,15 @@ public:
         return (std::min)(static_cast<float>(remainder_), std::nextafter(1.0f, 0.0f));
     }
     double dropped() const { return dropped_; }
-    void reset() { remainder_ = dropped_ = 0; }
+    int pending() const { return pending_ ? 1 : 0; }
+    void reset() { remainder_ = dropped_ = 0; pending_ = false; }
 
 private:
     double hz_;
     int maxSteps_;
     double remainder_ = 0;
     double dropped_ = 0;
+    bool pending_ = false;
 };
 
 // State belongs to the instance, never to its serialized definition. The
