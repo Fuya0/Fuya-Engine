@@ -88,10 +88,14 @@ class Benchmarks(unittest.TestCase):
     def test_memory_distinguishes_failed_samples_and_repeats(self):
         row=dict(tag='lua',frame=1,failures=0,stream_pending=0,private_bytes=120,mapped_bytes=9,
                  owned_payload_bytes=4,decoded_bytes=64,trace_backlog_bytes=0,heap_frame=0,
-                 heap_error=0,heap_allocated=12,heap_committed=64,heap_reserved=200,heap_elapsed_us=23)
+                 heap_error=0,heap_allocated=12,heap_committed=64,heap_reserved=200,heap_elapsed_us='3403.600000')
         result=bench.memory_windows([row,dict(row,frame=3,heap_frame=1),dict(row,frame=4,heap_frame=1),
                                      dict(row,frame=5,heap_frame=3,heap_error=50,stream_pending=1)])
         self.assertEqual((result['steady']['samples'],result['heap']['samples'],result['heapErrors']), (3,1,1))
+        self.assertEqual(result['heap']['sampleUs']['median'],3403.6)
+        for bad in ('-0.1','nan','inf',''):
+            with self.assertRaises(ValueError):
+                bench.memory_windows([dict(row,heap_frame=1,heap_elapsed_us=bad)])
         self.assertIsNone(result['heap']['allocated']['delta'])
         self.assertIsNone(bench.memory_windows([dict(frame=1)]))
 

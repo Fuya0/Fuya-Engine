@@ -268,8 +268,8 @@ def memory_windows(rows):
             errors.add(request)
             continue
         if request in steady:
-            heap[request]=tuple(number(int(r[k])) for k in ('heap_allocated','heap_committed',
-                                'heap_reserved','heap_elapsed_us'))
+            sizes=tuple(number(int(r[k])) for k in ('heap_allocated','heap_committed','heap_reserved'))
+            heap[request]=(*sizes,number(float(r['heap_elapsed_us'])))
     def describe(d,keys):
         if not d:
             return None
