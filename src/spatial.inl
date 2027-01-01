@@ -4098,7 +4098,6 @@ public:
         auto& pool=list_.images;
         pool.stats=timer.current().cache;
         pool.budget=size_t(graphics.materialBudgetMiB?graphics.materialBudgetMiB:384u)*1024*1024;
-        DrawStream::Scope isolate(stream);
         World{list_,camera,space,time}.build(device,sceneContext_.Get(),project,selected);
         list_.flush();
         terrain_.sync(device,pass,timer.current().frame,space.pages);
@@ -4126,7 +4125,6 @@ public:
             mesh->pack(list_.nested);
             if(!space.virtualTextures)mesh->selectLod(camera,pass%targets_.size(),list_.work);
         }
-        image.rays.update(device,sceneContext_.Get(),camera,space,list_);
         image.instances.stage(device,list_.batches);
         clusters_.stage(device,gpu,list_,camera,image.height,space.virtualGeometry);
         auto& colors=list_.images.colors;
@@ -4182,6 +4180,13 @@ public:
                 view_.reset();cachedViews_.clear();
             }
         }
+        // A successful native view never binds a D3D11 pipeline. Even an
+        // empty isolation scope calls ClearState on exit, which can grow
+        // D3D11On12 command storage while all work is submitted via D3D12.
+        // Isolate the compatibility path before its first shader binding,
+        // including the fallback after a failed native preparation.
+        DrawStream::Scope isolate(stream);
+        image.rays.update(device,sceneContext_.Get(),camera,space,list_);
         // A second editor view or an unsupported pass must hand resources
         // back before any compatibility commands can reference them.
         if(dx)list_.preparePreview(*dx,device);

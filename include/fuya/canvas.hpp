@@ -267,6 +267,7 @@ struct FramePacing {
     unsigned temporaryTextures{},fieldCopies{};
     // D3D11On12 FinishCommandList calls. Native D3D12 lists do not count.
     unsigned bridgeLists{};
+    unsigned bridgeScopes{};
     // A directly composed spatial frame may subsequently need a 2D HUD.
     // Track those operations independently from swap-chain presentation.
     unsigned nativePresent{},nativeTiming{},bridgeFlushes{},bridgeTargets{};
@@ -282,7 +283,7 @@ struct FramePacing {
     // Actual frame execution, independent of the selected device. A bridge
     // flush during cold asset creation is reported separately from hot frames.
     bool nativeOnly()const{
-        return nativeDraws && nativePresent && !bridgeTargets && !bridgeFlushes && !bridgeLists;
+        return nativeDraws && nativePresent && !bridgeTargets && !bridgeFlushes && !bridgeLists && !bridgeScopes;
     }
     // An exact positive axis-aligned mapping is required. Leave letterbox,
     // partial clips, rotation and all editor sub-views to the 2D compositor.

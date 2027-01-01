@@ -386,7 +386,10 @@ struct DrawStream {
         DrawStream& stream;
         ComPtr<ID3DDeviceContextState> previous;
         explicit Scope(DrawStream& s):stream(s){
-            if(s.direct)s.direct->SwapDeviceContextState(s.state.Get(),&previous);
+            if(s.direct){
+                if(s.bridge)++s.bridge->bridgeScopes;
+                s.direct->SwapDeviceContextState(s.state.Get(),&previous);
+            }
         }
         Scope(const Scope&)=delete;
         Scope& operator=(const Scope&)=delete;

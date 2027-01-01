@@ -79,7 +79,9 @@ int main()try{
             check(!frame.nativeOnly());
             frame.bridgeFlushes=0;frame.bridgeLists=1;
             check(!frame.nativeOnly());
-            frame.bridgeLists=0;frame.nativePresent=0;
+            frame.bridgeLists=0;frame.bridgeScopes=1;
+            check(!frame.nativeOnly());
+            frame.bridgeScopes=0;frame.nativePresent=0;
             check(!frame.nativeOnly());
         }
         {
