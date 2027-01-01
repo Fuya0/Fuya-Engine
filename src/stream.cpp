@@ -13,7 +13,7 @@
 namespace fuya::studio {
 
 // Shares the importer's validation, COM initialization and format limits.
-void prepareStreamAsset(Asset&, std::size_t& remaining);
+void prepareStreamAsset(Asset&, std::size_t& remaining,bool borrowMapped);
 
 namespace {
 
@@ -21,7 +21,7 @@ using Names = std::set<std::string, std::less<>>;
 using Batch = std::vector<Asset>;
 
 std::size_t sizeOf(const Asset& a) {
-    return a.data.empty() ? a.mapped.size() : a.data.size();
+    return a.payload().size();
 }
 
 Names references(const Scene& scene) {
@@ -66,8 +66,8 @@ std::size_t pixels(const Asset& a) {
 bool matches(const Project& p,const Asset& asset) {
     const auto* src=p.asset(asset.name);
     if(!src||src->kind!=asset.kind)return false;
-    const auto bytes=src->data.empty()?src->mapped:std::string_view(src->data);
-    return bytes==std::string_view(asset.data);
+    if(asset.mappedRevision)return src->originalMapping()&&src->mappedRevision==asset.mappedRevision;
+    return src->payload()==asset.payload();
 }
 
 Asset snapshot(const Project& p, const std::string& name) {
@@ -76,8 +76,11 @@ Asset snapshot(const Project& p, const std::string& name) {
         throw std::runtime_error("Missing visual asset: " + name);
     // Own a snapshot of editable bytes before handing it to the worker.
     // The EXE path instead copies only its process-lifetime mapped view.
-    Asset result{a->name,a->kind,a->data,a->data.empty()?a->mapped:std::string_view{}};
-    if(!result.mapped.empty())result.mappedRevision=a->mappedRevision;
+    Asset result{a->name,a->kind,{}};
+    if(a->originalMapping()){
+        result.mapped=a->mapped;
+        result.mappedRevision=a->mappedRevision;
+    }else result.data.assign(a->payload()); // detach before queuing work
     return result;
 }
 
@@ -114,6 +117,7 @@ struct DecodeBatch {
     std::vector<std::size_t> order;
     std::atomic<std::size_t> cursor{},outstanding{};
     std::size_t compressed{},reserved{};
+    bool borrowMapped{};
 
     void plan(std::size_t budget) {
         slots.resize(assets.size());
@@ -142,7 +146,7 @@ struct DecodeBatch {
             try {
                 // WIC and its COM scope are constructed in this importer
                 // call, never moved between threads. No graphics calls here.
-                prepareStreamAsset(assets[i],slot.allowance);
+                prepareStreamAsset(assets[i],slot.allowance,borrowMapped);
             } catch (...) {slot.error=std::current_exception();}
             if(outstanding.fetch_sub(1)==1)outstanding.notify_all();
         }
@@ -198,7 +202,7 @@ struct SceneStream::Impl {
         for(const auto& a:p.assets){
             if(a.kind!=Kind::Image&&a.kind!=Kind::Mesh)continue;
             stats.sourceBytes+=sizeOf(a);
-            if(a.mapped.empty()||!a.data.empty())immutable=false;
+            if(!a.originalMapping())immutable=false;
         }
         immutable=immutable&&stats.sourceBytes!=0;
     }
@@ -263,6 +267,7 @@ struct SceneStream::Impl {
         if(!target||(!startup&&!stats.budget.prefetchBytes))return false;
         try {
             auto batch=std::make_shared<DecodeBatch>();
+            batch->borrowMapped=stats.budget.borrowMapped;
             auto left=stats.budget.prefetchBytes;
             for(const auto& name:references(*target)){
                 if(current.contains(name))continue;
@@ -341,12 +346,13 @@ struct SceneStream::Impl {
             remaining-=charge;
         }
         DecodeBatch cold;
+        cold.borrowMapped=stats.budget.borrowMapped;
         Batch next;
         cold.assets.reserve(names.size());
         next.reserve(names.size());
         std::vector<Asset*> selected;
         selected.reserve(names.size());
-        std::size_t payload=0,decoded=0,shared=0;
+        std::size_t payload=0,decoded=0,shared=0,mapped=0;
         unsigned reused=0,hits=0;
         {
             // String views must be retired before moving their owning assets.
@@ -377,7 +383,10 @@ struct SceneStream::Impl {
         }
         stats.demandJobs+=unsigned(cold.assets.size());
         cold.demand(remaining);
-        for(const auto* a:selected)decoded+=pixels(*a);
+        for(const auto* a:selected){
+            decoded+=pixels(*a);
+            mapped+=a->mapped.size();
+        }
 
         if(regions&&regions->pending)++stats.regionCancelled;
         regions.reset();
@@ -400,6 +409,7 @@ struct SceneStream::Impl {
         stats.residentCount=unsigned(active.assets.size());
         stats.scene=active.sceneId=scene.sceneId;
         stats.residentBytes=payload;
+        stats.mappedBytes=mapped;
         stats.decodedBytes=decoded;
         peaks();
         if(!immutable)directory(p);
@@ -484,7 +494,7 @@ const Project& SceneStream::view(const Project& p,const Scene& scene,const Space
     if(paged&&(!cached||!impl_->regions)){
         // Snapshot the directory before retiring the last good scene. Missing
         // region sources are a bind failure, not a partially committed view.
-        try{initial=std::make_unique<RegionStream>(p,scene.space,references(scene));}
+        try{initial=std::make_unique<RegionStream>(p,scene.space,references(scene),impl_->stats.budget.borrowMapped);}
         catch(...){++impl_->stats.bindFailures;throw;}
     }
     if(cached){

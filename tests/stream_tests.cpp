@@ -480,6 +480,56 @@ void lifecycleCycles(){
     std::cout<<"Resource lifecycle: "<<replaced<<" generations, 0 retained image owners\n";
 }
 
+void mappedViews(const Project& p){
+    StreamBudget policy;
+    policy.borrowMapped=true;
+    SceneStream first(policy),second(policy);
+    first.reset(p);second.reset(p);
+    const bool worker=fuya::taskPool().workerCount()!=0;
+    const bool one=first.beginLoad(p,p),two=second.beginLoad(p,p);
+    check(one==worker&&two==worker,"concurrent mapped asset requests");
+    if(worker)check(settled(first).readyBytes==sizeof(blue)&&settled(second).readyBytes==sizeof(blue),
+                    "borrowed payload accounting");
+    const auto* original=p.asset("title.png");
+    const auto* a=first.bind(p,p).asset("title.png");
+    const auto* b=second.bind(p,p).asset("title.png");
+    check(a&&b&&a->data.empty()&&a->payload().data()==original->mapped.data()&&
+          a->mappedRevision==original->mappedRevision&&a->payload().data()==b->payload().data()&&
+          a->decoded&&b->decoded&&a->decoded!=b->decoded&&a->decoded->rgba==b->decoded->rgba,
+          "shared immutable source with independent decoded textures");
+    check(first.profile().mappedBytes==sizeof(blue)&&first.profile().residentBytes==sizeof(blue),
+          "mapped content must count toward logical budgets");
+    std::weak_ptr<const ImagePixels> outgoing=a->decoded;
+    auto retired=first.unloadAsync();
+    check(retired.valid()&&!first.profile().mappedBytes,"unload held borrowed bytes");
+    const auto& scene=second.bind(p,p.scenes.back());
+    check(scene.asset("ranger.glb")->parsedGltf&&scene.asset("ruin.obj")->parsedObj&&
+          scene.asset("ranger.glb")->data.empty()&&scene.asset("ruin.obj")->data.empty()&&
+          second.profile().mappedBytes==second.profile().residentBytes,
+          "mapped GLB and OBJ payloads");
+    retired.get();check(outgoing.expired(),"borrowed source pinned prior images");
+    // An edited copy and an unrelated temporary mapping must be detached.
+    auto copy=p;
+    auto& title=*std::find_if(copy.assets.begin(),copy.assets.end(),[](const auto& m){return m.name=="title.png";});
+    title.data.assign(title.mapped);
+    first.reset(copy);
+    const auto* edit=first.bind(copy,copy).asset("title.png");
+    check(edit->mapped.empty()&&!edit->mappedRevision&&!first.profile().mappedBytes&&
+          edit->payload().data()!=title.data.data(),"non-owning editable asset survived promotion");
+    title.data.clear();
+    std::string replacement{title.mapped};
+    title.mapped=replacement;
+    first.reset(copy);
+    const auto* tmp=first.bind(copy,copy).asset("title.png");
+    check(!tmp->mappedRevision&&!tmp->data.empty()&&tmp->payload().data()!=replacement.data(),
+          "transient replacement was borrowed");
+    replacement[0]=0;
+    check(tmp->payload()[0]!=0,"borrowed invalidated source");
+    bool rejected=false;
+    try{first.bind(copy,copy);}catch(const std::exception&){rejected=true;}
+    check(rejected,"bad replacement silently reused previous view");
+}
+
 void immutableRevisions(const Project& p){
     SceneStream first,second;
     const auto* a=first.bind(p,p).asset("title.png");
@@ -552,7 +602,7 @@ int main(int argc,char** argv) {
         if (argc==2 && std::string_view(argv[1])=="--embedded") {
             Project p;std::string error;
             if (!embeddedProject(p,error,true)) throw std::runtime_error(error);
-            test(p);budgetAndReclaim(p);startup(p);immutableRevisions(p);
+            test(p);budgetAndReclaim(p);startup(p);immutableRevisions(p);mappedViews(p);
             for (auto& a : p.assets) {
                 if (a.kind==Kind::Lua) check(!a.data.empty() && a.mapped.empty(),"global Lua");
                 else check(a.data.empty() && !a.mapped.empty(),"source remains mapped");

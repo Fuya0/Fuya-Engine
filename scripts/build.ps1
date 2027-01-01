@@ -1,5 +1,5 @@
 param([switch]$HardwareMatrix,[string]$RecommendAdapter,[ValidateRange(-1,99999)][int]$AdapterIndex=-1,[string[]]$HardwareReports,[switch]$RequireNativeOutput,
-    [switch]$TraceEtw,[switch]$TraceSystem,[switch]$RequireNativeFrame,[ValidateRange(1,15)][int]$HardwareRounds=1,[string]$ReferenceMatrix,
+    [switch]$TraceEtw,[switch]$TraceSystem,[switch]$Adaptive,[switch]$RequireNativeFrame,[ValidateRange(1,15)][int]$HardwareRounds=1,[string]$ReferenceMatrix,
     [ValidateRange(0,7200)][int]$RuntimeSeconds=0,[ValidateSet(0,256,1024)][int]$RuntimeBodies=1024,[switch]$TraceSteps,[switch]$RequireNative,[switch]$TraceAllocations,[switch]$RequireStable60,
     [switch]$CpuBudget,[string]$BaselineTest,[ValidateRange(60,600)][int]$TrialSeconds=60,
     [ValidateRange(0,7200)][int]$BudgetSoakSeconds=0,[long]$CpuMask=15,[ValidateRange(0,8)][int]$LoadThreads=3,
@@ -10,6 +10,10 @@ if($args.Count){throw "Unexpected arguments: $args"}
 if(($TraceEtw -or $TraceSystem) -and !$RuntimeSeconds){throw 'ETW requires -RuntimeSeconds'}
 if($HardwareRounds -gt 1 -or $ReferenceMatrix){
     if(!$HardwareMatrix -and $AdapterIndex -lt 0){throw 'Hardware rounds require -HardwareMatrix or -AdapterIndex'}
+    $RequireNativeFrame=[switch]$true
+}
+if($Adaptive){
+    if(!$RuntimeSeconds){throw 'Use -Adaptive with -RuntimeSeconds'}
     $RequireNativeFrame=[switch]$true
 }
 if($RequireNativeFrame){$RequireNativeOutput=[switch]$true}
@@ -152,7 +156,8 @@ function Write-FuyaHardwareSnapshot($s,[string]$dir,[string]$hash,[bool]$valid,[
             "$name=$value"
         }
     }
-    $profile='fixed-v1,'+($profile -join ',')
+    $mode=if($Adaptive){'bounded-800-864-v1'}else{'fixed-v1'}
+    $profile=$mode+','+($profile -join ',')
     $traceMode=if($TraceEtw){'2'}elseif($env:FUYA_ETW -in '1','2'){$env:FUYA_ETW}else{'off'}
     $protocol=[ordered]@{scene='Court';content=(Get-FuyaContentId);seconds=$RuntimeSeconds;bodies=$RuntimeBodies
         steps=[bool]$TraceSteps;audit=[bool]$TraceAllocations;render=[int]$s.render_edge;resolve=[int]$s.resolve_edge
@@ -164,7 +169,9 @@ function Write-FuyaHardwareSnapshot($s,[string]$dir,[string]$hash,[bool]$valid,[
         longest=[long]$s.longest_60;over50=[long]$s.over50;activeOnly=[long]$s.active_native_only
         hudFrames=[long]$s.hud_frames;segmentedFrames=[long]$s.segmented_frames;copyBytes=[long]$s.copy_bytes
         copyBatches=[long]$s.copy_batches;copyWaits=[long]$s.copy_waits;fieldReuse=[long]$s.field_reuse
-        drift=$drift;limit=[int]$s.helper_limit;peakHelpers=[int]$s.peak_helpers}
+        drift=$drift;directFields=[long]$s.direct_fields;directFieldBytes=[long]$s.direct_field_bytes
+        sharedFrames=[long]$s.shared_frames;scaleChanges=[int]$s.scale_changes;minimum=[int]$s.low_edge
+        limit=[int]$s.helper_limit;peakHelpers=[int]$s.peak_helpers}
     $path=Join-Path $dir 'hardware.json'
     [ordered]@{schema='fuya.runtime.1';version=$version;game=$hash;protocol=$protocol;host=$machine;adapter=[int]$s.adapter_index
         uma=[int]$s.uma;dedicatedMiB=[int]$s.dedicated_mib;stable60=$stable;valid=$valid;metrics=$metrics}|
@@ -401,11 +408,13 @@ function Invoke-FuyaRuntimeStress {
     }
     $hash=(Get-FileHash -LiteralPath $app).Hash
     $oldEtw=$env:FUYA_ETW
+    $oldAdaptive=$env:FUYA_ADAPTIVE
     if($TraceSystem){& "$PSScriptRoot/trace.ps1" -Probe -RequireSystem | Out-Host}
     $oldBodies=$env:FUYA_STRESS_BODIES
     $oldNative=$env:FUYA_NATIVE
     $child=$null;$sampler=$null
     try{
+        $env:FUYA_ADAPTIVE=if($Adaptive){"1"}else{"0"}
         $env:FUYA_STRESS_BODIES="$RuntimeBodies"
         if($TraceEtw){$env:FUYA_ETW='2'}
         if($RequireNative){$env:FUYA_NATIVE='strict'}
@@ -419,6 +428,7 @@ function Invoke-FuyaRuntimeStress {
         $child.WaitForExit()
         $status=$child.ExitCode
     }finally{
+        $env:FUYA_ADAPTIVE=$oldAdaptive
         $env:FUYA_ETW=$oldEtw
         $env:FUYA_STRESS_BODIES=$oldBodies
         $env:FUYA_NATIVE=$oldNative
@@ -479,7 +489,7 @@ function Invoke-FuyaRuntimeStress {
     $allNative=([long]$s.active_native_only -eq [long]$s.active_frames -and
         [long]$s.hud_frames -eq [long]$s.active_frames -and [long]$s.segmented_frames -eq [long]$s.active_frames -and
         [long]$s.active_bridge_flushes -eq 0 -and [long]$s.copy_bytes -gt 0 -and [long]$s.copy_batches -gt 0)
-    $valid=($traceMatches -and (!$RequireNativeFrame -or $allNative) -and $accounted -and $pinned -and (!$RequireNativeOutput -or $direct) -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
+    $valid=([int]$s.adaptive -eq [int]$Adaptive.IsPresent -and $traceMatches -and (!$RequireNativeFrame -or $allNative) -and $accounted -and $pinned -and (!$RequireNativeOutput -or $direct) -and (!$RequireNative -or $native) -and [double]$s.seconds -ge $RuntimeSeconds -and [int]$s.frames -gt 0 -and
         [long]$s.physics_steps -eq $steps -and [long]$s.lua_calls -eq [long]$s.ticks -and
         [long]$s.rp_steps -gt 0 -and [long]$s.reloads -gt 0 -and [long]$s.async_assets -gt 0 -and
         [long]$s.gpu_valid -gt 0 -and [int]$s.software -eq 0 -and

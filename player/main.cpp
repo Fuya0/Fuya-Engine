@@ -21,6 +21,7 @@
 #include <charconv>
 #include <condition_variable>
 #include <deque>
+#include <cstring>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -712,6 +713,57 @@ class RuntimeLog {
     std::exception_ptr failure_;
     bool closing_{};
     std::thread writer_;
+    // A marker designates a completed frame. The writer collects the
+    // process heap on its own clock and publishes the actual sample QPC.
+    // This API can lock a heap briefly; never walk other threads' heaps or
+    // hold the log queue mutex during the call.
+public:
+    struct HeapSample {
+        std::uint64_t frame{},qpc{};
+        SIZE_T allocated{},committed{},reserved{},backlog{};
+        double micros{};
+        DWORD error{ERROR_IO_PENDING};
+    };
+private:
+    HeapSample heap_{};
+    std::uint64_t request_{};
+    std::chrono::steady_clock::time_point due_{};
+    SIZE_T backlog_{};
+    static SIZE_T sizeOf(const Batch& batch){
+        SIZE_T bytes=0;
+        for(const auto& text:batch)bytes+=text.size();
+        return bytes;
+    }
+    static HeapSample sampleHeap(std::uint64_t frame){
+        using Summary=BOOL(WINAPI*)(HANDLE,DWORD,HEAP_SUMMARY*);
+        static const Summary query=[]{
+            const auto address=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"HeapSummary");
+            Summary fn=nullptr;
+            static_assert(sizeof(address)==sizeof(fn));
+            std::memcpy(&fn,&address,sizeof(fn));
+            return fn;
+        }();
+        HeapSample result;
+        result.frame=frame;
+        LARGE_INTEGER stamp{};
+        QueryPerformanceCounter(&stamp);
+        result.qpc=stamp.QuadPart;
+        auto begin=std::chrono::steady_clock::now();
+        HEAP_SUMMARY summary{};
+        summary.cb=sizeof(summary);
+        if(!query)result.error=ERROR_PROC_NOT_FOUND;
+        else if(!query(GetProcessHeap(),0,&summary)){
+            const auto code=GetLastError();
+            result.error=code?code:ERROR_NOT_SUPPORTED;
+        }else{
+            result.error=ERROR_SUCCESS;
+            result.allocated=summary.cbAllocated;
+            result.committed=summary.cbCommitted;
+            result.reserved=summary.cbReserved;
+        }
+        result.micros=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-begin).count();
+        return result;
+    }
     void consume() noexcept {
         try{
             for(;;){
@@ -730,6 +782,25 @@ class RuntimeLog {
                 }
                 double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
                 longestMs=std::max(longestMs,ms);
+                const auto finished=std::chrono::steady_clock::now();
+                std::uint64_t request=0;
+                {
+                    std::lock_guard guard(lock_);
+                    backlog_-=sizeOf(batch);
+                    if(!closing_&&queue_.empty()&&finished>=due_){
+                        request=request_;
+                        request_=0;
+                    }
+                }
+                if(request){
+                    const auto heap=sampleHeap(request);
+                    std::lock_guard guard(lock_);
+                    heap_=heap;
+                    // Back off on large heaps; failed or unavailable counters
+                    // must not turn into an unbounded retry loop.
+                    const auto interval=heap.error?120:heap.micros>2000?60:heap.micros>250?15:5;
+                    due_=finished+std::chrono::seconds(interval);
+                }
             }
             for(auto& file:files_)file.close();
         }catch(...){
@@ -747,6 +818,13 @@ class RuntimeLog {
         writer_.join();
     }
 public:
+    HeapSample memory(std::uint64_t request){
+        std::lock_guard guard(lock_);
+        request_=request;
+        auto sample=heap_;
+        sample.backlog=backlog_;
+        return sample;
+    }
     // Read these only after finish() joins the writer.
     double longestMs{};
     size_t highWater{};
@@ -764,6 +842,7 @@ public:
             if(failure_)std::rethrow_exception(failure_);
             if(queue_.size()>=32)throw std::runtime_error("Trace writer exceeded its bounded backlog");
             queue_.push_back({std::move(frames),std::move(gpu),std::move(steps),std::move(memory),std::move(stalls)});
+            backlog_+=sizeOf(queue_.back());
             highWater=std::max(highWater,queue_.size());
         }
         changed_.notify_one();
@@ -872,7 +951,9 @@ struct RuntimeTrace {
     std::uint64_t count{},valid{},wins{},reloads{},requests{},loaded{},totalTicks{},totalSteps{},calls{},rpSteps{};
     std::uint64_t nativeFrames{},temporaryTextures{},fieldCopies{},fieldReuses{},bridgeLists{},deferred{},overruns{};
     std::uint64_t nativeOutput{},nativeTiming{},bridged{},flushes{},over50{},over100{},runtimeDelays{};
-    unsigned adapterIndex{~0u},renderEdge{},resolveEdge{};
+    unsigned adapterIndex{~0u},renderEdge{},resolveEdge{},lowEdge{};
+    bool adaptive{};
+    std::uint64_t sharedFrames{},directFields{},directFieldBytes{};
     std::unique_ptr<Stage> incoming;
     bool swapped{},started{};
     double elapsed{},dropped{},lastDropped{},waitBefore{},loadMs{};
@@ -881,6 +962,8 @@ struct RuntimeTrace {
     DWORD handles{};
     double ms(Stamp interval)const{return 1000.*double(interval)/double(freq);}
     explicit RuntimeTrace(unsigned seconds):requested(seconds){
+        wchar_t mode[2]{};
+        adaptive=GetEnvironmentVariableW(L"FUYA_ADAPTIVE",mode,2)==1&&mode[0]==L'1';
         const fs::path dir=".codex/qa/runtime";
         fs::create_directories(dir);
         auto format=[](std::ostream& f){
@@ -891,7 +974,9 @@ struct RuntimeTrace {
         format(summary);format(frames);format(gpu);format(memory);format(stalls);
         stalls<<"frame,wall_ms,update_ms,physics_ms,begin_ms,record_ms,present_ms,fence_ms,deferrals,source_frame,"
                 "source_valid,source_ms,solid_ms,foliage_ms,post_ms,queued,helpers,assist_yields,thread_cycles,reload\n";
-        memory<<"frame,active_s,tag,live_bytes,peak_bytes,growth_bytes,allocations,frees,failures,cpp_audit,private_bytes,handles\n";
+        memory<<"frame,active_s,tag,live_bytes,peak_bytes,growth_bytes,allocations,frees,failures,cpp_audit,private_bytes,handles,"
+                "mapped_bytes,owned_payload_bytes,decoded_bytes,stream_pending,trace_backlog_bytes,"
+                "heap_frame,heap_qpc,heap_allocated,heap_committed,heap_reserved,heap_elapsed_us,heap_error\n";
         summary.open(dir/"summary.csv",std::ios::trunc);
         log.start(dir);
         etw.start(dir);
@@ -910,9 +995,9 @@ struct RuntimeTrace {
                 "fence_target,fence_before,fence_after,fence_source,fence_deferrals,fence_progress,fence_reason,fence_max_gap_ms,fence_overshoots,bridge_lists,prepass_draws,prepass_triangles,"
                 "native_output,native_timing,bridge_targets,bridge_flushes,adapter_index,task_active,task_pending,"
                 "helpers,assists,assist_denied,assist_yields,local_slices,"
-                "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,wait_start_qpc,wait_end_qpc\n";
+                "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,wait_start_qpc,wait_end_qpc,direct_fields,direct_field_bytes,gpu_shared,other_gpu_pct,adaptive,scale_changes,scale_undo,queue_limit\n";
         gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
-             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms,gpu_process_pct,gpu_age_ms,health_sample,gpu_start_qpc,gpu_end_qpc,calibration_qpc,ui_ms\n";
+             "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms,gpu_process_pct,gpu_age_ms,health_sample,gpu_start_qpc,gpu_end_qpc,calibration_qpc,ui_ms,health_start_qpc,health_end_qpc,app_node,node_busy_pct,node_process_pct,node_switches,app_switches\n";
     }
     void start(){
         previous=origin=now();
@@ -968,7 +1053,7 @@ struct RuntimeTrace {
     }
     void render(){cycleDraw=cycles();draw=now();}
     void submit(){cyclePresent=cycles();present=now();}
-    bool finishFrame(const Canvas& canvas,const Stage& stage,const Game& game,const FixedClock& clock){
+    bool finishFrame(const Canvas& canvas,const Stage& stage,const Game& game,const FixedClock& clock,const ResolutionController& policy){
         const Stamp end=now();
         MemoryScope telemetry(MemoryTag::Telemetry);
         const auto cycleEnd=cycles();
@@ -977,16 +1062,22 @@ struct RuntimeTrace {
         const auto tasks=taskPool().stats();
         if(!count){
             adapterIndex=pacing.adapterIndex;
-            renderEdge=canvas.spatialResolution();
+            lowEdge=renderEdge=canvas.spatialResolution();
             resolveEdge=t.reconstructedEdge;
         }else{
-            if(adapterIndex!=pacing.adapterIndex||renderEdge!=canvas.spatialResolution()||resolveEdge!=t.reconstructedEdge)
+            const auto edge=canvas.spatialResolution();
+            lowEdge=std::min(lowEdge,edge);
+            const bool validSize=adaptive?(edge>=800&&edge<=864&&edge%32==0):edge==renderEdge;
+            if(adapterIndex!=pacing.adapterIndex||!validSize||resolveEdge!=t.reconstructedEdge)
                 throw std::runtime_error("Runtime adapter or render dimensions changed");
             const auto duration=ms(end-previous);
             over50+=duration>50.;
             over100+=duration>100.;
             runtimeDelays+=pacing.fenceMs>=50.;
         }
+        sharedFrames+=pacing.sharedGpu;
+        directFields+=pacing.directFields;
+        directFieldBytes+=pacing.directFieldBytes;
         nativeOutput+=pacing.nativePresent!=0;
         nativeTiming+=pacing.nativeTiming!=0;
         bridged+=pacing.bridgeTargets;
@@ -1034,13 +1125,20 @@ struct RuntimeTrace {
             privateBytes=mem.PrivateUsage;
             workingBytes=mem.WorkingSetSize;
             nextStats=end+freq;
+            const bool unstable=incoming||stream.pending||!firstPresent||elapsed<1.||
+                                (queued&&end-queued<freq);
+            const auto heap=log.memory(unstable?0:count);
+            if(stream.mappedBytes>stream.residentBytes)throw std::runtime_error("Invalid mapped stream accounting");
             constexpr const char* tags[]{"general","scene","game","physics","lua","stream","graphics","telemetry"};
             static_assert(std::size(tags)==memoryByTag.size());
             for(std::size_t i=0;i<std::size(tags);++i){
                 if constexpr(!auditing){if(i!=static_cast<unsigned>(MemoryTag::Script))continue;}
                 auto totals=memoryByTag[i].snapshot();
                 memory<<count<<','<<elapsed<<','<<tags[i]<<','<<totals.live<<','<<totals.peak<<','
-                      <<totals.traffic<<','<<totals.allocations<<','<<totals.frees<<','<<totals.failures<<','<<auditing<<','<<privateBytes<<','<<handles<<'\n';
+                      <<totals.traffic<<','<<totals.allocations<<','<<totals.frees<<','<<totals.failures<<','<<auditing<<','<<privateBytes<<','<<handles<<','
+                      <<stream.mappedBytes<<','<<stream.residentBytes-stream.mappedBytes<<','<<stream.decodedBytes<<','
+                      <<unstable<<','<<heap.backlog<<','<<heap.frame<<','<<heap.qpc<<','<<heap.allocated<<','
+                      <<heap.committed<<','<<heap.reserved<<','<<heap.micros<<','<<heap.error<<'\n';
             }
         }
         // Query completion is asynchronous. Use the GPU's submission ID,
@@ -1056,7 +1154,10 @@ struct RuntimeTrace {
                <<v.health.localUsedMiB<<','<<v.health.localBudgetMiB<<','
                <<v.solidMs<<','<<v.occlusionMs<<','<<v.foliageMs<<','<<v.overlayMs<<','
                <<v.health.processBusyPct<<','<<v.health.ageMs<<','<<v.health.sample<<','
-               <<v.gpuStartQpc<<','<<v.gpuEndQpc<<','<<v.calibratedQpc<<','<<v.uiMs<<'\n';
+               <<v.gpuStartQpc<<','<<v.gpuEndQpc<<','<<v.calibratedQpc<<','<<v.uiMs<<','
+               <<v.health.windowStart<<','<<v.health.windowEnd<<','<<v.health.appNode<<','
+               <<v.health.nodeBusyPct<<','<<v.health.nodeProcessPct<<','
+               <<v.health.nodeSwitches<<','<<v.health.appSwitches<<'\n';
         }
         if(count>1&&ms(end-previous)>50.){
             const auto source=pacing.fenceReason?pacing.fenceFrame:0;
@@ -1105,7 +1206,10 @@ struct RuntimeTrace {
               <<adapterIndex<<','<<tasks.running<<','<<tasks.queued<<','<<tasks.helpers<<','<<tasks.assists<<','
               <<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<',';
         pipeline.append(frames,pacing,count>1);
-        frames<<','<<pacing.waitStartQpc<<','<<pacing.waitEndQpc<<'\n';
+        frames<<','<<pacing.waitStartQpc<<','<<pacing.waitEndQpc<<','
+              <<pacing.directFields<<','<<pacing.directFieldBytes<<','<<unsigned(pacing.sharedGpu)<<','
+              <<pacing.externalGpuPct<<','<<unsigned(adaptive)<<','<<policy.changes<<','<<policy.ineffective
+              <<','<<pacing.limit<<'\n';
         if(sample||count%128==0||elapsed>=requested)
             log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows(),std::move(memory).str(),std::move(stalls).str());
         previous=end;
@@ -1119,7 +1223,7 @@ struct RuntimeTrace {
                  "gpu_valid,dropped_ms,qpc_freq,thread_id,backend,software,active_frames,startup_ms,total_seconds,native_frames,temporary_textures,field_copies,writer_peak,writer_max_ms,cpp_audit,fence_deferrals,fence_overshoots,bridge_lists,mean_fps,p99_ms,low_fps,over_60,bursts_60,longest_60,peak_ms,"
                  "render_edge,resolve_edge,adapter_index,gpu_vendor,gpu_device,uma,dedicated_mib,native_output,native_timing,"
                  "bridge_targets,bridge_flushes,over50,over100,fences50,workers,helper_limit,peak_helpers,assists,assist_denied,assist_yields,local_slices,"
-                 "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,active_native_only,hud_frames,segmented_frames,active_bridge_flushes\n"
+                 "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,active_native_only,hud_frames,segmented_frames,active_bridge_flushes,direct_fields,direct_field_bytes,shared_frames,adaptive,low_edge,scale_changes,scale_undo\n"
                <<elapsed<<','<<count<<','<<totalTicks<<','<<totalSteps<<','<<rpSteps<<','<<calls<<','
                <<wins<<','<<requests<<','<<reloads<<','<<loaded<<','<<valid<<','<<dropped<<','
                <<freq<<','<<thread<<','<<(canvas.d3d12()?12:11)<<','<<canvas.software()<<','
@@ -1132,7 +1236,9 @@ struct RuntimeTrace {
                <<over50<<','<<over100<<','<<runtimeDelays<<','<<tasks.workers<<','<<tasks.helperLimit<<','<<tasks.peakHelpers<<','
                <<tasks.assists<<','<<tasks.assistDenied<<','<<tasks.assistYields<<','<<tasks.assistedLocally<<',';
         pipeline.print(summary);
-        summary<<','<<pipeline.activeOnly<<','<<pipeline.hud<<','<<pipeline.segmented<<','<<pipeline.hotFlushes<<'\n';
+        summary<<','<<pipeline.activeOnly<<','<<pipeline.hud<<','<<pipeline.segmented<<','<<pipeline.hotFlushes<<','
+               <<directFields<<','<<directFieldBytes<<','<<sharedFrames<<','<<unsigned(adaptive)<<','
+               <<lowEdge<<','<<policy.changes<<','<<policy.ineffective<<'\n';
         summary.close();
         // The contact field can come from a completed, byte-identical cached image.
         // Repeated short checkouts accumulate return-fence work in 11on12.
@@ -1243,12 +1349,18 @@ int run(HINSTANCE instance, const Options& options) {
     const bool paired=project.scenes.size()==1&&Lookbook{}.matchingPair(project,project.scenes.front());
     bool automatic=paired&&!smoke&&project.space.lighting.enabled;
     FrameBudget budget;
+    bool boundedTest=false;
+#if FUYA_TEST_ROUTES
+    boundedTest=trace&&trace->adaptive;
+    if(boundedTest)budget.controller.range(800,864);
+#endif
     auto& menu=window.menu;
     auto configure=[&]{
         automatic=menu.live[0]==1;
         quality=menu.live[2]-1;
         budget=FrameBudget{};
         budget.controller.reset(PictureMenu::floors[menu.live[1]]);
+        budget.controller.maximum=std::max(1152u,budget.controller.minimum);
         appliedScene=-1;
     };
     if(!smoke&&(project.space.enabled||std::any_of(project.scenes.begin(),project.scenes.end(),
@@ -1262,6 +1374,19 @@ int run(HINSTANCE instance, const Options& options) {
         wchar_t floorValue[16]{};
         if(GetEnvironmentVariableW(L"FUYA_AUTO_MIN",floorValue,DWORD(std::size(floorValue)))==3&&
            std::wstring_view(floorValue)==L"864")budget.controller.reset(864);
+    }
+    unsigned studyEdge=0;
+    if(options.study){
+        wchar_t value[12]{};
+        const auto size=GetEnvironmentVariableW(L"FUYA_STUDY_EDGE",value,DWORD(std::size(value)));
+        if(size){
+            if(size>=std::size(value))throw std::runtime_error("Invalid study resolution");
+            const std::wstring_view tier(value);
+            if(tier==L"800")studyEdge=800;
+            else if(tier==L"832")studyEdge=832;
+            else if(tier==L"864")studyEdge=864;
+            else throw std::runtime_error("Invalid study resolution");
+        }
     }
     double soakMs=0;
     unsigned completedTours=0;
@@ -1579,19 +1704,29 @@ int run(HINSTANCE instance, const Options& options) {
         if(trace)trace->record=RuntimeTrace::now();
         const auto afterBegin=options.walk?Timer::now():previousEnd;
 #endif
-        const bool adapting=automatic&&!album&&(!smoke||options.adaptiveWalk);
+        const bool adapting=boundedTest||(automatic&&!album&&(!smoke||options.adaptiveWalk));
         const bool custom=!album&&menu.enabled;
         auto& controller=budget.controller;
         if(adapting&&!menu.open&&!window.paused&&!background&&game.world().space.enabled){
             if(game.world().sceneId!=budget.adaptiveScene){
-                controller.reset(controller.minimum);
+                const unsigned ceiling=controller.maximum;
+                if(boundedTest)controller.range(800,864);
+                else {controller.reset(controller.minimum);controller.maximum=ceiling;}
                 budget.adaptiveScene=game.world().sceneId;
             }
             const unsigned viewport=unsigned(std::max(0.f,std::max(w,h)*window.view.scale));
             controller.update(canvas.gpuTiming().frame,canvas.resolvedTimings(),frameMs,viewport);
         }else controller.suspend();
         canvas.spatialBudget(adapting?controller.width:custom?PictureMenu::edges[menu.live[0]]:0);
-        canvas.spatialOptions(custom||options.adaptiveWalk?menu.options():SpatialOptions{});
+        auto spatialOptions=custom||options.adaptiveWalk?menu.options():SpatialOptions{};
+        if(boundedTest)spatialOptions.reconstructionBase=864;
+#if FUYA_TEST_ROUTES
+        if(studyEdge&&album&&album->preview==1){
+            canvas.spatialBudget(studyEdge);
+            spatialOptions.reconstructionBase=864;
+        }
+#endif
+        canvas.spatialOptions(spatialOptions);
 #if FUYA_TEST_ROUTES
         if(options.poolWalk)canvas.spatialBudget((frame/40)%2?864:960);
         if(options.stress&&frame%12==0){
@@ -1655,6 +1790,8 @@ int run(HINSTANCE instance, const Options& options) {
             if(frame==35||frame==51||frame==67||frame==81||frame==95||frame==110){
                 const bool ao=frame==35||frame==110;
                 const int preview=frame==67?1:frame==81?2:0;
+                if(studyEdge&&preview==1&&(canvas.spatialResolution()!=studyEdge||canvas.reconstructedResolution()!=1248))
+                    throw std::runtime_error("Adaptive tier dimensions mismatch");
                 if(ao==album->noOcclusion||preview!=album->preview)throw std::runtime_error("Lighting inspection shortcut");
                 if(preview&&canvas.spatialResolution()==864&&((canvas.reconstructedResolution()>864)!=(preview==1)))
                     throw std::runtime_error("Reconstruction grid mismatch");
@@ -1863,7 +2000,7 @@ int run(HINSTANCE instance, const Options& options) {
         canvas.end(!smoke);presented=true;
 #if FUYA_TEST_ROUTES
         if(trace){
-            complete=trace->finishFrame(canvas,stage,game,clock);
+            complete=trace->finishFrame(canvas,stage,game,clock,controller);
             if(!complete&&game.world().phase==Phase::Won){
                 frame=0;window.restart=true;appliedScene=-1;
             }

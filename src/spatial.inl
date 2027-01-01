@@ -153,6 +153,12 @@ Depth shadowVS(Vertex v){
     return d;
 }
 void cutoutPS(Depth p){clip(albedoTex.Sample(tile,p.uv*repeatUV).a-alphaCutoff);}
+// The prime pass has no shading attributes. Keep deformation, the
+// instance transform and homogeneous projection identical to worldVS.
+float4 primeVS(Vertex v):SV_POSITION{
+    deform(v);
+    return mul(float4(worldPos(v),1),viewProj);
+}
 Pixel worldVS(Vertex v){
     deform(v);
     Pixel p;
@@ -881,7 +887,7 @@ struct MapPool {
         });
         admit(0); // Reconcile a newly reduced budget before pinning this view.
     }
-    Texture* get(std::string key,const std::string& bytes,bool srgb,const studio::ImagePixels* prepared=nullptr,bool baseColor=false,std::shared_ptr<const void> owner={},float cutoff=0){
+    Texture* get(std::string key,std::string_view bytes,bool srgb,const studio::ImagePixels* prepared=nullptr,bool baseColor=false,std::shared_ptr<const void> owner={},float cutoff=0){
         if(bytes.empty())return nullptr;
         bool pageable=baseColor&&colors.enabled;
         if(cutoff>0)key="mask:"+std::to_string(cutoff)+":"+key;
@@ -974,7 +980,7 @@ struct MapPool {
         if(!a||a->kind!=studio::Kind::Image)return nullptr;
         std::shared_ptr<const void> owner=a->mappedRevision;
         if(!owner)owner=a->decoded;
-        return get(key,a->data,srgb,a->decoded.get(),baseColor,owner);
+        return get(key,a->payload(),srgb,a->decoded.get(),baseColor,owner);
     }
 };
 struct Surface {
@@ -2803,8 +2809,8 @@ struct Programs {
 
         const std::string_view vertex=vs,pixel=ps;
         const bool shadow=vertex=="shadowVS",sky=pixel=="skyPS",additive=pixel=="auraPS";
-        const bool mesh=vertex=="worldVS"||shadow,field=pixel=="probePS"||pixel=="volumePS";
-        const bool prime=vertex=="worldVS"&&pixel.empty();
+        const bool mesh=vertex=="worldVS"||vertex=="primeVS"||shadow,field=pixel=="probePS"||pixel=="volumePS";
+        const bool prime=vertex=="primeVS";
         D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};p.pRootSignature=roots[mode].handle.Get();
         p.VS=shader(vs,true,skin);
         if(*ps)p.PS=shader(ps,false,false,indexed);
@@ -3019,7 +3025,7 @@ struct Recorder {
         d->CopyDescriptorsSimple(1,cpu(dst),descriptor,type);
     }
     void field(UploadBatch& transfers,UINT image,DXGI_FORMAT format,UINT side,const void* data,UINT rowBytes){
-        auto* texture=transfers.field(image-Contacts,format,side,data,rowBytes);
+        auto* texture=transfers.field(cmd,image-Contacts,format,side,data,rowBytes);
         d->CreateShaderResourceView(texture,nullptr,target.views.at(image));
     }
     void view(UINT dst,UINT src){
@@ -3315,6 +3321,8 @@ class Renderer {
         }
         auto& slot=*dx.slot;
         dx.load.update(timer.results());
+        dx.pacing.sharedGpu=dx.load.competition.shared;
+        dx.pacing.externalGpuPct=dx.load.competition.foreignPct;
         slot.owners.emplace_back(pipelines_);
         auto& history=image.history;
         auto& cache=image.instances;
@@ -3544,7 +3552,7 @@ class Renderer {
         lighting=true;
         auto z=depth(Z),color=paint(native::Color);
         // Prime D32 only with actual camera-visible opaque geometry. The
-        // camera constants, instance span, VS, triangle order and eye LOD
+        // camera constants, instance span, position math, triangle order and eye LOD
         // are identical to those used for the following colour draws.
         if(p.prepass!=Programs::Off&&!solidQueue_.empty()){
             const bool force=p.prepass==Programs::Force;
@@ -3599,7 +3607,7 @@ class Renderer {
                     r.viewport(size.w,size.h,1.f/32768.f);
                     r.cmd->OMSetRenderTargets(0,nullptr,FALSE,&z);
                     r.material=r.empty;
-                    r.program("worldVS","",Programs::World,r.table());
+                    r.program("primeVS","",Programs::World,r.table());
                 }
                 draw(batch,false,false,true);
             }
@@ -3701,6 +3709,7 @@ class Renderer {
             dx.queue->ExecuteCommandLists(2,lists+2);
         }
         check(dx.queue->Signal(dx.fence.Get(),++dx.sequence),"Return graphics resources");
+        transfers.publishFields();
         r.lease.retireAt=dx.sequence;
         check(r.lease.release(),"Return native textures");
         if(dx.directOutput)dx.pacing.nativePresent=1;

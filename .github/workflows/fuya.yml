@@ -35,6 +35,7 @@ jobs:
         shell: bash
         run: |
           python3 -B tests/benchmark_tests.py
+          python3 -B scripts/gpu_load.py --selftest
           python3 -B scripts/benchmark.py --cpu .codex/linux/fuya_tests --out .codex/linux/measurements.json
           .codex/linux/fuya_tests --benchmark > .codex/linux/hardware.csv
           cat .codex/linux/hardware.csv
@@ -82,6 +83,7 @@ jobs:
           Write-Host "Verified $expected physics samples"
           python -B tests/benchmark_tests.py
           if ($LASTEXITCODE) { throw 'Benchmark checks failed' }
+          ./scripts/gpu_load.ps1 -SelfTest
           python -B scripts/benchmark.py --cpu .codex/build-headless/Release/fuya_tests.exe --out .codex/build-headless/measurements.json
           if ($LASTEXITCODE) { throw 'Benchmark collection failed' }
           & .codex/build-headless/Release/fuya_tests.exe --benchmark | Tee-Object -FilePath .codex/build-headless/hardware.csv

@@ -130,7 +130,7 @@ struct DxBridge {
     bool blocked{},forceAsync{},unified{};
     bool separate(UINT instances) const {
         // On small batches queue transitions can cost more than the cull itself.
-        return asyncQueue&&(forceAsync||instances>=load.asyncThreshold(unified));
+        return asyncQueue&&(forceAsync||(!load.competition.shared&&instances>=load.asyncThreshold(unified)));
     }
     void submit(ID3D12GraphicsCommandList* list,bool async=false){
         ID3D12CommandList* packet[]{list};
@@ -331,7 +331,10 @@ struct DxBridge {
             const double interval=previous==Clock::time_point{}?0:
                 std::chrono::duration<double,std::milli>(admissionStart-previous).count();
             previous=admissionStart;
-            pacing.limit=admission.update(interval,priorWait,pacing.depth,fixedLimit);
+            // Keep two frames of overlap during sustained node sharing. Never
+            // drain the ring or override a developer-selected latency mode.
+            const unsigned limit=fixedLimit?fixedLimit:(load.competition.shared?2u:0u);
+            pacing.limit=admission.update(interval,priorWait,pacing.depth,limit);
             pacing.changes=admission.changes;
             const auto& gate=pool[admission.barrierIndex(cursor)];
             const auto& next=pool[cursor];

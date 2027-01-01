@@ -4,7 +4,7 @@ Windows x64 原生 2D / 3D 游戏编辑器。编辑器和独立游戏共享 C++ 
 
 [模块依赖与接入方式](#引擎模块与依赖方向) · [组件生命周期](#组件生命周期与运行接口) · [插件契约](#编辑器插件接口-v1) · [验收标准](#长期验收标准) · [任务调度](#任务调度与并行渲染准备) · [性能与画质](#性能与画质验收)
 
-## 使用编辑器（3.20.0）
+## 使用编辑器（3.21.0）
 
 使用 Windows 工具包时，先将整个 ZIP 解压到可写目录，再运行 `FuyaEngine.exe`。请保留同目录的 `FuyaPlayer.exe`、`SDL3.dll` 和 `assets`。不同安装目录各自保存项目和布局。已有工程可直接打开原来的 `.fuya` 文件。
 
@@ -199,7 +199,7 @@ end
 
 ### 版本对照和帧率
 
-- **F7 → B** 将镜头对准当前书签。左边显示 2.3.0 同机位的原始 PNG，右边实时渲染 3.20.0。按住鼠标左键拖动分界线，**1–5** 切换机位。**B** 收起分屏，右键或滚轮也会退出分屏。**Tab** 比较内置与外部素材，**L** 切换光照和后处理。
+- **F7 → B** 将镜头对准当前书签。左边显示 2.3.0 同机位的原始 PNG，右边实时渲染 3.21.0。按住鼠标左键拖动分界线，**1–5** 切换机位。**B** 收起分屏，右键或滚轮也会退出分屏。**Tab** 比较内置与外部素材，**L** 切换光照和后处理。
 - 在自己的项目中也可使用版本对照。为主场景设置观察机位，按顺序导入同宽高比的 `reference_1.png`、`reference_2.png` 等图片，导出 EXE 后按 **F7**，在对应机位按 **B**。参考图按文件名读取，清理未引用资源时请保留。
 - **F3** 切换帧率、最近最多 60 帧的帧时间 P95、图形后端和 3D 渲染长边像素数。P95 代表 95% 的帧耗时不超过这个值。界面文字保持窗口分辨率。
 - 《暮光石庭》独立游戏默认启动自动画质，以 60 FPS 为调度目标，以 1056 像素长边起步，默认在 960 至 1152 之间调节，受实际窗口尺寸限制。**F4** 在流畅、场景原画质、精细和自动之间切换。**F7** 固定使用工程的画质设置。画面质量也受机器和其他程序占用影响。
@@ -843,7 +843,7 @@ fuya.plugin("编辑工具", "1.0", "组件检查", {
 | --- | --- |
 | `-CoreOnly` | 仅标准库构建，核心、组件目录与图、材质三组测试 |
 | `-Headless` | 前三组加曲线、物理、模型、资源流、工程和运行时。覆盖 2D / 3D、旧句柄、重复启停、延迟加载、回退以及脚本错误 |
-| `-PlayerOnly` | 编译无编辑器、无 SDL 和无专用测试路线的播放器。独立产物位于 `.codex/player-3.20.0` |
+| `-PlayerOnly` | 编译无编辑器、无 SDL 和无专用测试路线的播放器。独立产物位于 `.codex/player-3.21.0` |
 | 默认 FULL | 原生窗口、编辑器、插件事务、全套旧工程与首次创建 / 恢复 / 导出的自动化测试。画廊资源存在时会另跑五项图形测试 |
 | 两种播放器 | 对同一工程分别导出，比较同输入下的运行记录及车辆 CSV，要求逐字节相符。发行播放器还须拒绝专用测试参数 |
 
@@ -862,6 +862,43 @@ fuya.plugin("编辑工具", "1.0", "组件检查", {
 ### 交互线程调度
 
 Windows 播放器完成第一帧后，前台 3D 游戏的主线程从普通优先级升一级，在失焦、暂停、进入菜单或退出后复原。进程、其他程序、工作线程和电源策略保持原状。已有外部调度设置的线程沿用原值。设置环境变量 `FUYA_FRAME_PRIORITY=0` 可关闭这项行为。联合测试走同一调度逻辑，逐帧记录 thread_priority。无界面性能基线保留普通优先级。
+
+### 3.21 GPU 争用与内存观测
+
+在自动画质模式下，渲染器参考延迟返回的 GPU 时间，分开评估内部像素与固定开销。降低像素数后，如果持续超时且中位耗时降幅不足 3.5%，控制器会恢复原档并暂停重复尝试 300 帧。切换场景或视口时重新学习。仅 CPU 卡顿、单个异常值和缺失计时不会单独触发降档。
+
+Windows 上同时记录适配器最忙的节点、游戏进程运行时间最长的节点，以及后者的采样区间、进程占用与上下文切换。判定共享压力需要多个不同采样，采样失效时退回常规策略。共享压力下保留两帧流水，暂停自动跨队列计算。已显式指定的队列策略优先。统一内存或持续超负荷时，无其他待传批次的单张即时场纹理可在图形命令列表中直接复制，单张上限 64 KiB。大资源仍经 COPY 队列。比较上传量需同时查看 `copy_bytes` 与 `direct_field_bytes`。
+
+```powershell
+# 两次运行独立记账。需先完成全量构建，准备暮光石庭外部素材。
+./scripts/build.ps1 -SkipTests -RuntimeSeconds 120 -TraceSteps -RequireNativeFrame
+./scripts/build.ps1 -SkipTests -RuntimeSeconds 120 -TraceSteps -Adaptive
+
+# $data 为某一轮 Runtime archive 内的 .codex/qa/runtime
+python -B scripts/benchmark.py --frames $data --out .codex/waits.json
+$peak = (Get-Content .codex/waits.json -Raw | ConvertFrom-Json).longest[0].frame
+if ($peak) { python -B scripts/benchmark.py --frames $data --around $peak --out .codex/peak.json }
+```
+
+固定画质用于版本回归。额外的 `-Adaptive` 验证将暮光石庭内部最长边限制为 800、832、864 三档，时域重建保持 1248。通过 QA 播放器 `--study-court` 与 `FUYA_STUDY_EDGE` 检查每一档的 temporal.png。对比报告拒绝混合不同档位协议。检查 `levels`、`controls`、`deadline`、`nodes` 与 `longest`，保留降档次数、回退次数、连续超时墙钟长度、超时总毫秒和等待与实际采样窗口的重合。节点计数器是区间均值，无法单独定位具体抢占进程。无采样时报告缺失。
+
+可用 [Perfetto](https://perfetto.dev/docs/getting-started/other-formats) 的 Trace Event 读取器检查目标帧前后最多各 60 帧。导出器只写本地文件。GPU 区间来自时钟校准，含等待和可能的调度中断。图形阶段耗时在事件属性中，未推算虚构的起止时间。
+
+#### 可重复的 GPU 干扰
+
+```powershell
+./scripts/gpu_load.ps1 -SelfTest
+# 用 Get-Help 查看同一 PowerShell 会话中的启动、停止与复核参数
+Get-Help ./scripts/gpu_load.ps1 -Full
+```
+
+在同一物理适配器上启动受控负载后再启动被测程序，在 finally 中停止。首轮可用 `-Hertz 20 -TargetPercent 30` 估算层数，后续轮固定首轮的 `-Draws` 和 `-Hertz`。用 `-Inspect` 复核应用实际窗口与工作覆盖，并对后续轮传入首轮的 `-Reference`。观察实际提交和漏拍。未达容差的样本应保留并单独标记。校准目标不等于实际占用率。此工具不更改驱动或进程优先级。
+
+#### 内存口径
+
+流式载入可借用由共享所有权保护的不可变映射。原始资源字节、已解码负载、进程私有提交、运行时堆的已分配量和已提交量分别记录。复核 memory.csv 时按 heap_frame 去重，仅统计成功采样并排除流式切换窗口，同时保留完整进程曲线。堆统计不覆盖驱动、所有独立堆或外部分配器。`-TraceAllocations` 会创建带额外跟踪开销的构建，应单独比较。
+
+设计参考 [Filament 的动态分辨率控制](https://github.com/google/filament/blob/main/filament/src/details/View.cpp)、[Filament 帧时间采集](https://github.com/google/filament/blob/main/filament/src/FrameInfo.cpp) 与 [MiniEngine 的队列同步](https://github.com/microsoft/DirectX-Graphics-Samples/blob/master/MiniEngine/Core/CommandListManager.cpp)。Fuya 使用本项目的视图规划、帧时钟与资源所有权实现。
 
 ### 3.20 全屏 DX12、上传与性能回归
 
@@ -1259,13 +1296,13 @@ Windows x64 开发者试用前，仍需在以下范围逐项验证。单台开�
 
 ```powershell
 .\scripts\build.ps1
-.\.codex\bin-3.20.0\FuyaEngine.exe
+.\.codex\bin-3.21.0\FuyaEngine.exe
 ```
 
 - 首次开发流程测试 `first_create` 和 `first_recover` 在独立进程中操作启动器、引导、撤销与重做、后台备份和恢复，验证原项目未改写。`first_win` 和 `first_loss` 在独立目录运行导出的 EXE，向游戏窗口发送按键并验证胜负。截图在 `.codex/build/.codex/qa/first`。
 - `scripts\build.ps1 -CoreOnly` 只编译和测试纯 C++ 核心、图与材质。其他平台可用 CMake 配置 `-DFUYA_DESKTOP=OFF`，本次仅验证了 Windows。
 - `scripts\smoke.ps1` 检查三座庭院、轨道编辑器、两个物理实验和主编辑器。在隐藏窗口中检查布局切换与恢复、树节点拖放与子对象变换、空白建项目、试玩、Lua 错误回退、按键与鼠标操作、诊断和导出，再将十六个导出物各自放入空目录独立启动。《星潮信使》通过独立窗口按键走完两关，校验 6 分结算。《裂核行动》用实际窗口鼠标消息连续完成两关，校验 5 个目标的结算。插件从空白 3D 工程生成的小游戏在无插件环境下收集 3 颗晶体通关。《云端回路》用独立窗口键盘消息收集 9 颗晶体并走完三关。新建的冒险小关卡检查 GLB 导入、实例化和通关。《风塔遗迹》通过播放器键盘消息完成两关战斗与探索，校验 6 枚符石和 7 名守卫。《长风谷》检查地形编辑、撤销与重做、光源和蒙皮渲染计数、两区 6 枚风印和 9 名敌人。《逐光之誓》验证三章剧情、Boss 战、结局和重启后继续旅程。《雾海行纪》验证七个地点、分区回收、首领、结局及重启后恢复手记。《苍岚远境》验证十一处地标、地图导航、笔刷撤销、材质、分区、通关和跨进程读档。《潮汐之境》另测多级地形、材质图、双骨架映射、场景批量操作、跨进程自动存档和分页 GPU 时间。《曙光边境》另测外域起步、笔刷撤销、工坊、匹配、越界、13 个地标、终局与重启恢复。《霜岭遗境》检查双精度坐标、跨原点物理、地表接缝、光追统计、13 处地点和结局读档。《岩冠之境》另测扫描模型、观察机位、v14 渲染选项和带扫描资产的独立游戏通关。截图在项目 .codex/qa。
-- `scripts\package.ps1` 依次执行 Release 构建、CTest、窗口测试和打包，产出 `.codex\artifacts\3.20.0` 内的工具包 ZIP、单文件示例 Summit.exe 与 SHA-256 校验值。提供城堡素材时还生成 Court.exe 和 CREDITS.txt。
+- `scripts\package.ps1` 依次执行 Release 构建、CTest、窗口测试和打包，产出 `.codex\artifacts\3.21.0` 内的工具包 ZIP、单文件示例 Summit.exe 与 SHA-256 校验值。提供城堡素材时还生成 Court.exe 和 CREDITS.txt。
 
 ## 依赖与参考
 

@@ -182,7 +182,7 @@ struct UploadBatch {
         dx.pacing.copyRegions+=levels;
         ++dx.pacing.nativeTextureUploads;
     }
-    Resource* field(UINT id,DXGI_FORMAT format,UINT side,const void* data,UINT rowBytes){
+    Resource* field(List* graphics,UINT id,DXGI_FORMAT format,UINT side,const void* data,UINT rowBytes){
         const size_t bytes=size_t(side)*rowBytes;
         auto& versions=source.fields[id];
         std::shared_ptr<TransferQueue::Field>* idle=nullptr;
@@ -198,6 +198,29 @@ struct UploadBatch {
         if(!idle)throw GraphicsError("Camera upload slots",DXGI_ERROR_INVALID_CALL);
         if(!*idle)*idle=std::make_shared<TransferQueue::Field>();
         auto& item=**idle;
+        // Work against this idle version's last published image. A newer
+        // frame may have written a different slot; it is not a valid base.
+        const auto* input=static_cast<const BYTE*>(data);
+        const UINT pixel=rowBytes/side;
+        UINT left=0,top=0,right=side,bottom=side;
+        if(item.valid&&item.data.size()==bytes){
+            left=top=side;right=bottom=0;
+            for(UINT y=0;y<side;++y){
+                const auto* a=input+y*rowBytes;
+                const auto* b=item.data.data()+y*rowBytes;
+                if(!std::memcmp(a,b,rowBytes))continue;
+                top=std::min(top,y);bottom=y+1;
+                // Once a column is included, no later row needs to scan it.
+                UINT x=0;
+                while(x<left&&!std::memcmp(a+x*pixel,b+x*pixel,pixel))++x;
+                left=x;
+                x=side;
+                while(x>right&&!std::memcmp(a+(x-1)*pixel,b+(x-1)*pixel,pixel))--x;
+                right=x;
+            }
+            // The exact-hit path above has already rejected equal images.
+            if(left>=right||top>=bottom)throw GraphicsError("Camera field bounds",E_INVALIDARG);
+        }
         item.valid=false;
         slot.owners.emplace_back(*idle);
         dirty[id]=&item;
@@ -212,24 +235,37 @@ struct UploadBatch {
                 IID_PPV_ARGS(&item.image)),"Create camera upload version");
         }
         item.data.resize(bytes);
-        std::memcpy(item.data.data(),data,bytes);
+        const UINT width=right-left,height=bottom-top,line=width*pixel;
+        const UINT changed=height*line;
         constexpr UINT pitch=D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-        const UINT stride=(rowBytes+pitch-1)&~(pitch-1);
-        const UINT offset=slot.reserveUpload(size_t(stride)*side,D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-        for(UINT row=0;row<side;++row)
-            std::memcpy(slot.cpu+offset+row*stride,item.data.data()+row*rowBytes,rowBytes);
+        const UINT stride=(line+pitch-1)&~(pitch-1);
+        const UINT offset=slot.reserveUpload(size_t(stride)*height,D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        for(UINT row=0;row<height;++row){
+            const UINT at=(top+row)*rowBytes+left*pixel;
+            std::memcpy(item.data.data()+at,input+at,line);
+            std::memcpy(slot.cpu+offset+row*stride,input+at,line);
+        }
         D3D12_TEXTURE_COPY_LOCATION src{},out{};
         src.pResource=slot.upload.Get();
         src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        src.PlacedFootprint={offset,{format,side,side,1,stride}};
+        src.PlacedFootprint={offset,{format,width,height,1,stride}};
         out.pResource=item.image.Get();
         out.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        // COMMON is implicitly promoted to COPY_DEST on the copy queue,
-        // then decays to COMMON. Direct read-only promotions decay as well.
-        commands()->CopyTextureRegion(&out,0,0,0,&src,nullptr);
+        // This version is owned exclusively by this submission. Avoid a
+        // separate empty-to-small COPY packet for immediate consumption.
+        if(RenderLoad::directField(dx.uma==1,dx.load.competition.shared||dx.load.saturated,list!=nullptr,changed)){
+            barrier(graphics,item.image.Get(),common,D3D12_RESOURCE_STATE_COPY_DEST);
+            graphics->CopyTextureRegion(&out,left,top,0,&src,nullptr);
+            barrier(graphics,item.image.Get(),D3D12_RESOURCE_STATE_COPY_DEST,common);
+            ++dx.pacing.directFields;
+            dx.pacing.directFieldBytes+=changed;
+        }else{
+            // COPY promotion decays to COMMON on completion.
+            commands()->CopyTextureRegion(&out,left,top,0,&src,nullptr);
+            ++dx.pacing.copyRegions;
+            dx.pacing.copyBytes+=changed;
+        }
         ++dx.pacing.fieldCopies;
-        ++dx.pacing.copyRegions;
-        dx.pacing.copyBytes+=bytes;
         return item.image.Get();
     }
     void finish(){
@@ -245,9 +281,13 @@ struct UploadBatch {
         lane.pending=++source.serial;
         check(source.queue->Signal(source.ready.Get(),lane.pending),"Publish copy batch");
         ++dx.pacing.copyBatches;
-        for(auto* field:dirty)if(field)field->valid=true;
         for(auto* shape:staged)std::vector<BYTE>{}.swap(shape->source);
         for(auto* image:images)std::vector<BYTE>{}.swap(image->staging);
+    }
+    // Both paths are visible after the consuming direct submission.
+    // A recorded list that was discarded must not mark a version valid.
+    void publishFields(){
+        for(auto* field:dirty)if(field)field->valid=true;
     }
     void join(){
         if(!sent)return;

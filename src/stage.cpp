@@ -1399,7 +1399,7 @@ struct Texture {
 } // namespace
 
 struct Stage::Impl {
-    SceneStream stream;
+    SceneStream stream{StreamBudget{.borrowMapped=true}};
     Sky sky;
     Cosmos cosmos;
     Foundry foundry;
@@ -1462,7 +1462,7 @@ struct Stage::Impl {
         if (e.shape == Shape::Sprite) {
             auto it = images.find(e.image);
             const auto* image=visuals.asset(e.image);
-            const std::string_view pixels=image ? std::string_view(image->data)
+            const std::string_view pixels=image ? image->payload()
                 : it==images.end() ? std::string_view{} : std::string_view(it->second.bytes);
             if (it == images.end() || pixels.empty()) {
                 c.outline(-49,-49,98,98,rgb(0xff6794),2);

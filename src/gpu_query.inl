@@ -144,7 +144,8 @@ class GpuMonitor {
     struct Nodes {
         // RunningTime uses the WDDM scheduler's 100 ns clock. Keep per-node
         // deltas; adding concurrent graphics/copy/video engines can exceed 100%.
-        struct Times {LONGLONG all{-1},app{-1};};
+        struct Times {LONGLONG all{-1},app{-1};ULONG switches{},client{};};
+        std::uint64_t lastQpc{};
         std::array<Times,64> prev{};
         Clock::time_point at{};
         LUID luid{};
@@ -175,6 +176,9 @@ class GpuMonitor {
             auto now=Clock::now();
             double ticks=std::chrono::duration<double>(now-at).count()*1e7;
             at=now;
+            LARGE_INTEGER stamp{};QueryPerformanceCounter(&stamp);
+            h.windowStart=lastQpc;lastQpc=h.windowEnd=std::uint64_t(stamp.QuadPart);
+            LONGLONG best=0;
             for(unsigned i=0;i<count;++i){
                 D3DKMT_QUERYSTATISTICS node{};
                 node.Type=D3DKMT_QUERYSTATISTICS_NODE;
@@ -186,11 +190,22 @@ class GpuMonitor {
                 D3DKMT_QUERYSTATISTICS app{};
                 app.Type=D3DKMT_QUERYSTATISTICS_PROCESS_NODE;
                 app.AdapterLuid=luid;app.QueryProcessNode.NodeId=i;app.hProcess=GetCurrentProcess();
-                if(query(&app)>=0)t.app=app.QueryResult.ProcessNodeInformation.RunningTime.QuadPart;
+                t.switches=n.GlobalInformation.ContextSwitch;
+                if(query(&app)>=0){
+                    t.app=app.QueryResult.ProcessNodeInformation.RunningTime.QuadPart;
+                    t.client=app.QueryResult.ProcessNodeInformation.ContextSwitch;
+                }
                 const float busy=percent(prev[i].all,t.all,ticks);
                 if(busy>h.busyPct){
                     h.busyPct=busy;
                     h.processBusyPct=percent(prev[i].app,t.app,ticks);
+                }
+                if(busy>=0&&prev[i].app>=0&&t.app>=prev[i].app&&t.app-prev[i].app>best){
+                    best=t.app-prev[i].app;
+                    h.appNode=int(i);h.nodeBusyPct=busy;
+                    h.nodeProcessPct=percent(prev[i].app,t.app,ticks);
+                    h.nodeSwitches=t.switches>=prev[i].switches?int(t.switches-prev[i].switches):-1;
+                    h.appSwitches=t.client>=prev[i].client?int(t.client-prev[i].client):-1;
                 }
                 prev[i]=t;
 #if defined(DXGKDDI_INTERFACE_VERSION_WDDM2_4) && DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_4

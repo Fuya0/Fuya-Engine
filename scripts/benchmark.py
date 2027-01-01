@@ -171,6 +171,119 @@ def split_wait(start, end, first, last):
     return before, end - start - before - after, after
 
 
+def measure_controls(row, totals, state):
+    # The native profile can coexist with older fixed-resolution archives.
+    edge, output = int(row['render_edge']), int(row['resolve_edge'])
+    if 'adaptive' not in totals:
+        return
+    adaptive = int(row['adaptive'])
+    require(adaptive in (0,1) and adaptive==int(totals['adaptive']), 'profile changed')
+    require(output==int(totals['resolve_edge']) and
+            ((edge in (800,832,864) and output==1248) if adaptive else edge==int(totals['render_edge'])),
+            'render dimensions changed outside policy')
+    require(int(row['direct_fields'])<=int(row['field_copies']) and
+            0<=int(row['direct_field_bytes'])<=int(row['direct_fields'])*65536, 'field routing')
+    shared = int(row['gpu_shared'])
+    busy = float(row['other_gpu_pct'])
+    require(shared in (0,1) and (busy==-1 or 0<=busy<=100) and (not shared or busy>=0),
+            'invalid GPU sample')
+    changes, undo = int(row['scale_changes']),int(row['scale_undo'])
+    require(changes==state.get('changes',0)+int(state.get('edge',edge)!=edge)
+            and state.get('undo',0)<=undo<=changes and (adaptive or not changes), 'quality transition')
+    state.update(edge=edge, minimum=min(edge,state.get('minimum',edge)), changes=changes, undo=undo,
+                 shared=state.get('shared',0)+shared)
+
+
+def measure_deadline(state, duration):
+    duration = number(duration)
+    if duration > 1000/60:
+        state['run'] += 1
+        state['runMs'] += duration
+        state['overBudgetMs'] += duration-1000/60
+        state['bursts'] += state['run']==2
+        state['maxRunMs'] = max(state['maxRunMs'],state['runMs'])
+        state['maxRun'] = max(state['maxRun'],state['run'])
+    else:
+        state['run'] = state['runMs'] = 0
+
+
+def join_nodes(peaks, samples, hz):
+    """Correlate the interval, not the last sample available at submission.
+
+    WDDM statistics are window averages. These are contextual observations,
+    not packet timings or attribution to a particular competing process.
+    """
+    points = sorted(peaks, key=lambda e:e['startQpc'])
+    prev = 0
+    count = covered = shared = 0
+    cursor = 0
+    for row in samples:
+        if 'health_end_qpc' not in row:
+            break
+        a,b = int(row['health_start_qpc']),int(row['health_end_qpc'])
+        node = int(row['app_node'])
+        if b<=prev or node<0 or not a or b<=a:
+            continue
+        require(prev<=a, 'overlapping WDDM samples')
+        prev = b
+        busy, app = float(row['node_busy_pct']),float(row['node_process_pct'])
+        require(0<=busy<=100 and 0<=app<=100, 'invalid node utilisation')
+        count += 1
+        covered += b-a
+        shared += (b-a) if busy>=90 and busy-app>=30 else 0
+        while cursor<len(points) and points[cursor]['endQpc']<=a:
+            cursor += 1
+        for item in points[cursor:]:
+            if item['startQpc']>=b:
+                break
+            span=min(b,item['endQpc'])-max(a,item['startQpc'])
+            if span<=0:
+                continue
+            item.setdefault('windows',[]).append(dict(start=a,end=b,node=node,overlapMs=span*1000/hz,
+                  busyPct=busy,processPct=app,contextSwitches=int(row['node_switches']),
+                  processSwitches=int(row['app_switches'])))
+    return dict(samples=count,seconds=covered/hz,sharedSeconds=shared/hz) if count else None
+
+
+def memory_windows(rows):
+    # Deciles use medians so a stream swap or one allocator page fault cannot
+    # determine either endpoint. Prefer one missing sample over a false zero.
+    steady,heap={},{}
+    errors=set()
+    for r in rows:
+        if 'heap_frame' not in r:
+            return None
+        if r['tag']!='lua':
+            continue
+        n=int(r['frame'])
+        require(n>0 and int(r['failures'])==0, 'invalid memory sample')
+        if not int(r['stream_pending']):
+            steady[n]=tuple(number(int(r[k])) for k in ('private_bytes','mapped_bytes',
+                             'owned_payload_bytes','decoded_bytes','trace_backlog_bytes'))
+        request=int(r['heap_frame'])
+        if not request or request in heap or request in errors:
+            continue
+        require(request<=n, 'future heap observation')
+        if int(r['heap_error']):
+            errors.add(request)
+            continue
+        if request in steady:
+            heap[request]=tuple(number(int(r[k])) for k in ('heap_allocated','heap_committed',
+                                'heap_reserved','heap_elapsed_us'))
+    def describe(d,keys):
+        if not d:
+            return None
+        result = dict(samples=len(d))
+        for k,x in zip(keys,zip(*d.values())):
+            m=len(x)//10
+            result[k]=dict(peak=max(x),median=median(x),
+                           delta=(median(x[-m:])-median(x[m:2*m])) if m else None)
+        return result
+    return dict(steady=describe(steady,['private','mapped','owned','decoded','backlog']),
+                heap=describe(heap,['allocated','committed','reserved','sampleUs']),
+                heapErrors=len(errors))
+
+
 def capture(path):
     """Join delayed results by submission serial with bounded look-ahead."""
     import heapq
@@ -180,7 +293,10 @@ def capture(path):
     fields = ('native_only native_hud_draws native_hud_items native_hud_bytes native_hud_labels '
               'copy_batches copy_regions copy_waits copy_bytes native_texture_uploads mip_draws '
               'gpu_segments native_mesh_uploads field_reuse field_copies bridge_targets bridge_flushes').split()
+    if 'adaptive' in totals:
+        fields.extend(['direct_fields','direct_field_bytes'])
     stats, sums, hot = Counter(), Counter(), Counter()
+    deadline, levels, controls = Counter(), Counter(), {}
     recent, peaks = {}, []
     hz = int(totals['qpc_freq'])
     require(hz > 0, 'QPC unavailable')
@@ -212,8 +328,11 @@ def capture(path):
             direct = int(f['native_draws']) and int(f['native_output'])
             bridge = int(f['bridge_targets']) or int(f['bridge_flushes']) or int(f['bridge_lists'])
             require(bool(int(f['native_only'])) == bool(direct and not bridge), 'inconsistent bridge counter')
+            measure_controls(f,totals,controls)
             if n==1:
                 continue
+            levels[f['render_edge']]+=1
+            measure_deadline(deadline,float(f['wall_ms']))
             stats['hud'] += int(f['native_hud_draws'])>0
             stats['split'] += int(f['gpu_segments'])>=2
             wall = float(f['wall_ms'])
@@ -239,7 +358,7 @@ def capture(path):
                 stats['lateWaits'] += 1
                 for k,v in zip(('beforeMs','overlapMs','afterMs'),values):
                     stats[k] += v
-            entry = dict(frame=n, source=src, wallMs=wall, waitMs=(b-a)*1000/hz,
+            entry = dict(frame=n, source=src, wallMs=wall, waitMs=(b-a)*1000/hz, startQpc=a, endQpc=b,
                          gpuMs=float(data['gpu_ms']), beforeMs=values[0], overlapMs=values[1],
                          afterMs=values[2], calibrationQpc=int(data['calibration_qpc']))
             heapq.heappush(peaks, (b-a, n, entry))
@@ -251,8 +370,83 @@ def capture(path):
                 ('active_native_only',hot['native_only']),('active_bridge_flushes',hot['bridge_flushes']),
                 ('gpu_valid',stats['valid']),('over50',stats['over50'])]:
         require(v==int(totals[k]), 'incorrect '+k)
-    return dict(schema='fuya.wait.1', frames=n, counters=sums, active=hot, stats=stats,
-                longest=[item for _,_,item in sorted(peaks, reverse=True)])
+    if controls:
+        for key,field in [('minimum','low_edge'),('changes','scale_changes'),('undo','scale_undo'),
+                          ('shared','shared_frames')]:
+            require(controls[key]==int(totals[field]), 'policy summary mismatch: '+field)
+    require(deadline['maxRun']==int(totals['longest_60']) and deadline['bursts']==int(totals['bursts_60']),
+            'deadline mismatch')
+    longest=[item for _,_,item in sorted(peaks, reverse=True)]
+    with (path/'gpu.csv').open(encoding='utf-8-sig') as query:
+        nodes=join_nodes(longest,csv.DictReader(query),hz)
+    memory = None
+    if (path/'memory.csv').exists():
+        with (path/'memory.csv').open(encoding='utf-8-sig') as file:
+            memory=memory_windows(csv.DictReader(file))
+    return dict(schema='fuya.wait.1', frames=n, counters=sums, active=hot, stats=stats, memory=memory,
+                deadline=deadline, levels=levels, controls=controls,
+                longest=longest, nodes=nodes)
+
+
+def trace_window(path, target, out):
+    """Write a small local Trace Event recording, with one common QPC epoch."""
+    require(target>0, 'provide a positive frame number')
+    sources = [path/name for name in ('frames.csv','gpu.csv','summary.csv')]
+    require(out.resolve() not in [s.resolve() for s in sources] and out.suffix=='.json',
+            'use a separate JSON trace file')
+    lo,hi=max(1,target-60),target+60
+    def window(file):
+        with file.open(encoding='utf-8-sig') as f:
+            for row in csv.DictReader(f):
+                n=int(row['frame'])
+                if lo<=n<=hi:
+                    yield row
+                if n>hi+32:
+                    break
+    events=[]
+    found=False
+    with sources[2].open(encoding='utf-8-sig') as f:
+        totals,=csv.DictReader(f)
+    hz=number(int(totals['qpc_freq']),True)
+    # Keep absolute time in integer ticks until the final conversion.
+    rows=list(window(sources[0]))
+    require(rows and len(rows)<=121,'invalid frame sequence')
+    first = int(rows[0]['qpc_begin'])
+    def us(dt):
+        return dt*1000000/hz
+    for tid,name in enumerate(['Frame','CPU stages','Admission','GPU clock','Node utilisation'],1):
+        events.append(dict(ph='M',pid=1,tid=tid,name='thread_name',args=dict(name=name)))
+    def span(tid,name,a,b,**args):
+        if a>0 and b>a:
+            events.append(dict(ph='X',cat='Fuya',pid=1,tid=tid,name=name,
+                               ts=us(a-first),dur=us(b-a),args=args))
+    for r in rows:
+        n=int(r['frame'])
+        found |= n==target
+        pts=[int(r['qpc_'+k]) for k in ('begin','input','assets','update','draw','record','present','end')]
+        require(pts==sorted(pts),'unordered frame markers')
+        span(1,'Frame '+str(n),pts[0],pts[-1],edge=int(r['render_edge']),ticks=int(r['ticks']),
+             drawCalls=int(r['draws']),triangles=int(r['triangles']),reload=int(r['reload']))
+        for a,b,label in zip(pts,pts[1:],('Trace / loop','Input','Streaming','Update','Begin','Record','Present')):
+            span(2,label,a,b,frame=n)
+        if int(r['fence_reason']):
+            span(3,'Wait for '+r['fence_source'],int(r['wait_start_qpc']),int(r['wait_end_qpc']),
+                 frame=n,source=int(r['fence_source']))
+    require(found,'target frame not in capture')
+    previous=0
+    for r in window(sources[1]):
+        if int(r['status'])!=2:
+            continue
+        span(4,'GPU '+r['frame'],int(r['gpu_start_qpc']),int(r['gpu_end_qpc']),
+             opaqueMs=float(r['solid_ms']),shadowMs=float(r['shadow_ms']),
+             foliageMs=float(r['foliage_ms']),postMs=float(r['post_ms']))
+        stamp=int(r.get('health_end_qpc',0))
+        if stamp>=first and stamp>previous and int(r['app_node'])>=0:
+            events.append(dict(ph='C',pid=1,tid=5,ts=us(stamp-first),name='Node '+r['app_node'],
+                               args=dict(process=float(r['node_process_pct']),node=float(r['node_busy_pct']))))
+            previous=stamp
+    out.parent.mkdir(parents=True,exist_ok=True)
+    out.write_text(json.dumps(dict(traceEvents=events),allow_nan=False),encoding='utf-8')
 
 
 def main():
@@ -260,6 +454,7 @@ def main():
     ap.add_argument('--out',type=Path,required=True)
     ap.add_argument('--cpu',type=Path)
     ap.add_argument('--frames',type=Path)
+    ap.add_argument('--around',type=int,help='Export a Perfetto-compatible JSON window around this frame')
     ap.add_argument('--repeat',type=int,choices=range(1,16),default=3)
     ap.add_argument('--gpu',type=Path,nargs='+')
     ap.add_argument('--recommend',type=Path)
@@ -271,6 +466,10 @@ def main():
     require(sum(map(bool,(a.cpu,a.frames,a.gpu,a.recommend)))==1 and (a.gpu or not (a.reference or a.strict60)),
             'select one benchmark')
     issues = []
+    if a.around is not None:
+        require(a.frames is not None, '--around requires --frames')
+        trace_window(a.frames,a.around,a.out)
+        return
     if a.recommend:
         require(a.out.resolve() not in (a.recommend.resolve(),a.inventory.resolve()), 'never replace inputs')
         result = recommend(json.loads(a.recommend.read_text(encoding='utf-8-sig')),

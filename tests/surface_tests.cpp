@@ -152,6 +152,62 @@ int main()try{
         check(!sample.health.sample&&sample.health.busyPct<0&&sample.health.clockMHz<0);
     }
     {
+        fuya::GpuCompetition g;
+        fuya::GpuHealth h;
+        h.sample=1;h.busyPct=99;h.processBusyPct=28;h.ageMs=50;
+        for(unsigned n=0;n<120;++n)g.update(h);
+        check(!g.shared&&g.samples==1);
+        ++h.sample;g.update(h);++h.sample;g.update(h);
+        check(g.shared&&g.foreignPct==71);
+        h.processBusyPct=92; ++h.sample; g.update(h);
+        check(g.shared);
+        for(unsigned n=0;n<4;++n){++h.sample;g.update(h);}
+        check(!g.shared);
+        h.ageMs=1501; ++h.sample;g.update(h);
+        check(!g.shared&&g.foreignPct<0);
+        h.ageMs=0;h.processBusyPct=-1;
+        for(unsigned n=0;n<40;++n){++h.sample;g.update(h);}
+        check(!g.shared&&g.foreignPct<0);
+        // A busy video processor must not drive the graphics policy.
+        h.windowEnd=1000;h.nodeBusyPct=25;h.nodeProcessPct=18;h.processBusyPct=0;
+        for(unsigned i=0;i<6;++i){++h.sample;g.update(h);}
+        check(!g.shared&&g.foreignPct==7);
+        check(fuya::RenderLoad::directField(true,false,false,65536));
+        check(!fuya::RenderLoad::directField(false,false,false,65536));
+        check(!fuya::RenderLoad::directField(true,true,true,128));
+        check(!fuya::RenderLoad::directField(true,true,false,65537));
+    }
+    {
+        fuya::ResolutionController g;
+        g.range(800,864);
+        fuya::GpuTiming sample;
+        sample.status=fuya::GpuStatus::Valid;sample.passes=1;
+        auto feed=[&](float ms){
+            sample.totalMs=ms;sample.spatialMs=ms*.96f;sample.opaqueMs=ms*.8f;
+            ++sample.frame;
+            return g.update(sample.frame+1,{&sample,1},ms,1440);
+        };
+        for(int i=0;i<180;++i)check(feed(10.f)==864);
+        feed(356.f);
+        for(int i=0;i<24;++i)check(feed(13.f)==864);
+        for(int i=0;i<64;++i)feed(22.f);
+        check(g.width==800&&g.changes==1);
+        for(int i=0;i<80;++i)feed(22.f);
+        check(g.width==864&&g.ineffective==1);
+        for(int i=0;i<100;++i)check(feed(22.f)==864);
+        g.range(800,864);
+        for(int i=0;i<32;++i)feed(20.f);
+        for(int i=0;i<80;++i)feed(16.f);
+        check(g.width==800&&g.ineffective==0);
+        for(int i=0;i<160;++i)feed(10.f);
+        check(g.width==864);
+        fuya::ViewRequest v{1440,810,1,4,800,false,true,true,true,true,true,true};
+        fuya::SpatialOptions o;
+        o.reconstructionBase=864;
+        auto plan=fuya::planView(v,o);
+        check(plan.width==800&&plan.outputWidth==1248&&plan.outputHeight==704);
+    }
+    {
         // The same plan drives the real renderer on Windows and portable CI.
         using Controller=fuya::ResolutionController;
         Controller g;

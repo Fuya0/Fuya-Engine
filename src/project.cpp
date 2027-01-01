@@ -437,7 +437,7 @@ std::string decodeMp3(View bytes, std::size_t limit) {
     return wav;
 }
 
-void checkPng(const std::string& data, Asset* prepared, std::size_t* remaining) {
+void checkPng(View data, Asset* prepared, std::size_t* remaining) {
     require(data.size() >= 45 && data.starts_with(View("\x89PNG\r\n\x1a\n", 8)) &&
             data.ends_with(View("\0\0\0\0IEND\xae\x42\x60\x82", 12)), "PNG 文件头或结束块无效");
     ComScope com;
@@ -520,20 +520,21 @@ std::size_t limitFor(Kind kind) { return kind == Kind::Lua ? MiB : maxClip; }
 
 void checkAsset(const Asset& a, Asset* prepared=nullptr, std::size_t* remaining=nullptr) {
     try {
-        require(a.data.size() <= limitFor(a.kind), "资源超过大小限制");
-        if (a.kind == Kind::Image) checkPng(a.data,prepared,remaining);
-        else if (a.kind == Kind::Audio) checkWav(a.data);
+        const View bytes=prepared?a.payload():View(a.data);
+        require(bytes.size() <= limitFor(a.kind), "资源超过大小限制");
+        if (a.kind == Kind::Image) checkPng(bytes,prepared,remaining);
+        else if (a.kind == Kind::Audio) checkWav(bytes);
         else if(a.kind==Kind::Mesh){
             std::vector<Vertex3D> vertices;std::string error;
             if(gltfName(a.name)){
                 GltfModel model;
-                if(!parseGltf(a.data,model,error))throw std::runtime_error(error);
+                if(!parseGltf(bytes,model,error))throw std::runtime_error(error);
                 if (prepared) prepared->parsedGltf=std::make_shared<GltfModel>(std::move(model));
             } else {
-                if(!parseObj(a.data,vertices,error))throw std::runtime_error(error);
+                if(!parseObj(bytes,vertices,error))throw std::runtime_error(error);
                 if (prepared) prepared->parsedObj=std::make_shared<std::vector<Vertex3D>>(std::move(vertices));
             }
-        }else checkText(a.data, MiB);
+        }else checkText(bytes, MiB);
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(a.name + " — " + error.what());
     }
@@ -1413,13 +1414,11 @@ void addResource(const fs::path& file, std::string& pack) {
 
 // The stream owns this copy. Neither the mutable editor document nor the
 // executable's immutable asset directory is changed by background preparation.
-void prepareStreamAsset(Asset& asset, std::size_t& remaining) {
+void prepareStreamAsset(Asset& asset, std::size_t& remaining,bool borrowMapped) {
     // Copies may have acquired edited data or a different mapping. Never
     // transfer the original EXE revision to such a view, even at equal size.
-    if(asset.mappedRevision&&(!asset.data.empty()||asset.mapped.data()!=asset.mappedRevision->data()||
-                              asset.mapped.size()!=asset.mappedRevision->size()))
-        asset.mappedRevision.reset();
-    if (!asset.mapped.empty()) {
+    if(!asset.originalMapping())asset.mappedRevision.reset();
+    if (!asset.mapped.empty()&&!(borrowMapped&&asset.mappedRevision)) {
         if(asset.data.empty())asset.data.assign(asset.mapped);
         asset.mapped={};
     }

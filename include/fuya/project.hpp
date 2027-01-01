@@ -37,6 +37,14 @@ struct Asset {
     // stays alive while SceneStream replaces decompressed objects. Its view
     // is never created from an editable buffer or a temporary file mapping.
     std::shared_ptr<const std::string_view> mappedRevision{};
+    // Editable bytes always win over any prior executable mapping.
+    std::string_view payload() const noexcept {
+        return data.empty()?mapped:std::string_view(data);
+    }
+    bool originalMapping() const noexcept {
+        return data.empty()&&!mapped.empty()&&mappedRevision&&
+               mapped.data()==mappedRevision->data()&&mapped.size()==mappedRevision->size();
+    }
 };
 enum class Rigid { Off, Static, Dynamic };
 enum class Surface { Flat, Alloy, Plasma, Reactor, Glass };

@@ -203,8 +203,46 @@ struct GpuHealth {
     float busyPct{-1},clockMHz{-1},temperatureC{-1},localUsedMiB{-1},localBudgetMiB{-1};
     float nonLocalUsedMiB{-1},nonLocalBudgetMiB{-1},ageMs{-1},processBusyPct{-1};
     unsigned sample{},vendor{},device{};
+    // Active application node, separate from the busiest node on the adapter.
+    std::uint64_t windowStart{},windowEnd{};
+    float nodeBusyPct{-1},nodeProcessPct{-1};
+    int appNode{-1},nodeSwitches{-1},appSwitches{-1};
 };
 // Timings measured on the submission thread, independent of delayed GPU timestamps.
+// The node counter and the process counter refer to the same WDDM node.
+// Count distinct samples (normally 4 Hz), never repeated render frames.
+// This estimates other work on that node; it cannot identify its owner.
+struct GpuCompetition {
+    unsigned samples{},last{},hot{},cool{};
+    float foreignPct{-1.f};
+    bool shared{};
+    void update(const GpuHealth& value){
+        auto h=value;
+        if(h.windowEnd){
+            // Do not infer interference from a busy video/copy engine on which
+            // the renderer ran no work during the sampled interval.
+            h.busyPct=h.nodeBusyPct;h.processBusyPct=h.nodeProcessPct;
+        }
+        if(!h.sample||!(h.ageMs>=0&&h.ageMs<=1000)||
+           !(h.busyPct>=0&&h.busyPct<=100&&h.processBusyPct>=0&&h.processBusyPct<=100)){
+            hot=cool=last=0;shared=false;foreignPct=-1;return;
+        }
+        if(h.sample==last)return;
+        if(last&&h.sample!=last+1){hot=cool=0;shared=false;}
+        last=h.sample;++samples;
+        foreignPct=(std::max)(0.f,h.busyPct-h.processBusyPct);
+        if(h.busyPct>=90.f&&foreignPct>=30.f){
+            cool=0;
+            if(hot<3)++hot;
+            if(hot>=3)shared=true;
+        }else if(h.busyPct<82.f||foreignPct<20.f){
+            hot=0;
+            if(cool<4)++cool;
+            if(cool>=4)shared=false;
+        }else hot=cool=0;
+    }
+};
+
 // Keep the central half at full resolution. A tile touching that region
 // is protected even if it straddles an edge or the viewport is very small.
 struct SkyRate {
@@ -237,6 +275,9 @@ struct FramePacing {
     // COPY submissions, regions and GPU queue waits. Segments count scene
     // DIRECT/COMPUTE submissions, excluding COPY, HUD and readback.
     unsigned copyBatches{},copyRegions{},copyWaits{},gpuSegments{},nativeMeshUploads{},fieldReuse{};
+    unsigned directFields{},directFieldBytes{};
+    bool sharedGpu{};
+    float externalGpuPct{-1.f};
     std::uint64_t copyBytes{},waitStartQpc{},waitEndQpc{};
     // Actual frame execution, independent of the selected device. A bridge
     // flush during cold asset creation is reported separately from hot frames.
@@ -338,6 +379,12 @@ struct GpuTiming {
 // Use only completed single-view samples. Queue waits or a slow simulation
 // alone do not justify trading pixel quality or moving work to another queue.
 struct RenderLoad {
+    GpuCompetition competition;
+    // A small dynamic image in an otherwise empty COPY batch would add
+    // an entire signal/wait pair right before its first graphics consumer.
+    static constexpr bool directField(bool unified,bool pressure,bool hasBatch,std::size_t bytes){
+        return (unified||pressure)&&!hasBatch&&bytes<=64u*1024u;
+    }
     bool saturated{},costlyVisibility{},heavyOpaque{};
     unsigned expensive{},visibility{},opaque{},missing{};
     std::uint64_t accepted{};
@@ -355,6 +402,7 @@ struct RenderLoad {
         }
         const auto& s=*sample;
         accepted=s.frame;missing=0;
+        competition.update(s.health);
         auto vote=[](unsigned& level,bool& active,bool high,bool low){
             if(high&&level<12)++level;
             else if(low&&level)--level;
@@ -398,6 +446,15 @@ struct ResolutionController {
     unsigned minimum{960},width{1056},changes{},pressure{};
     double predictedMs{-1};
 
+    // Optional bounded profile. The upper tier is also the original
+    // reconstruction reference, independent of the reduced pixel grid.
+    unsigned maximum{},ineffective{};
+    GpuCompetition competition{};
+    void range(unsigned low,unsigned high){
+        reset(low);
+        maximum=std::clamp(high,minimum,2048u);
+        width=maximum;
+    }
     void reset(unsigned floorEdge=960){
         *this=ResolutionController{};
         minimum=std::clamp(floorEdge,640u,2048u);
@@ -406,6 +463,7 @@ struct ResolutionController {
     void suspend(){
         pressure=Off;predictedMs=-1;count_=quiet_=misses_=0;
         last_=accepted_=holdUntil_=0;
+        probeWidth_=probeFrames_=0;competition={};
     }
     unsigned update(std::uint64_t serial,std::span<const GpuTiming> completed,
                     double frameMs,unsigned viewportEdge){
@@ -432,6 +490,7 @@ struct ResolutionController {
         }
         misses_=0;
         accepted_=recent->frame+1;
+        competition.update(recent->health);
         const double total=std::min(double(recent->totalMs),100.);
         // Draws in the internal view scale with its area. Present, simulation,
         // shadows and output-resolution reconstruction are not priced as pixels.
@@ -459,10 +518,23 @@ struct ResolutionController {
             const double ratio=double(std::min(next,viewportEdge))/edge;
             return predictedMs+scalable*(ratio*ratio-1.);
         };
-        const unsigned ceiling=std::max(1152u,minimum);
+        const unsigned ceiling=maximum?maximum:std::max(1152u,minimum);
         unsigned choice=width;
         const auto late=std::count_if(costs_.begin(),costs_.end(),[](double t){return t>target;});
         const bool cpuLate=frameMs>target*1.35&&predictedMs<target*.90;
+        // A busy shared GPU can stay late at every pixel count. Test a
+        // reduction against post-transition samples, then restore detail
+        // if the measured change is too small to justify losing pixels.
+        if(probeWidth_&&serial>=holdUntil_){
+            if(current<probeCost_*.965||current<=target){
+                probeWidth_=0;probeFrames_=0;
+            }else if(++probeFrames_>=48){
+                width=probeWidth_;probeWidth_=0;probeFrames_=0;
+                ++changes;++ineffective;
+                quiet_=count_=0;accepted_=serial+2;holdUntil_=serial+300;
+                pressure=NoPixelPressure;return width;
+            }else {pressure=AtFloor;return width;}
+        }
         if(serial<holdUntil_){quiet_=0;pressure=Balanced;return width;}
         if(scalable<predictedMs*.20||cpuLate){pressure=NoPixelPressure;quiet_=0;}
         else if(predictedMs>target*1.015&&late>=7){
@@ -481,7 +553,7 @@ struct ResolutionController {
         }else if(width<ceiling&&width<viewportEdge&&late==0&&
                  cost(std::min(ceiling,width+32))<target*.92){
             pressure=Headroom;
-            if(++quiet_>=48){
+            if(++quiet_>=(competition.shared?96u:48u)){
                 for(unsigned i=0;i<3&&choice<ceiling&&choice<viewportEdge;++i){
                     auto next=std::min(ceiling,choice+32);
                     if(cost(next)>=target*.92)break;
@@ -490,6 +562,9 @@ struct ResolutionController {
             }
         }else{pressure=Balanced;quiet_=0;}
         if(choice!=width){
+            if(maximum&&choice<width){
+                probeWidth_=width;probeCost_=current;probeFrames_=0;
+            }
             width=choice;++changes;quiet_=count_=0;
             // Do not let outstanding old-size timestamps or the first allocation
             // at the new size trigger a second transition.
@@ -498,6 +573,8 @@ struct ResolutionController {
         return width;
     }
 private:
+    unsigned probeWidth_{},probeFrames_{};
+    double probeCost_{};
     static constexpr unsigned window=10;
     std::array<double,window> costs_{},pixelCosts_{};
     unsigned count_{},quiet_{},misses_{},viewport_{};
@@ -514,6 +591,7 @@ struct SpatialOptions {
     Upscale upscale{};
     AO ao{};
     bool matchViewport{};
+    unsigned reconstructionBase{}; // optional fixed TAA output reference
     unsigned materialBudgetMiB{}; // 0 = 384 MiB. Applies on next spatial pass.
     bool operator==(const SpatialOptions&) const=default;
 };
@@ -567,7 +645,7 @@ inline RenderPlan planView(const ViewRequest& v,const SpatialOptions& opt={}){
     result.outputWidth=result.width=pixels(float(v.width)*scale);
     result.outputHeight=result.height=pixels(float(v.height)*scale);
     if(upscale){
-        const auto edge=std::max(result.width,result.height);
+        const auto edge=std::max({result.width,result.height,opt.reconstructionBase});
         const float cap=(direct?2048.f:std::min(1.42f*edge,1440.f))/longest;
         const float out=std::min(cap,v.scale);
         result.outputWidth=std::max(result.width,pixels(float(v.width)*out));

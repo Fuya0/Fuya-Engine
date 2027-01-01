@@ -10,6 +10,9 @@ namespace fuya::studio {
 struct StreamBudget {
     std::size_t prefetchBytes{32u * 1024 * 1024};
     std::size_t decodedBytes{64u * 1024 * 1024};
+    // Opt in when consumers use Asset::payload() and accept read-only bytes
+    // from the running executable. Other sources retain owning snapshots.
+    bool borrowMapped{};
 };
 
 // Compressed payloads and prepared RGBA are measured separately. These
@@ -39,6 +42,7 @@ struct StreamProfile {
     std::uint64_t generation{}; // changes on project replacement, reset and unload
     unsigned staleAssets{},regionFailures{},regionCancelled{};
     double waitMs{}; // foreground time joining or helping queued imports
+    std::size_t mappedBytes{}; // subset of residentBytes borrowed from the module
 };
 
 // A view owns only the visuals required by one scene. The next scene is

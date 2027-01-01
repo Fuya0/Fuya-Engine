@@ -56,6 +56,45 @@ class Benchmarks(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.recommend(matrix, inv)
 
+    def test_budget_and_controller(self):
+        from collections import Counter
+        state=Counter()
+        for t in (20,22,12,200,10,17,18,20):
+            bench.measure_deadline(state,t)
+        self.assertEqual((state['bursts'],state['maxRun'],state['maxRunMs']), (2,3,200))
+        totals=dict(render_edge=864,resolve_edge=1248,adaptive=1)
+        row=dict(**totals,field_copies=1,direct_fields=1,direct_field_bytes=4096,
+                 scale_changes=0,scale_undo=0,gpu_shared=0,other_gpu_pct=-1)
+        controls={}
+        bench.measure_controls(row,totals,controls)
+        for k,v in [('gpu_shared',1), ('direct_fields',2), ('resolve_edge',1152),
+                    ('render_edge',768), ('render_edge',800), ('adaptive',0), ('scale_undo',1)]:
+            with self.assertRaises(ValueError):
+                bench.measure_controls(dict(row,**{k:v}),totals,controls)
+        bench.measure_controls(dict(row,render_edge=800,scale_changes=1),totals,controls)
+        self.assertEqual(controls['minimum'],800)
+
+    def test_windows(self):
+        p = [dict(startQpc=175,endQpc=300),dict(startQpc=490,endQpc=600)]
+        sample = dict(health_start_qpc=100,health_end_qpc=200,app_node=2,node_busy_pct=95,
+                      node_process_pct=22,node_switches=20,app_switches=7)
+        second = dict(sample,health_start_qpc=200,health_end_qpc=320)
+        r=bench.join_nodes(p,[sample,sample,second],1000)
+        self.assertEqual((r['samples'],r['sharedSeconds']), (2,.22))
+        self.assertEqual([x['overlapMs'] for x in p[0]['windows']],[25,100])
+        self.assertNotIn('windows',p[1])
+        self.assertIsNone(bench.join_nodes([], [{}], 1000))
+
+    def test_memory_distinguishes_failed_samples_and_repeats(self):
+        row=dict(tag='lua',frame=1,failures=0,stream_pending=0,private_bytes=120,mapped_bytes=9,
+                 owned_payload_bytes=4,decoded_bytes=64,trace_backlog_bytes=0,heap_frame=0,
+                 heap_error=0,heap_allocated=12,heap_committed=64,heap_reserved=200,heap_elapsed_us=23)
+        result=bench.memory_windows([row,dict(row,frame=3,heap_frame=1),dict(row,frame=4,heap_frame=1),
+                                     dict(row,frame=5,heap_frame=3,heap_error=50,stream_pending=1)])
+        self.assertEqual((result['steady']['samples'],result['heap']['samples'],result['heapErrors']), (3,1,1))
+        self.assertIsNone(result['heap']['allocated']['delta'])
+        self.assertIsNone(bench.memory_windows([dict(frame=1)]))
+
     def test_coverage(self):
         for key, value in [('native', 4799), ('mean', float('nan')), ('p99', 0),
                            ('over50', -1), ('peak', 2), ('activeOnly', 4799),

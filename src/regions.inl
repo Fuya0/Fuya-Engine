@@ -18,6 +18,7 @@ struct Atlas {
     Frontier settings;
     std::map<Cell,Props> authored;
     std::map<std::string,Asset> files;
+    bool borrowMapped{};
     std::vector<V3> clearings;
     int edge{};
     bool paging{},relative{};
@@ -157,7 +158,7 @@ Region buildRegion(const Atlas& atlas,int x,int z,const Cells& previous,const Si
     for(const auto& name:next.needed)if(!have.contains(name)){
         if(stop.stop_requested())return {};
         auto asset=atlas.files.at(name);
-        prepareStreamAsset(asset,left);
+        prepareStreamAsset(asset,left,atlas.borrowMapped);
         next.imports.push_back(std::move(asset));
     }
     return next;
@@ -210,7 +211,8 @@ struct RegionStream {
         stop.request_stop();
         pending.reset(); // an executing worker retains its own strong snapshot
     }
-    RegionStream(const Project& p,const Space& s,const Names& base):atlas(std::make_shared<Atlas>(s)){
+    RegionStream(const Project& p,const Space& s,const Names& base,bool borrowMapped):atlas(std::make_shared<Atlas>(s)){
+        atlas->borrowMapped=borrowMapped;
         for(auto& [key,items]:atlas->authored)for(auto& o:items)
             for(auto* name:{&o.mesh,&o.body.source,&o.albedoMap,&o.normalMap,&o.metalRoughMap,&o.aoMap,&o.emissiveMap})
                 if(!name->empty()&&!base.contains(*name)&&!atlas->files.contains(*name))
@@ -232,9 +234,10 @@ struct RegionStream {
         stats.cellImports+=unsigned(result.imports.size());
         for(auto& a:result.imports)batch.emplace_back(std::move(a));
         result.imports.clear();
-        stats.residentCount=unsigned(batch.size());stats.decodedBytes=stats.residentBytes=0;
+        stats.residentCount=unsigned(batch.size());stats.decodedBytes=stats.residentBytes=stats.mappedBytes=0;
         for(auto& a:batch){
             stats.residentBytes+=sizeOf(a);
+            stats.mappedBytes+=a.mapped.size();
             if(a.decoded)stats.decodedBytes+=a.decoded->rgba.size();
         }
         stats.built+=result.added;stats.retired+=result.removed;
