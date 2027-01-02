@@ -44,6 +44,30 @@ class Benchmarks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 s.add(dict(row,**{k:v}))
 
+    def test_tick_backlog_is_bounded_and_counts_frames(self):
+        s=bench.FrameWork()
+        row=dict(physics_ms=1,ticks=1,record_ms=1,wall_ms=10,present_ms=.5,fence_ms=6)
+        s.add(row)
+        s.add(dict(row,pending_tick=2))
+        s.add(dict(row,pending_tick=1))
+        total=dict(frames=3,bursts_60=0,pending_tick=1,pending_frames=2)
+        self.assertEqual(s.finish(total)['pendingFrames'],2)
+        for pending,ticks in [(3,1),(-1,1),(2,0)]:
+            with self.assertRaises(ValueError):
+                s.add(dict(row,pending_tick=pending,ticks=ticks))
+        with self.assertRaises(ValueError):
+            s.finish(dict(total,pending_frames=3))
+
+    def test_pacing_is_part_of_input_time(self):
+        s=bench.FrameWork()
+        row=dict(physics_ms=1,ticks=1,record_ms=1,wall_ms=10,present_ms=.5,fence_ms=5,input_ms=2)
+        s.add(row)
+        s.add(dict(row,pace_ms=1.5))
+        total=dict(frames=2,bursts_60=0)
+        with self.assertRaises(ValueError):
+            s.add(dict(row,pace_ms=2.1))
+        self.assertEqual(s.finish(total)['paceMs'],1.5)
+
     def test_wait_interval_join(self):
         # Wait [100,160] overlaps only the middle 30 ticks of GPU [120,150].
         self.assertEqual(bench.split_wait(100,160,120,150), (20,30,10))

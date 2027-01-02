@@ -719,11 +719,13 @@ public:
         return advanceBudgeted(elapsedSeconds,update,[](int){return false;});
     }
 
-    // Only the last tick may be moved to the next frame. Preserve the same
-    // per-delta drop cap, and never grow a queue on consecutive slow frames.
-    // The callback is evaluated after at least one actual simulation step.
+    // One always repays a previous deferral before deferring again.
+    // Two permits consecutive deferrals, with at most two admitted ticks
+    // outstanding. Never defer the first step or change the elapsed-time cap.
+    enum class Carry { One, Two };
     template<class Update,class Defer>
-    int advanceBudgeted(double elapsedSeconds, Update&& update, Defer&& defer) {
+    int advanceBudgeted(double elapsedSeconds, Update&& update, Defer&& defer,
+                        Carry carry = Carry::One) {
         if (!(elapsedSeconds > 0) || !std::isfinite(elapsedSeconds)) return 0;
 
         // Work in ticks so that interpolation and the catch-up budget are independent.
@@ -746,15 +748,19 @@ public:
             whole = maxSteps_;
         }
 
-        int count = static_cast<int>(whole);
-        const bool paying = pending_;
-        if(paying && count < maxSteps_){
-            ++count;
-            pending_ = false;
-        }
+        // Ticks are interchangeable until update consumes them in order.
+        // Charge only new time against the drop cap. At saturation reserve
+        // space in the backlog for any work that won't fit in this frame.
+        const int incoming = static_cast<int>(whole);
+        const int backlog = pending_;
+        const int extra = (std::min)(backlog, maxSteps_ - incoming);
+        const int count = incoming + extra;
+        pending_ -= extra;
+        const int capacity = carry == Carry::Two ? 2 : (backlog ? 0 : 1);
         for (int i = 0; i < count; ++i) {
-            if(!paying && i>0 && i==count-1 && defer(i)){
-                pending_ = true;
+            const int left = count - i;
+            if (i > 0 && left <= capacity - pending_ && defer(i)) {
+                pending_ += left;
                 return i;
             }
             update(static_cast<float>(1 / hz_));
@@ -766,15 +772,15 @@ public:
         return (std::min)(static_cast<float>(remainder_), std::nextafter(1.0f, 0.0f));
     }
     double dropped() const { return dropped_; }
-    int pending() const { return pending_ ? 1 : 0; }
-    void reset() { remainder_ = dropped_ = 0; pending_ = false; }
+    int pending() const { return pending_; }
+    void reset() { remainder_ = dropped_ = 0; pending_ = 0; }
 
 private:
     double hz_;
     int maxSteps_;
     double remainder_ = 0;
     double dropped_ = 0;
-    bool pending_ = false;
+    int pending_ = 0;
 };
 
 // State belongs to the instance, never to its serialized definition. The

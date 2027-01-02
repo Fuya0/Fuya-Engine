@@ -77,6 +77,24 @@ int main()try{
             // native asset upload. Recurring scene streams remain asynchronous.
             constexpr std::uint64_t large=8u*1024*1024;
             frame.copyBytes=large;
+            constexpr std::uint64_t mib=1024*1024;
+            check(!frame.warmBytes(0,0));
+            check(!frame.warmBytes(100*mib,101*mib));
+            check(!frame.warmBytes(200*mib,73*mib));
+            check(frame.warmBytes(300*mib,172*mib)==16*mib);
+            check(frame.warmBytes(4096*mib,0)==32*mib);
+            --frame.copyBytes;check(!frame.warmBytes(4096*mib,0));++frame.copyBytes;
+            frame.limit=frame.depth=2;
+            frame.fenceMs=7;
+            check(frame.beforeInputMs(0,2,0)==2.5);
+            frame.fenceMs=3;
+            check(frame.beforeInputMs(2,2,0)==2);
+            check(frame.beforeInputMs(2,4,0)==0);
+            check(frame.beforeInputMs(2,2,1)==0);
+            frame.sharedGpu=true;check(frame.beforeInputMs(2,2,0)==0);
+            frame.sharedGpu=false;frame.depth=1;check(frame.beforeInputMs(2,2,0)==0);
+            frame.depth=2;frame.fenceMs=12;check(frame.beforeInputMs(2,2,0)==0);
+            frame.fenceMs=2;check(frame.beforeInputMs(2,2,0)==0);
             frame.copyBatches=1;
             check(!frame.needsStartup(false));
             frame.nativeTextureUploads=1;
@@ -378,8 +396,23 @@ int main()try{
         std::vector<unsigned> compact;
         gatherIndices(source,runs,compact);
         check(compact==std::vector<unsigned>({0,2,1,1,2,3,9,8,7}));
+        std::array<unsigned,11> upload{};
+        unsigned reservations=0;
+        auto reserve=[&](unsigned bytes){
+            check(bytes==compact.size()*sizeof(unsigned));
+            ++reservations;
+            return reinterpret_cast<unsigned char*>(upload.data()+1);
+        };
+        check(streamIndices(source,runs,reserve)==compact.size());
+        check(std::equal(compact.begin(),compact.end(),upload.begin()+1));
+        check(reservations==1&&!upload.front()&&!upload.back());
+        check(!streamIndices(source,{},reserve)&&reservations==1);
         bool bad=false;
-        try{runs.push_back({11,3});gatherIndices(source,runs,compact);}
+        try{runs.push_back({11,3});streamIndices(source,runs,reserve);}
+        catch(const std::out_of_range&){bad=true;}
+        check(bad&&reservations==1);
+        bad=false;
+        try{gatherIndices(source,runs,compact);}
         catch(const std::out_of_range&){bad=true;}
         check(bad);
     }

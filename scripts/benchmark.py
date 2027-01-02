@@ -291,6 +291,7 @@ class FrameWork:
         self.first = self.ten = self.startup_wait = self.submit = self.max_submit = 0.
         self.record5 = self.physics4 = self.pending_frames = self.calls = self.pending = 0
         self.previous = None
+        self.pace = 0.
         self.run = 0
 
     def add(self, row):
@@ -298,14 +299,17 @@ class FrameWork:
             number(float(row[k])) for k in ('wall_ms','present_ms','record_ms','physics_ms','fence_ms'))
         startup = number(float(row.get('startup_wait_ms',0)))
         submit = number(float(row.get('queue_submit_ms',0)))
+        pace = number(float(row.get('pace_ms',0)))
+        require(pace <= number(float(row.get('input_ms',0)))+.00001, 'pacing outside input')
         pending = int(row.get('pending_tick',0))
         scopes = int(row.get('bridge_scopes',0))
         require(startup <= present+.00001 and (not self.n or not startup), 'bad startup wait')
         require(submit <= record+.00001, 'queue submission is nested in recording')
         require(scopes >= 0 and not (scopes and int(row['native_only'])), 'native frame touched D3D11 state')
-        require(pending in (0,1) and (not pending or int(row['ticks'])>0), 'unbounded tick backlog')
+        require(pending in (0,1,2) and (not pending or int(row['ticks'])>0), 'unbounded tick backlog')
+        self.pace += pace
         self.pending = pending
-        self.pending_frames += pending
+        self.pending_frames += int(pending > 0)
         self.submit += submit
         self.calls += number(int(row.get('scene_submits',0)))
         self.n += 1
@@ -341,7 +345,7 @@ class FrameWork:
                 require(value==int(totals[key]), 'summary mismatch: '+key)
         return dict(chains=self.chains,recordThenPhysics=self.record_physics,drawAfterWait=self.after_wait,
                     record5=self.record5,physics4=self.physics4,pendingFrames=self.pending_frames,
-                    pending=self.pending,sceneSubmits=self.calls if 'scene_submits' in totals else None,
+                    pending=self.pending,paceMs=self.pace,sceneSubmits=self.calls if 'scene_submits' in totals else None,
                     maxSubmitMs=self.max_submit if 'scene_submits' in totals else None,
                     startup=dict(firstMs=self.first,firstTenMs=self.ten,
                                  waitMs=self.startup_wait if 'startup_wait_ms' in totals else None))

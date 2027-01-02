@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <cstdint>
 #include <memory>
@@ -150,6 +151,28 @@ inline void gatherIndices(std::span<const unsigned> indices,std::span<const Inde
         output.insert(output.end(),part.begin(),part.end());
     }
 }
+// Validate every range before reserving mapped memory. The destination
+// may be write-combined, so copy sequentially and never read it back.
+template<class Reserve>
+inline unsigned streamIndices(std::span<const unsigned> indices,std::span<const IndexRun> runs,
+                              Reserve&& reserve){
+    unsigned total=0;
+    for(auto [offset,count]:runs){
+        if(offset>indices.size()||count>indices.size()-offset)
+            throw std::out_of_range("Invalid index span");
+        if(count>(std::numeric_limits<unsigned>::max)()/sizeof(unsigned)-total)
+            throw std::length_error("Index buffer too large");
+        total+=count;
+    }
+    if(!total)return 0;
+    auto* dest=reserve(unsigned(total*sizeof(unsigned)));
+    for(auto [offset,count]:runs)if(count){
+        const auto bytes=count*sizeof(unsigned);
+        std::memcpy(dest,indices.data()+offset,bytes);
+        dest+=bytes;
+    }
+    return total;
+}
 struct RenderWork {
     unsigned candidates{},rejected{},groups{},jobs{};
     unsigned mergedDraws{},mergedShadows{},bindsSkipped{};
@@ -274,7 +297,7 @@ struct FramePacing {
     unsigned nativeHudDraws{},nativeHudItems{},nativeHudBytes{},nativeHudLabels{};
     unsigned nativeTextureUploads{},mipDraws{};
     // COPY submissions, regions and GPU queue waits. Segments count scene
-    // DIRECT/COMPUTE submissions, excluding COPY, HUD and readback.
+    // DIRECT/COMPUTE lists, excluding COPY, HUD and readback.
     unsigned copyBatches{},copyRegions{},copyWaits{},gpuSegments{},nativeMeshUploads{},fieldReuse{};
     unsigned directFields{},directFieldBytes{};
     double queueSubmitMs{}; // scene submission calls inside CPU recording
@@ -287,11 +310,27 @@ struct FramePacing {
     bool nativeOnly()const{
         return nativeDraws && nativePresent && !bridgeTargets && !bridgeFlushes && !bridgeLists && !bridgeScopes;
     }
+    // Shift a fraction of a predictable admission wait ahead of input.
+    // Always retain the real fence check. Limit the estimate to 15% of
+    // a 60 Hz frame, and back off on overload, drain or low-latency mode.
+    double beforeInputMs(double previous,double renderMs,int pending)const{
+        if(limit<2||depth<limit||sharedGpu||!nativeOnly()||pending||
+           !(renderMs<4.&&fenceMs>2.&&fenceMs<12.))return 0;
+        const auto part=(previous+fenceMs)*.40;
+        return part>1.?(std::min)(2.5,part):0.;
+    }
+    static constexpr std::uint64_t bulkBytes=8u*1024u*1024u;
+    // Only piggyback on a large transfer. Leave headroom for render
+    // targets, alignment, transient staging on UMA and other processes.
+    std::uint64_t warmBytes(std::uint64_t budget,std::uint64_t used)const{
+        constexpr std::uint64_t mib=1024u*1024u;
+        if(copyBytes<bulkBytes||used>=budget||budget-used<128*mib)return 0;
+        return (std::min)(32*mib,(budget-used)/8);
+    }
     bool needsStartup(bool presented)const{
         // Ignore small field updates and later streaming batches. Readiness
         // covers only the first scene's bulk geometry and texture transfers.
-        constexpr std::uint64_t bulk=8u*1024u*1024u;
-        return !presented&&nativeOnly()&&copyBatches&&copyBytes>=bulk&&
+        return !presented&&nativeOnly()&&copyBatches&&copyBytes>=bulkBytes&&
                (nativeMeshUploads||nativeTextureUploads);
     }
     // An exact positive axis-aligned mapping is required. Leave letterbox,

@@ -515,6 +515,33 @@ void testClock() {
                        (elastic.dropped()-loss)*100)&&elastic.pending()<=1&&steps-atStart<=3,"tick conservation");
         }
     }
+    // A slow render followed by a slow simulation step should not force
+    // three updates into the next frame. Keep exactly two accepted ticks.
+    {
+        FixedClock budget(100,4);
+        constexpr auto pair=FixedClock::Carry::Two;
+        unsigned steps=0;
+        auto run=[&](float dt){check(near(dt,.01),"fixed step duration");++steps;};
+        auto slow=[](int done){check(done>0,"must advance before deferral");return true;};
+        check(budget.advanceBudgeted(.035,run,slow,pair)==1&&budget.pending()==2&&
+              near(budget.alpha(),.5),"carry two ticks after slow frame");
+        check(budget.advanceBudgeted(.010,run,slow,pair)==1&&budget.pending()==2,
+              "advance oldest tick under sustained load");
+        check(budget.advanceBudgeted(.060,run,slow,pair)==4&&budget.pending()==2&&
+              near(budget.dropped(),.02),"saturation never evicts a pending tick");
+        check(budget.advance(.001,run)==2&&budget.pending()==0&&steps==8&&
+              near(budget.alpha(),.6),"drain debt on a fractional frame");
+        for(unsigned i=0;i<4096;++i){
+            const auto elapsed=(i*23%67+1)/1000.;
+            const double expected=budget.pending()+budget.alpha()+100*elapsed;
+            const auto loss=budget.dropped();
+            int n=budget.advanceBudgeted(elapsed,run,slow,pair);
+            check(near(expected,n+budget.pending()+budget.alpha()+100*(budget.dropped()-loss))&&
+                  n<=4&&budget.pending()<=2&&(!budget.pending()||n>0),"two-tick conservation");
+        }
+        budget.reset();
+        check(!budget.pending()&&!budget.dropped()&&!budget.alpha(),"clear two-tick backlog");
+    }
     FixedClock clock(100, 3);
     int calls = 0;
     const auto count = [&](float) { ++calls; };

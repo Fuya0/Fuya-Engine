@@ -136,6 +136,13 @@ struct DxBridge {
         ID3D12CommandList* packet[]{list};
         (async?asyncQueue.Get():queue.Get())->ExecuteCommandLists(1,packet);
     }
+    // Count DIRECT batches where submitted, including the independent
+    // graphics pass between compute signal and wait. Exclude HUD and COPY.
+    void submitScene(UINT count,ID3D12CommandList* const* lists){
+        queue->ExecuteCommandLists(count,lists);
+        ++pacing.sceneSubmits;
+    }
+    void submitScene(ID3D12CommandList* list){submitScene(1,&list);}
     // Only the consuming graphics work waits on the async queue. The two
     // monotonic fences have single producers, even after resizes and reloads.
     void dispatch(ID3D12GraphicsCommandList* computeList,ID3D12GraphicsCommandList* independent){
@@ -144,12 +151,13 @@ struct DxBridge {
         ++asyncSerial;
         submit(computeList,true);
         check(asyncQueue->Signal(asyncFence.Get(),asyncSerial),"Publish compute");
-        submit(independent);
+        submitScene(independent);
         check(queue->Wait(asyncFence.Get(),asyncSerial),"Consume compute");
         ++pacing.asyncDispatches;
     }
 
     ComPtr<ID3D12Device> device;
+    ComPtr<IDXGIAdapter3> memoryAdapter;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Fence> fence;
     ComPtr<IDXGISwapChain3> chain;
@@ -204,6 +212,8 @@ struct DxBridge {
                      caps.RaytracingTier>=D3D12_RAYTRACING_TIER_1_0;
             if(!device||ray){
                 device=candidate;
+                memoryAdapter.Reset();
+                adapter.As(&memoryAdapter); // optional, only queried during startup
                 dedicatedMiB=static_cast<int>(desc.DedicatedVideoMemory>>20);
                 adapterIndex=i;adapterVendor=desc.VendorId;adapterDevice=desc.DeviceId;
             }

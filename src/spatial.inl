@@ -3410,6 +3410,35 @@ class Renderer {
         if(camera.splits.w>0)camera.shadowVP=camera.atlasVP[0];
         r.camera=r.constant(camera);
         r.materialSources(list_.images,transfers);
+        // Coalesce already decoded geometry with the first bulk transfer.
+        // Warm full-detail meshes before optional LODs. No asset reads,
+        // editor imports, new queue dependencies or mid-play warmup.
+        if(slot.frame==1&&dx.directOutput&&dx.memoryAdapter&&transfers.list&&
+           dx.pacing.copyBytes>=FramePacing::bulkBytes){
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+            if(SUCCEEDED(dx.memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&local))){
+                auto remaining=dx.pacing.warmBytes(local.Budget,local.CurrentUsage);
+                unsigned slots=64;
+                auto warm=[&](Mesh& mesh){
+                    auto& shape=mesh.native;
+                    if(!remaining||!slots||!shape||shape->resource||shape->source.empty()||
+                       mesh.geometry.storage!=shape)return;
+                    const auto bytes=shape->source.size();
+                    if(bytes>remaining)return;
+                    try{
+                        prepare(&mesh);
+                        remaining-=bytes;
+                        --slots;
+                    }catch(const GraphicsError& failure){
+                        if(failure.code!=E_OUTOFMEMORY)throw;
+                        remaining=0;
+                    }
+                };
+                for(auto& [_,model]:list_.models)if(model.used)warm(model.mesh);
+                for(auto& [_,model]:list_.models)if(model.used)
+                    for(auto& proxy:model.levels)warm(proxy.mesh);
+            }
+        }
         auto surface=[](const Section& sec){
             auto value=sec.surface;
             if(sec.maps[2]&&sec.maps[2]==sec.maps[3])value.flags|=32u;
@@ -3539,10 +3568,12 @@ class Renderer {
                     for(auto& block:list_.blocks)if(frustum.sees(block.bounds))
                         appendIndexRun(spans,block.choose(camera.eyeTime,space.frontier.enabled&&!shadow));
                     if(spans.empty())return;
-                    gatherIndices(list_.retainedIndices,spans,compactIndices_);
-                    count=UINT(compactIndices_.size());
-                    const UINT indexBytes=count*4;
-                    D3D12_INDEX_BUFFER_VIEW indices{upload+slot.write(compactIndices_.data(),indexBytes),indexBytes,DXGI_FORMAT_R32_UINT};
+                    UINT start=0;
+                    count=streamIndices(list_.retainedIndices,spans,[&](UINT bytes){
+                        start=slot.reserveUpload(bytes,256);
+                        return slot.cpu+start;
+                    });
+                    D3D12_INDEX_BUFFER_VIEW indices{upload+start,count*4,DXGI_FORMAT_R32_UINT};
                     r.cmd->IASetIndexBuffer(&indices);r.cmd->DrawIndexedInstanced(count,1,0,0,first);
                     r.merged+=UINT(spans.size()-1);
                     if(shadow)r.mergedShadow+=UINT(spans.size()-1);
@@ -3746,13 +3777,13 @@ class Renderer {
         // pipeline them instead of forcing one hard boundary per pass.
         ID3D12CommandList* lists[]{shadows,head,foliage,r.cmd};
         const bool overlap=transfers.list&&transfers.staged.empty()&&transfers.images.empty();
-        if(overlap)dx.submit(shadows);
+        if(overlap)dx.submitScene(shadows);
         transfers.join();
         const UINT first=overlap?1u:0u;
-        dx.queue->ExecuteCommandLists((asynchronous?2u:4u)-first,lists+first);
+        dx.submitScene((asynchronous?2u:4u)-first,lists+first);
         if(asynchronous){
             dx.dispatch(compute,skyList);
-            dx.queue->ExecuteCommandLists(2,lists+2);
+            dx.submitScene(2,lists+2);
         }
         if(r.lease.submitted){
             check(dx.queue->Signal(dx.fence.Get(),++dx.sequence),"Return graphics resources");
@@ -3761,8 +3792,6 @@ class Renderer {
         }
         dx.pacing.queueSubmitMs+=std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-submitStart).count();
-        // Direct queue calls for this view; COPY and compute are separate.
-        dx.pacing.sceneSubmits+=1u+unsigned(overlap)+unsigned(asynchronous);
         transfers.publishFields();
         if(dx.directOutput)dx.pacing.nativePresent=1;
         else{
