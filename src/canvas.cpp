@@ -494,15 +494,21 @@ struct Surface {
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.BufferCount = 2;
+        desc.BufferCount = dx?dx->chooseBuffers(adapter.Get(),window,w,h):2;
         desc.Scaling = DXGI_SCALING_STRETCH;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         desc.Flags = flags;
         IUnknown* producer=device.Get();
         if(dx)producer=dx->queue.Get();
-        check(factory->CreateSwapChainForHwnd(producer, window, &desc, nullptr, nullptr, &chain),
-              "DXGI CreateSwapChainForHwnd");
+        auto result=factory->CreateSwapChainForHwnd(producer,window,&desc,nullptr,nullptr,&chain);
+        if(FAILED(result)&&desc.BufferCount==3&&!deviceLost(result)){
+            chain.Reset();
+            desc.BufferCount=2;
+            result=factory->CreateSwapChainForHwnd(producer,window,&desc,nullptr,nullptr,&chain);
+        }
+        check(result,"DXGI CreateSwapChainForHwnd");
+        if(dx)dx->backCount=desc.BufferCount;
         check(factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER), "DXGI MakeWindowAssociation");
         bind(w, h);
     }
@@ -867,6 +873,11 @@ unsigned Canvas::texturedDraws() const {return impl_->surface?impl_->surface->sp
 unsigned Canvas::activeLights() const {return impl_->surface?impl_->surface->spatial.lightCount:0;}
 
 bool Canvas::d3d12() const {return impl_->surface&&impl_->surface->dx;}
+double Canvas::paceInput(double renderMs,int pending,double& requestedMs){
+    requestedMs=0;
+    if(impl_->drawing||!d3d12())return 0;
+    return impl_->surface->dx->paceInput(renderMs,pending,requestedMs);
+}
 FramePacing Canvas::framePacing() const {
     return d3d12()?impl_->surface->dx->pacing:FramePacing{};
 }

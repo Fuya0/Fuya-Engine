@@ -32,9 +32,9 @@ using View = std::string_view;
 constexpr std::size_t MiB = 1024U * 1024;
 constexpr std::size_t maxDocument = 8 * MiB, maxClip = 32 * MiB, maxAssets = 512 * MiB;
 constexpr std::size_t maxPack = maxDocument + maxAssets + 4 * 4096 + 16;
-constexpr unsigned maxEntities = 4096, maxFiles = 4096, version = 20;
+constexpr unsigned maxEntities = Project::entitiesPerScene, maxFiles = 4096, version = 20;
 constexpr unsigned maxBehaviors = 16, maxBehaviorParams = 32, maxParamKey = 40, maxFunctions = 16;
-constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = 16384, maxKeys = 64;
+constexpr unsigned maxScenes = 64, maxPrefabs = 512, maxTotal = Project::entitiesPerProject, maxKeys = 64;
 constexpr wchar_t resourceName[] = L"FUYA_GAME";
 
 void require(bool valid, const std::string& why) {

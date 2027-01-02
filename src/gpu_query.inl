@@ -5,7 +5,8 @@ class NativeStamps {
     static constexpr UINT count=12, marks=8;
     static constexpr UINT stride=marks+1;
     using Ticks=std::array<UINT64,stride>;
-    struct Slot {std::uint64_t serial{};UINT next{};};
+    // A delayed readback must keep the calibration used at submission.
+    struct Slot {std::uint64_t serial{};UINT next{};GpuClockSample calibration{};};
     std::array<Slot,count> slots_{};
     UINT active_=count,cursor_{};
     UINT64 frequency_{};
@@ -54,7 +55,7 @@ public:
             UINT slot=(cursor_+i)%count;
             if(slots_[slot].serial)continue;
             calibrate();
-            slots_[slot]={serial,0};active_=slot;cursor_=(slot+1)%count;
+            slots_[slot]={serial,0,correlation_};active_=slot;cursor_=(slot+1)%count;
             return true;
         }
         return false;
@@ -104,11 +105,12 @@ public:
             if(details){
                 // Match the actual query markers, not the time the host
                 // observed their fence. No wait is introduced for telemetry.
-                const auto start=correlation_.toQpc(t.front()),end=correlation_.toQpc(t[n-1]);
+                const auto& sample=slot.calibration;
+                const auto start=sample.toQpc(t.front()),end=sample.toQpc(t[n-1]);
                 if(start&&end>=start){
                     details->gpuStartQpc=start;
                     details->gpuEndQpc=end;
-                    details->calibratedQpc=correlation_.cpu;
+                    details->calibratedQpc=sample.cpu;
                 }
             }
             if(full)*full=float(double(t.back()-t.front())*1000./double(frequency_));

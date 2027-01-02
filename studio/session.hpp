@@ -96,6 +96,7 @@ public:
     bool jumpHistory(int steps); // negative for undo, positive for redo
     void markRecovered();
     void undo(bool redo=false);
+    bool canAddEntities(std::size_t count=1,bool newScene=false);
     void create(Shape shape);
     void duplicate();
     void remove();

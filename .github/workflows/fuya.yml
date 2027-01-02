@@ -38,6 +38,7 @@ jobs:
           python3 -B scripts/gpu_load.py --selftest
           python3 -B scripts/benchmark.py --cpu .codex/linux/fuya_tests --out .codex/linux/measurements.json
           .codex/linux/fuya_tests --benchmark > .codex/linux/hardware.csv
+          python3 -B scripts/benchmark.py --suite .codex/linux --out .codex/linux/suite.json
           cat .codex/linux/hardware.csv
           awk -F, 'NR>1 {if ($7!=65536 || $8!=120 || $9!=149455 || $10<=0 || $12<$10) exit 1} END {if(NR!=4)exit 1}' .codex/linux/hardware.csv
           lscpu | grep -E 'Architecture|Model name|CPU.s.:' > .codex/linux/cpu.txt
@@ -51,6 +52,14 @@ jobs:
             .codex/linux/cpu.txt
             .codex/linux/measurements.json
             .codex/linux/.codex/qa/modules/*.csv
+          include-hidden-files: true
+          retention-days: 14
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: suite-${{ matrix.runner }}
+          path: .codex/linux/suite.json
+          if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
 
@@ -91,6 +100,16 @@ jobs:
           $rows = @(Import-Csv .codex/build-headless/hardware.csv)
           if ($rows.Count -ne 3 -or ($rows | Where-Object { $_.visible -ne 149455 -or [double]$_.median_ms -le 0 })) { throw 'Missing hardware data' }
           (Get-CimInstance Win32_Processor).Name | Set-Content .codex/build-headless/cpu.txt
+          python -B scripts/benchmark.py --suite .codex/build-headless/Release --out .codex/build-headless/suite.json
+          if ($LASTEXITCODE) { throw 'Portable CPU suite failed' }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: matrix.profile == 'headless'
+        with:
+          name: suite-windows-2022
+          path: .codex/build-headless/suite.json
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
       - name: Build both hosts and run noninteractive editor regressions
         if: matrix.profile == 'desktop'
         run: |
@@ -123,8 +142,31 @@ jobs:
             .codex/phase37/memory/*/asan.xml
             .codex/phase37/memory/*/results.json
 
-  sustained:
+  cpu-matrix:
     needs: [portable, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: suite-*
+          path: .codex/cpu-matrix
+      - name: Validate three CPU targets and publish per-target timings
+        run: |
+          python3 -B scripts/benchmark.py --hosted --fleet .codex/cpu-matrix/*/suite.json --out .codex/cpu-matrix/results.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: cpu-matrix
+          path: .codex/cpu-matrix/results.json
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+
+  sustained:
+    needs: [cpu-matrix]
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
     timeout-minutes: 175
@@ -145,4 +187,3 @@ jobs:
             .codex/stability/*/results.json
             .codex/stability/*/stability.csv
             .codex/stability/*/cycles.csv
-            .codex/stability/*/error.log

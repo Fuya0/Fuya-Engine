@@ -52,6 +52,7 @@ void dropAsset(App& a,int i,int target,Vec2 point){
     if(s.running||i<0||i>=int(s.project.assets.size()))return;
     if(!target&&s.project.assets[i].kind==Kind::Image) {
         s.create(Shape::Sprite);
+        if(s.failed)return;
         if(auto* obj=s.selected()){obj->x=point.x;obj->y=point.y;obj->w=obj->h=96;target=obj->id;}
     }
     if(!target){s.say(L"将音频或脚本拖到需要绑定的对象上",true);return;}

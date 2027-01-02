@@ -324,8 +324,20 @@ void Session::transform(int id,float x,float y,float w,float h,float angle) {
     }
     for(std::size_t i=0;i<list.size();++i)if(changed[i].w>0)changed[i].apply(list[i]);
 }
+bool Session::canAddEntities(std::size_t count,bool newScene) {
+    // Check the serializer's entity limits before committing an undo entry.
+    constexpr auto perScene=Project::entitiesPerScene;
+    constexpr auto perProject=Project::entitiesPerProject;
+    auto total=project.entities.size();
+    if(count>perScene||(!newScene&&total>perScene-count))
+        return say(L"每个场景最多包含 "+std::to_wstring(perScene)+L" 个对象",true);
+    for(const auto& scene:project.scenes)total+=scene.entities.size();
+    if(total>perProject-count)
+        return say(L"项目中的所有场景合计最多包含 "+std::to_wstring(perProject)+L" 个对象",true);
+    return true;
+}
 void Session::create(Shape shape) {
-    if(running) return;
+    if(running||!canAddEntities()) return;
     mark("添加"+utf8(kindName(shape)));
     Entity e;
     e.shape=shape;e.id=nextId();e.name=utf8(kindName(shape)+L" "+std::to_wstring(e.id));
@@ -347,9 +359,7 @@ void Session::duplicate() {
     auto& list=project.entities;
     const auto family=subtree(list,selection);
     if(family.empty()){say(L"层级关系无效",true);return;}
-    std::size_t total=list.size()+family.size();
-    for(const auto& scene:project.scenes)total+=scene.entities.size();
-    if(list.size()+family.size()>4096||total>16384){say(L"复制后场景或项目对象将超出上限",true);return;}
+    if(!canAddEntities(family.size()))return;
 
     int bodies=0;
     std::set<int> used;
@@ -415,7 +425,10 @@ void Session::bind(std::string_view name) {
     if(!a) return;
     if(a->kind==Kind::Mesh){say(L"在 3D 场景中添加或拖入模型",true);return;}
     const bool created=!selected()&&a->kind==Kind::Image;
-    if(created)create(Shape::Sprite);
+    if(created){
+        create(Shape::Sprite);
+        if(failed)return;
+    }
     auto e=selected();
     if(!e){say(L"先选择一个场景对象，再绑定资源",true);return;}
     if(!created)mark("绑定资源 "+a->name);
@@ -835,6 +848,7 @@ bool Session::addScene(std::string name,bool copy) {
         if(scene->sceneId>=id && scene->sceneId<2147483646) id=scene->sceneId+1;
     }
     if(project.scene(id)) {id=1;while(project.scene(id))++id;}
+    if(copy&&!canAddEntities(project.entities.size(),true))return false;
     mark((copy?"复制场景 ":"新建场景 ")+name);
     Scene fresh;
     fresh.space.enabled=project.space.enabled;
@@ -903,6 +917,7 @@ bool Session::makePrefab(std::string name) {
 bool Session::placePrefab(int id) {
     if(running) return false;
     for(auto& v:project.prefabs) if(v.id==id) {
+        if(!canAddEntities())return false;
         if(v.rigid!=Rigid::Off&&std::count_if(project.entities.begin(),project.entities.end(),
            [](auto& e){return e.rigid!=Rigid::Off;})>=256)return say(L"刚体已达上限",true);
         if(v.launcher&&std::any_of(project.entities.begin(),project.entities.end(),

@@ -249,6 +249,21 @@ void checkpointVersions(const fs::path& dir){
             p.space.coordinates.enabled=p.space.terrain.endless=i==3;
             p.entities.front().ui=true;
         }
+        if(i==2){
+            // A valid scene can be authored outside the old ±100 km
+            // checkpoint bound, even without floating-origin terrain.
+            Project remote=p;
+            for(auto& o:remote.space.objects){o.pos.x+=200000;o.pos.z-=200000;}
+            Game distantGame;
+            auto slot=dir/"distant.sav";
+            check(distantGame.start(remote,error),"start distant scene");
+            distantGame.tick(1.f/120,{});
+            const auto pos=distantGame.world().space.objects.front().pos;
+            check(pos.x>100000&&pos.z<-100000,"world-space setup");
+            check(distantGame.saveSlot(slot,error),"save distant scene");
+            check(distantGame.loadSlot(slot,error)&&distantGame.world().space.objects.front().pos.x==pos.x&&
+                  distantGame.world().space.objects.front().pos.z==pos.z,"saved distant scene could not be restored");
+        }
         auto target=dir/("slot"+std::to_string(i)+".sav");
         write(target,slots[i]);
         Game g;
@@ -267,6 +282,31 @@ void checkpointVersions(const fs::path& dir){
                   g.world().entities.at(0).text==text,"invalid checkpoint replaced active state");
             check(!g.saveSlot(bad,error)&&!error.empty()&&read(bad)==invalid,"save overwrote a damaged or unknown checkpoint");
         }
+        // A replacement game with the same executable name gets the same
+        // save folder. Its first save must not destroy the other game.
+        Project foreign=p;
+        foreign.title="Another project";
+        Game replacement;
+        check(replacement.start(foreign,error),error);
+        replacement.tick(1.f/120,{});
+        check(!replacement.loadSlot(target,error)&&!error.empty(),"foreign progress restored");
+        check(!replacement.saveSlot(target,error)&&!error.empty()&&read(target)==slots[i],
+              "save overwrote another project's progress");
+        check(!fs::exists(dir/".codex/migrations/save-v1"/target.filename()),
+              "failed save migrated an unrelated file");
+        // In the same project, a player may cross into another level and
+        // use the same slot. Resolve the old stamp against its own scene.
+        Project travel=p;
+        Scene next=p;
+        next.sceneId=5;next.sceneName="Next";
+        travel.scenes.push_back(next);travel.entry=5;
+        Game traveler;
+        auto shared=dir/("travel"+std::to_string(i)+".sav");
+        write(shared,slots[i]);
+        check(traveler.start(travel,error)&&traveler.world().sceneId==5,"start next scene");
+        traveler.tick(1.f/120,{});
+        check(traveler.saveSlot(shared,error)&&traveler.loadSlot(shared,error)&&traveler.world().sceneId==5,
+              "same-project cross-scene save rejected");
         auto priorTemp=target;priorTemp+=L".pending."+std::to_wstring(GetCurrentProcessId());
         write(priorTemp,"unrelated");
         check(g.saveSlot(target,error)&&read(priorTemp)=="unrelated","save clobbered a preexisting staging file");
@@ -279,6 +319,14 @@ void checkpointVersions(const fs::path& dir){
         check(again.start(p,error)&&again.loadSlot(target,error),"failed to reopen upgraded checkpoint");
         again.tick(1.f/120,{});
         check(again.world().entities.front().text==(i==1?"2":"3"),"resaved state not restored");
+        auto folder=dir/("manual"+std::to_string(i));
+        again.saveFolder(folder);
+        again.tick(1.f/120,{.save=true});
+        check(fs::exists(folder/(i?"manual.sav":"scripts.sav")),"manual pad save failed");
+        // The player uses F9, the editor F3, other hosts can remap either.
+        const auto& notice=again.world().journal.notice;
+        check(!notice.empty()&&notice.find("F3")==std::string::npos&&notice.find("F9")==std::string::npos,
+              "gameplay hardcoded a host-specific load shortcut");
     }
 }
 

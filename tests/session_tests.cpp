@@ -21,6 +21,7 @@ struct Workspace {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::path blank = root / L"空白项目" / L"航行测试.fuya";
     fs::path sample = root / "sample" / "sample.fuya";
+    fs::path capacity = root / "capacity" / "capacity.fuya";
     fs::path history = root / "history" / "history.fuya";
 
     fs::path multi=root/"multi"/"multi.fuya";
@@ -31,7 +32,7 @@ struct Workspace {
     Workspace() { check(fs::create_directory(root), "workspace collision"); }
     ~Workspace() {
         std::error_code ec;
-        for (const auto& file : {blank, sample, multi, campaign, range, tree, history, scripts}) {
+        for (const auto& file : {blank, sample, multi, campaign, range, tree, history, scripts, capacity}) {
             const auto assets = file.parent_path() / "assets";
             for (const auto* name : {"motion.lua", "pickup.wav", "orbit.lua", "fly.lua", "rotate.lua", "rotate2.lua"}) fs::remove(assets / name, ec);
             fs::remove(assets, ec);
@@ -41,6 +42,62 @@ struct Workspace {
         fs::remove(root, ec);
     }
 };
+
+void testEntityCapacity(const fs::path& file) {
+    Session s;
+    check(s.fresh(file),"create capacity project");
+    auto& p=s.project;
+    p.entities.resize(4095);
+    for(int id=1;id<=4095;++id)p.entities[id-1].id=id;
+    s.selection=1;
+    check(s.makePrefab("容量测试"),"capacity prefab");
+    const int prefab=p.prefabs.front().id;
+    check(s.canAddEntities()&&!s.canAddEntities(3),"guide batch requires all slots");
+    s.create(Shape::Box);
+    check(!s.failed&&p.entities.size()==4096&&s.save(),"save last slot in scene");
+
+    // A rejected insertion must not discard the redo branch or invalidate
+    // the save point. Exercise both the single-scene and project limits.
+    auto checkBlocked=[&](auto edit,const char* operation){
+        const auto before=s.editRevision(),undo=s.undoCount(),redo=s.redoCount();
+        const auto count=p.entities.size(),scenes=p.scenes.size();
+        const auto selected=s.selection,scene=p.sceneId;
+        const bool dirty=s.dirty;
+        s.failed=false;
+        edit();
+        check(s.failed&&!s.message.empty()&&s.editRevision()==before&&
+              s.undoCount()==undo&&s.redoCount()==redo&&s.dirty==dirty&&
+              p.entities.size()==count&&p.scenes.size()==scenes&&p.sceneId==scene&&
+              s.selection==selected,operation);
+    };
+    s.mark("调整位置");s.selected()->x=100;
+    s.undo();
+    check(!s.dirty&&s.redoCount()==1,"capacity clean undo branch");
+    checkBlocked([&]{s.create(Shape::Gem);},"reject object in full scene");
+    checkBlocked([&]{s.placePrefab(prefab);},"reject prefab in full scene");
+    checkBlocked([&]{s.device(0);},"reject physics insertion in full scene");
+    checkBlocked([&]{s.duplicate();},"reject copy in full scene");
+    s.undo(true);
+    check(s.dirty&&s.selected()->x==100,"capacity preserves redo contents");
+    s.undo();
+    check(!s.dirty&&s.save(),"save after refused scene insertions");
+
+    for(int k=2;k<=4;++k)
+        check(s.addScene("Scene "+std::to_string(k),true),"copy up to project capacity");
+    check(p.scenes.size()==3&&p.entities.size()==4096&&s.save(),"save project at capacity");
+    checkBlocked([&]{s.addScene("Too many",true);},"reject scene copy exceeding project capacity");
+    check(s.addScene("Empty")&&p.entities.empty(),"empty scene allowed at project capacity");
+    checkBlocked([&]{s.create(Shape::Box);},"reject object in full project");
+    checkBlocked([&]{s.placePrefab(prefab);},"reject prefab in full project");
+    checkBlocked([&]{s.device(0);},"reject physics insertion in full project");
+    checkBlocked([&]{s.canAddEntities(5);},"reject guide batch in full project");
+    p.assets.push_back({"image.png",Kind::Image,{}});
+    checkBlocked([&]{s.bind("image.png");},"reject image insertion in full project");
+    check(s.message.find(L"16384")!=std::wstring::npos,"preserve project capacity diagnostic");
+    p.assets.pop_back();
+    check(s.dirty&&s.save()&&s.open(file)&&p.scenes.size()==4&&p.entities.empty(),
+          "reopen after refused project insertions");
+}
 
 void testPrefabAssembly(const fs::path& root) {
     namespace pref=prefab3d;
@@ -779,6 +836,7 @@ void testBuildRange(const fs::path& file) {
 int main() {
     try {
         Workspace files;
+        testEntityCapacity(files.capacity);
         testPrefabAssembly(files.root);
         testPrefabHistory();
         testBehaviors(files.scripts);

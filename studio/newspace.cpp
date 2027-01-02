@@ -153,7 +153,8 @@ void App::spaceTools(){
     ui::TextDisabled("屏幕 UI");
     for(auto sh:{Shape::Button,Shape::Panel,Shape::Label,Shape::Sprite}){
         if(ui::MenuItem(utf8(kindName(sh)).c_str())){
-            go(Op::Create,int(sh));if(auto* e=s.selected())e->ui=true;
+            go(Op::Create,int(sh));
+            if(!s.failed)if(auto* e=s.selected())e->ui=true;
         }
     }
     ui::EndDisabled();
@@ -1407,7 +1408,7 @@ void App::spaceInspector(){
                 }
                 ui::PopID();
             }
-            if(ui::Button("+ 新建持久脚本",{-1,0})&&closeScript()){
+            if(ui::Button("+ 新建持久脚本",{-1,0})&&s.canAddEntities()&&closeScript()){
                 Entity host;host.id=1;
                 while(p.find(host.id))++host.id;
                 host.name="手记 "+std::to_string(host.id);host.shape=Shape::Label;host.ui=true;

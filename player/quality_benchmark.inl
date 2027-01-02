@@ -31,7 +31,8 @@ for(int mode=0;mode<5;++mode){
                SUCCEEDED(dxgi->GetAdapter(&adapter))&&SUCCEEDED(adapter->GetDesc(&desc))){
                 char name[512]{};
                 WideCharToMultiByte(CP_UTF8,0,desc.Description,-1,name,sizeof(name),nullptr,nullptr);
-                std::fprintf(stderr,"D3D11 %s, %ld x %ld, %s\n",name,client.right,client.bottom,
+                std::fprintf(stderr,"%s %s, %ld x %ld, %s\n",canvas.d3d12()?"D3D12":"D3D11",
+                             name,client.right,client.bottom,
                              canvas.software()?"WARP":"hardware");
             }
         }

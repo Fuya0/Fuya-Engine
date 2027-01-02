@@ -1,4 +1,7 @@
 #include "fuya/graph.hpp"
+#include "fuya/core.hpp"
+#include <array>
+#include <chrono>
 
 #include <iostream>
 #include <limits>
@@ -189,9 +192,37 @@ void storage(){
     reject([](Graph& g){g.find(10)->text="\xed\xaf\x80";});
     reject([](Graph& g){g.nodes.resize(maxGraphNodes+1);});
 }
+
+// Measure a fixed save, load and play cycle independently of process startup.
+void benchmarkGraph(){
+    using Clock=std::chrono::steady_clock;
+    const auto original=gameGraph();
+    std::array<double,120> samples{};
+    std::string error;
+    unsigned checksum=0;
+    for(unsigned round=0;round<samples.size()+10;++round){
+        checksum=0;
+        const auto start=Clock::now();
+        for(unsigned i=0;i<128;++i){
+            Graph graph;
+            GraphState state;
+            require(decodeGraph(encodeGraph(original),graph,error)&&graph==original,"graph round trip");
+            const auto pickup=runGraph(graph,state,GraphEvent::Pickup,2,3);
+            const auto portal=runGraph(graph,state,GraphEvent::Portal,pickup.score,3);
+            require(pickup.score==3&&portal.win&&state.sequence==2,"graph execution changed");
+            checksum+=unsigned(pickup.score)+unsigned(portal.win);
+        }
+        const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        if(round>=10)samples[round-10]=ms;
+    }
+    const auto t=fuya::summarizeFrames(samples);
+    require(t.count==samples.size(),"missing graph timing");
+    std::cout<<"1,graph,128,"<<t.count<<','<<checksum<<','<<t.p50<<','<<t.p95<<','<<t.p99<<','<<t.peak<<'\n';
 }
-int main(){
+}
+int main(int argc,char** argv){
     try{
+        if(argc==2&&std::string_view(argv[1])=="--benchmark"){benchmarkGraph();return 0;}
         catalogContract();smoke();custom();storage();
         std::cout<<"Graph tests passed: catalogs, atomic attachment, execution, edits, branches, cycles, persistence and malformed data\n";
         return 0;

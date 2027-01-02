@@ -23,6 +23,23 @@ def fixture():
 
 
 class Benchmarks(unittest.TestCase):
+    def test_queue_markers_do_not_bill_preceding_work_to_the_driver(self):
+        self.assertTrue(hasattr(bench,'queue_intervals'))
+        # In one frame the previous GPU work extends 6 ms past CPU return.
+        # Only 4 ms is unexplained between the marked GPU intervals.
+        row=dict(qpc_record=10,qpc_present=21,qpc_end=25,qpc_submit=12,
+                 qpc_return=14,qpc_signal=24,scene_submits=2)
+        self.assertEqual(bench.queue_intervals(row,24,20,1000),
+                         dict(firstCallMs=2,postReturnMs=10,previousMs=6,gapMs=4))
+        self.assertEqual(bench.queue_intervals(row,16,None,1000)['gapMs'],None)
+        self.assertEqual(bench.queue_intervals(row,13,9,1000)['postReturnMs'],0)
+        self.assertIsNone(bench.queue_intervals({},24,20,1000))
+        for k,v in [('qpc_submit',9),('qpc_return',23),('qpc_signal',20),('scene_submits',0)]:
+            with self.assertRaises(ValueError):
+                bench.queue_intervals(dict(row,**{k:v}),24,20,1000)
+        with self.assertRaises(ValueError):
+            bench.queue_intervals(dict(qpc_submit=11),24,20,1000)
+
     def test_frame_work_excludes_cold_wait_and_counts_only_streak_entries(self):
         s=bench.FrameWork()
         row=dict(physics_ms=1.2,ticks=1,record_ms=1.6,wall_ms=11,present_ms=.5,input_ms=.3,
@@ -67,6 +84,19 @@ class Benchmarks(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.add(dict(row,pace_ms=2.1))
         self.assertEqual(s.finish(total)['paceMs'],1.5)
+
+    def test_scheduler_jitter_is_not_early_wakeup(self):
+        s=bench.FrameWork()
+        row=dict(physics_ms=1,ticks=1,record_ms=1,wall_ms=13,present_ms=.5,fence_ms=1,input_ms=8)
+        s.add(row)
+        s.add(dict(row,pace_ms=1,pace_target_ms=2))
+        s.add(dict(row,pace_ms=6,pace_target_ms=2))
+        total=dict(frames=3,bursts_60=0)
+        for t in (-1,3,0):
+            with self.assertRaises(ValueError):
+                s.add(dict(row,pace_ms=1,pace_target_ms=t))
+        stats=s.finish(total)['wake']
+        self.assertEqual((stats['requests'],stats['over1ms'],stats['maxLateMs']),(2,1,4))
 
     def test_wait_interval_join(self):
         # Wait [100,160] overlaps only the middle 30 ticks of GPU [120,150].
@@ -179,6 +209,71 @@ class Benchmarks(unittest.TestCase):
                      sample.replace('1,2,3,4', '1,2,1,4'), sample.replace('1,2,3,4','1,2,nan,4')]:
             with self.assertRaises(ValueError):
                 bench.cpu_rows(text)
+
+
+class PortableSuite(unittest.TestCase):
+    # Synthetic protocol fixtures. The executable results are verified by CI.
+    @staticmethod
+    def sample(os='linux', arch='x64', ms=1):
+        header='schema,platform,arch,logical,mode,workers,items,rounds,visible,median_ms,p95_ms,p99_ms,max_ms,submitted,inlined\n'
+        rows=''.join(f'1,{os},{arch},4,{mode},{i},65536,120,149455,{ms},2,3,4,0,0\n'
+                     for i,mode in enumerate(['serial','one','auto']))
+        return [header+rows,'1,graph,128,120,512,1,2,3,4','1,surface,16384,120,345120,1,2,3,4']
+
+    def report(self, os='linux', arch='x64', ms=1):
+        return dict(schema='fuya.portable.1', revision='f'*40, source='a'*64,
+                    host=dict(platform=os,arch=arch,logical=4,model='Example',system='1',compiler='test'),
+                    binaries={k:'a'*64 for k in ('fuya','graph','surface')},
+                    samples=[self.sample(os,arch,ms) for _ in range(3)])
+
+    def test_partial_runs_mismatched_work_and_process_failures(self):
+        for index,old,new in [(0,'149455','1'),(1,'512','513'),(2,'345120','0'),
+                              (1,'1,2,3,4','1,2,nan,4'),(2,'16384','8192')]:
+            d=self.report()
+            d['samples'][2][index]=d['samples'][2][index].replace(old,new)
+            with self.assertRaises(ValueError):
+                bench.fleet([d])
+        d=self.report()
+        d['samples'].pop()
+        with self.assertRaises(ValueError):
+            bench.fleet([d])
+
+    def test_distinct_hosts_and_provenance(self):
+        x=self.report()
+        arm=self.report(arch='arm64',ms=2)
+        windows=self.report(os='windows')
+        result=bench.fleet([x,windows,arm],hosted=True)
+        self.assertEqual(len(result['reports']),3)
+        self.assertEqual([r['medians']['serial']['median_ms'] for r in result['reports']],[2,1,1])
+        for inputs in ([x,x,arm],[x,arm],[x,windows,dict(arm,revision='b'*40)]):
+            with self.assertRaises(ValueError):
+                bench.fleet(inputs,hosted=True)
+        arm['host']['arch']='x64'
+        with self.assertRaises(ValueError):
+            bench.fleet([arm])
+
+    def test_rejects_mixed_sources_and_different_pool_sizes(self):
+        old=self.report()
+        with self.assertRaises(ValueError):
+            bench.fleet([old,dict(self.report(arch='arm64'),source='b'*64)])
+        changed=self.report()
+        for trial in changed['samples']:
+            trial[0]=trial[0].replace('auto,2,','auto,1,')
+        with self.assertRaises(ValueError):
+            bench.compare_fleet(bench.fleet([changed]),bench.fleet([old]))
+
+    def test_reference_refuses_host_changes_and_recomputes_metrics(self):
+        old=bench.fleet([self.report()])
+        current=bench.fleet([dict(self.report(ms=2),revision='d'*40)])
+        self.assertEqual(bench.compare_fleet(old,old),[])
+        self.assertTrue(bench.compare_fleet(current,old))
+        changed=self.report()
+        changed['host']['compiler']='different'
+        with self.assertRaises(ValueError):
+            bench.compare_fleet(bench.fleet([changed]),old)
+        old['reports'][0]['medians']['graph']['median_ms']=20
+        with self.assertRaises(ValueError):
+            bench.compare_fleet(current,old)
 
 
 if __name__ == '__main__':

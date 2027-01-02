@@ -147,6 +147,8 @@ struct Scene {
 // The active scene is editable in place. No inactive scene shares mutable
 // entities with it. References use stable IDs, never a vector subscript.
 struct Project : Scene {
+    static constexpr unsigned entitiesPerScene=4096;
+    static constexpr unsigned entitiesPerProject=16384;
     std::string title{"Untitled"};
     int width{960},height{540},entry{1};
     std::vector<Scene> scenes;

@@ -350,7 +350,8 @@ void App::go(Op op,int n) {
     auto& p=s.project;auto e=s.selected();
     if(!s.running&&p.space.enabled&&object3D&&(op==Op::Duplicate||op==Op::Delete||op==Op::Up||
         op==Op::Down||op==Op::Center||(op==Op::Edit&&n==Name))){spaceOp(op);return;}
-    if(op==Op::Select||op==Op::Create||op==Op::PlacePrefab)object3D=0;
+    if(op==Op::Select)object3D=0;
+    const auto previousCount=p.entities.size();
     switch(op) {
     case Op::Gallery:case Op::SummitGame:case Op::FrostGame:case Op::WildsGame:case Op::TidesGame:case Op::HorizonGame:case Op::FrontierGame:case Op::Dawn:case Op::Highlands:case Op::Ruins:case Op::EmptyQuest:case Op::NewSpace:case Op::Island:case Op::New:case Op::Example:case Op::Classic:case Op::Reactor:{
         if(automated&&!beginnerTest)createProject(op,projects/L"拾星"/L"拾星.fuya",false);
@@ -459,7 +460,7 @@ void App::go(Op op,int n) {
     case Op::Up:s.order(-1);break;
     case Op::Down:s.order(1);break;
     case Op::Duplicate:stopPreview();s.duplicate();break;
-    case Op::Create:stopPreview();inspectorPage=0;s.create(Shape(n));break;
+    case Op::Create:stopPreview();s.create(Shape(n));break;
     case Op::Visible:if(auto obj=p.find(n)){s.mark("切换对象可见性");obj->visible=!obj->visible;}break;
     case Op::Choose:if(e) {
         if(e->launcher){s.say(L"需先取消弹射器角色",true);break;}
@@ -513,7 +514,11 @@ void App::go(Op op,int n) {
         break;
     default:instrument(op,n);break;
     }
-    if(op==Op::Create||op==Op::Duplicate||op==Op::PlacePrefab) layerScroll=std::max(0,int(p.entities.size())-11);
+    if((op==Op::Create||op==Op::Duplicate||op==Op::PlacePrefab)&&p.entities.size()>previousCount){
+        if(op!=Op::Duplicate)object3D=0;
+        if(op==Op::Create)inspectorPage=0;
+        layerScroll=std::max(0,int(p.entities.size())-11);
+    }
     refresh();
 }
 

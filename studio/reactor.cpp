@@ -59,7 +59,7 @@ Entity preset(int type) {
 }
 
 bool Session::device(int type) {
-    if(running||type<0||type>5)return false;
+    if(running||type<0||type>5||!canAddEntities())return false;
     auto& list=project.entities;
     if(type==2&&std::any_of(list.begin(),list.end(),[](auto& e){return e.launcher;}))
         return say(L"每个场景只支持一个弹射器",true);

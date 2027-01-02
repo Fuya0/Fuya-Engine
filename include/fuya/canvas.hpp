@@ -302,6 +302,7 @@ struct FramePacing {
     unsigned directFields{},directFieldBytes{};
     double queueSubmitMs{}; // scene submission calls inside CPU recording
     unsigned sceneSubmits{};
+    std::uint64_t firstSubmitQpc{},firstReturnQpc{},signalQpc{};
     bool sharedGpu{};
     float externalGpuPct{-1.f};
     std::uint64_t copyBytes{},waitStartQpc{},waitEndQpc{};
@@ -318,6 +319,15 @@ struct FramePacing {
            !(renderMs<4.&&fenceMs>2.&&fenceMs<12.))return 0;
         const auto part=(previous+fenceMs)*.40;
         return part>1.?(std::min)(2.5,part):0.;
+    }
+    unsigned swapBuffers{};
+    // A display owned by another adapter can retain both flip buffers
+    // while copying out a frame. Budget the third image separately from
+    // the number of frames the CPU may queue.
+    static constexpr unsigned swapCount(int unified,bool localOutput,unsigned limit,
+                                        std::uint64_t freeBytes,unsigned w,unsigned h){
+        if(unified!=0||localOutput||limit==1||!w||!h||freeBytes<(128ull<<20))return 2;
+        return std::uint64_t(w)*h<=freeBytes/32?3:2;
     }
     static constexpr std::uint64_t bulkBytes=8u*1024u*1024u;
     // Only piggyback on a large transfer. Leave headroom for render
@@ -384,6 +394,29 @@ struct FramePacing {
 };
 // A queue's ticks and host QPC have unrelated epochs. Convert deltas
 // only, in either direction. Zero denotes a missing or stale estimate.
+// Keep timer jitter local to this swap chain. A late wake never grants
+// access to a graphics slot. The regular admission check still owns it.
+struct FrameWake {
+    double previous{},overshoot{};
+    unsigned cooldown{};
+    double plan(const FramePacing& last,double renderMs,int pending){
+        if(cooldown){--cooldown;return 0;}
+        const auto part=last.beforeInputMs(previous,renderMs,pending);
+        previous=0;
+        const auto ask=part-overshoot;
+        return ask>1.?ask:0.;
+    }
+    void observe(double requested,double actual,bool timer){
+        previous=0;
+        if(!(requested>0)||!(actual>=0))return;
+        const auto late=(std::max)(0.,actual-requested);
+        if(late>2.5){cooldown=8;overshoot=0;return;}
+        if(!timer)return;
+        previous=(std::min)(requested,actual);
+        overshoot=(std::min)(.75,overshoot*.75+late*.25);
+    }
+};
+
 struct GpuClockSample {
     std::uint64_t gpu{},cpu{},gpuHz{},qpcHz{};
     std::uint64_t toQpc(std::uint64_t stamp) const {
@@ -429,6 +462,10 @@ struct GpuTiming {
 // alone do not justify trading pixel quality or moving work to another queue.
 struct RenderLoad {
     GpuCompetition competition;
+    // Depth-only shadows still bind the bone stream, but no material maps.
+    static constexpr bool needsMaps(bool shadow,bool cutout,bool flux){
+        return !shadow||cutout||flux;
+    }
     // A small dynamic image in an otherwise empty COPY batch would add
     // an entire signal/wait pair right before its first graphics consumer.
     static constexpr bool directField(bool hasBatch,std::size_t bytes){
@@ -738,6 +775,9 @@ public:
     // After end(), poll the first image's existing fence for at most one
     // slice. A false result means the host can pump messages before retrying.
     bool finishStartup(unsigned waitMs=16);
+    // Optional bounded wait between end and the next input sample. Wake on
+    // a completed queue fence, an input message or the high-resolution timer.
+    double paceInput(double renderMs,int pending,double& requestedMs);
     bool software() const;
     bool d3d12() const;
     bool dxrSupported() const; // Advertised tier on the selected device.

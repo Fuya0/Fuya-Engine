@@ -1,6 +1,8 @@
 #include "fuya/surface_bake.hpp"
 #include "fuya/canvas.hpp"
 #include <bit>
+#include <array>
+#include <chrono>
 #include <iostream>
 #include <limits>
 #include <source_location>
@@ -26,8 +28,40 @@ struct Packet {
 void check(bool ok,const std::source_location& location=std::source_location::current()){
     if(!ok)throw std::runtime_error("surface graph invariant failed on line "+std::to_string(location.line()));
 }
+
+// Alternate two phases of the animated wave material. Sample the color,
+// normal, occlusion and emission outputs of the CPU preview rasterizer.
+void benchmarkSurface(){
+    using Clock=std::chrono::steady_clock;
+    const SurfaceProgram program(surfacePreset(3));
+    std::array<double,120> samples{};
+    unsigned checksum=0;
+    for(unsigned round=0;round<samples.size()+10;++round){
+        double sum=0;
+        unsigned pixels=0;
+        const auto start=Clock::now();
+        program.raster(128,[&](int,int,SurfaceRGB base,SurfaceRGB normal,SurfaceRGB orm,SurfaceRGB light){
+            ++pixels;
+            sum+=double(base[1])+normal[2]+orm[0]+light[1];
+        },(round%2)*.5f);
+        const auto ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        // Reference sums at 0 and 0.5 seconds are 45247.08 and 46783.32.
+        // Quantize to tolerate differences in libm and FMA contraction.
+        check(pixels==16384&&std::isfinite(sum));
+        const auto digest=std::lround(sum/16);
+        check(digest==(round%2?2924:2828));
+        if(round>=10){
+            samples[round-10]=ms;
+            checksum+=unsigned(digest);
+        }
+    }
+    const auto t=fuya::summarizeFrames(samples);
+    check(t.count==samples.size());
+    std::cout<<"1,surface,16384,"<<t.count<<','<<checksum<<','<<t.p50<<','<<t.p95<<','<<t.p99<<','<<t.peak<<'\n';
 }
-int main()try{
+}
+int main(int argc,char** argv)try{
+    if(argc==2&&std::string_view(argv[1])=="--benchmark"){benchmarkSurface();return 0;}
     {
         {
             fuya::RenderLoad load;
@@ -87,6 +121,26 @@ int main()try{
             frame.limit=frame.depth=2;
             frame.fenceMs=7;
             check(frame.beforeInputMs(0,2,0)==2.5);
+            check(Coverage::swapCount(0,false,0,256*mib,1440,810)==3);
+            check(Coverage::swapCount(1,false,0,256*mib,1440,810)==2);
+            check(Coverage::swapCount(-1,false,0,256*mib,1440,810)==2);
+            check(Coverage::swapCount(0,true,0,256*mib,1440,810)==2);
+            check(Coverage::swapCount(0,false,1,256*mib,1440,810)==2);
+            check(Coverage::swapCount(0,false,0,32*mib,1440,810)==2);
+            check(Coverage::swapCount(0,false,0,256*mib,8192,8192)==2);
+            fuya::FrameWake wake;
+            check(wake.plan(frame,2,0)==2.5);
+            wake.observe(2.5,2.9,true);
+            check(wake.plan(frame,2,0)<2.5);
+            wake.observe(2,8,true);
+            for(int retry=0;retry<8;++retry)check(wake.plan(frame,2,0)==0);
+            check(wake.plan(frame,2,0)>0);
+            wake.observe(2,.1,false);
+            check(wake.plan(frame,2,1)==0);
+            check(!fuya::RenderLoad::needsMaps(true,false,false));
+            check(fuya::RenderLoad::needsMaps(true,true,false));
+            check(fuya::RenderLoad::needsMaps(true,false,true));
+            check(fuya::RenderLoad::needsMaps(false,false,false));
             frame.fenceMs=3;
             check(frame.beforeInputMs(2,2,0)==2);
             check(frame.beforeInputMs(2,4,0)==0);

@@ -139,7 +139,17 @@ struct DxBridge {
     // Count DIRECT batches where submitted, including the independent
     // graphics pass between compute signal and wait. Exclude HUD and COPY.
     void submitScene(UINT count,ID3D12CommandList* const* lists){
+        const bool sample=pacing.nativeTiming&&!pacing.sceneSubmits;
+        LARGE_INTEGER stamp{};
+        if(sample){
+            QueryPerformanceCounter(&stamp);
+            pacing.firstSubmitQpc=stamp.QuadPart;
+        }
         queue->ExecuteCommandLists(count,lists);
+        if(sample){
+            QueryPerformanceCounter(&stamp);
+            pacing.firstReturnQpc=stamp.QuadPart;
+        }
         ++pacing.sceneSubmits;
     }
     void submitScene(ID3D12CommandList* list){submitScene(1,&list);}
@@ -163,7 +173,26 @@ struct DxBridge {
     ComPtr<IDXGISwapChain3> chain;
     ComPtr<ID3D11On12Device> bridge;
     ComPtr<ID3D11DeviceContext> immediate;
-    std::array<Frame,2> frames;
+    std::array<Frame,3> frames;
+    unsigned backCount{2};
+    unsigned chooseBuffers(IDXGIAdapter* card,HWND window,UINT w,UINT h)const{
+        if(!memoryAdapter||uma!=0||fixedLimit==1)return 2;
+        const auto monitor=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST);
+        if(!monitor)return 2;
+        bool local=false;
+        for(UINT i=0;;++i){
+            ComPtr<IDXGIOutput> output;
+            const HRESULT hr=card->EnumOutputs(i,&output);
+            if(hr==DXGI_ERROR_NOT_FOUND)break;
+            DXGI_OUTPUT_DESC info{};
+            if(FAILED(hr)||FAILED(output->GetDesc(&info)))return 2;
+            if(info.Monitor==monitor){local=true;break;}
+        }
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if(FAILED(memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info))||
+           info.CurrentUsage>=info.Budget)return 2;
+        return FramePacing::swapCount(uma,local,fixedLimit,info.Budget-info.CurrentUsage,w,h);
+    }
     ComPtr<ID3D12DescriptorHeap> swapViews;
     bool acquired{},directOutput{},uploads{};
     const bool allowDirect=!setting(L"FUYA_NATIVE_PRESENT",L"0");
@@ -264,6 +293,7 @@ struct DxBridge {
     using Clock=std::chrono::steady_clock;
     Clock::time_point admissionStart{};
     UINT64 armed{},draining{};
+    FrameWake wake;
     bool warned{};
     static double elapsed(Clock::time_point start){
         return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
@@ -276,6 +306,33 @@ struct DxBridge {
     // One active registration per target, independent of the number of
     // retries. A prior event (e.g. after a resize) can still wake us early.
     // Only GetCompletedValue authorizes reuse.
+    double paceInput(double renderMs,int pending,double& request){
+        if(!deadline||active||draining||admissionStart!=Clock::time_point{})return 0;
+        const double part=wake.plan(pacing,renderMs,pending);
+        if(!part)return 0;
+        const auto target=pool[admission.barrierIndex(cursor)].pending;
+        // UINT64_MAX (device removal) also skips this optional delay.
+        // tryBegin owns device recovery and the authoritative fence check.
+        if(!target||fence->GetCompletedValue()>=target)return 0;
+        // Reuse the same auto-reset event as admit(). If the timer wins,
+        // its outstanding fence registration remains valid for waitSlice.
+        if(armed!=target){
+            if(FAILED(fence->SetEventOnCompletion(target,event)))return 0;
+            armed=target;
+        }
+        LARGE_INTEGER due{};
+        due.QuadPart=-static_cast<LONGLONG>(part*10000);
+        const auto start=Clock::now();
+        if(!SetWaitableTimer(deadline,&due,0,nullptr,nullptr,FALSE))return 0;
+        request=part;
+        const HANDLE handles[]{event,deadline};
+        const DWORD result=MsgWaitForMultipleObjectsEx(2,handles,4,QS_INPUT|QS_POSTMESSAGE,MWMO_INPUTAVAILABLE);
+        const auto duration=elapsed(start);
+        const bool timed=result==WAIT_OBJECT_0+1;
+        if(!timed)CancelWaitableTimer(deadline);
+        wake.observe(part,duration,timed);
+        return duration;
+    }
     UINT64 waitSlice(UINT64 target,unsigned budget){
         if(!budget)return completedValue();
         if(armed!=target){
@@ -336,6 +393,7 @@ struct DxBridge {
             pacing.waitStartQpc=std::uint64_t(qpc.QuadPart);
             pacing.adapterIndex=adapterIndex;pacing.adapterVendor=adapterVendor;pacing.adapterDevice=adapterDevice;
             pacing.uma=uma;pacing.dedicatedMiB=dedicatedMiB;pacing.vrsTier=rateTier;
+            pacing.swapBuffers=backCount;
             admissionStart=entered;
             for(const auto& s:pool)if(s.pending>done)++pacing.depth;
             const double interval=previous==Clock::time_point{}?0:
@@ -402,6 +460,11 @@ struct DxBridge {
         active=nullptr;
         pacing.psoHits=cache.hits;pacing.psoMisses=cache.misses;
         check(queue->Signal(fence.Get(),++sequence),"Finish D3D12 frame");
+        if(pacing.firstSubmitQpc){
+            LARGE_INTEGER stamp{};
+            QueryPerformanceCounter(&stamp);
+            pacing.signalQpc=stamp.QuadPart;
+        }
         slot->pending=sequence;
     }
     void startDrain(){
@@ -430,7 +493,7 @@ struct DxBridge {
             s.owners.clear();s.retained.clear();s.pending=s.frame=0;
         }
         previous=admissionStart={};
-        admission={};load={};draining=0;
+        admission={};load={};wake={};draining=0;
     }
     // Owner retains the entire Surface on failure. Constructor failures
     // cannot have submitted a frame, so the destructor never needs a wait.
@@ -460,7 +523,7 @@ struct DxBridge {
             check(device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&swapViews)),"Create native swap descriptors");
         }
         const auto stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        for(UINT i=0;i<frames.size();++i){
+        for(UINT i=0;i<backCount;++i){
             auto& frame=frames[i];
             auto& buffer=frame.target12;
             check(swap->GetBuffer(i,IID_PPV_ARGS(&buffer)),"Get D3D12 back buffer");

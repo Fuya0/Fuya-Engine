@@ -57,6 +57,137 @@ def cpu(exe, repeats):
                 speedup=metrics[0]['median_ms']/metrics[2]['median_ms'])
 
 
+PORTABLE = ('fuya','graph','surface')
+TIMINGS = ('median_ms','p95_ms','p99_ms','max_ms')
+
+
+def portable_medians(report):
+    """Rebuild the summary from fixed-size CPU measurements, never from CTest duration."""
+    h, runs = report['host'], report['samples']
+    require(report['schema']=='fuya.portable.1' and 3<=len(runs)<=15 and
+            re.fullmatch('[0-9a-f]{64}',report['source']) and
+            re.fullmatch('local|[0-9a-f]{40}',report['revision']) and
+            all(isinstance(h[k],str) and h[k] for k in ('model','system','compiler')) and
+            set(report['binaries'])==set(PORTABLE) and
+            all(re.fullmatch('[0-9a-f]{64}',v) for v in report['binaries'].values()),
+            'incomplete portable report')
+    observations = []
+    workers = None
+    for sample in runs:
+        require(len(sample)==3, 'incomplete sample')
+        rows = cpu_rows(sample[0])
+        counts = [r['workers'] for r in rows]
+        require(counts[:2]==[0,1] and (workers is None or counts==workers) and
+                all(rows[0][k]==h[k] for k in ('platform','arch','logical')), 'CPU configuration changed')
+        workers = counts
+        batch = {r['mode']:r for r in rows}
+        for text,name,items,checksum in [(sample[1],'graph',128,512),(sample[2],'surface',16384,345120)]:
+            fields = text.strip().split(',')
+            require(len(fields)==9 and fields[:5]==['1',name,str(items),'120',str(checksum)],
+                    'wrong work or checksum: '+name)
+            times = [number(float(v),True) for v in fields[5:]]
+            require(times==sorted(times), 'unordered percentiles')
+            batch[name] = dict(zip(TIMINGS,times))
+        observations.append(batch)
+    return {case:{k:median(obs[case][k] for obs in observations) for k in TIMINGS}
+            for case in observations[0]}
+
+
+def portable_source():
+    """Fingerprint the portable benchmark inputs, including uncommitted local edits."""
+    root = Path(__file__).resolve().parents[1]
+    files = ('CMakeLists.txt','scripts/benchmark.py','src/graph.cpp','include/fuya/core.hpp',
+             'include/fuya/graph.hpp','include/fuya/canvas.hpp','include/fuya/surface_graph.hpp',
+             'include/fuya/surface_bake.hpp','tests/core_tests.cpp','tests/graph_tests.cpp',
+             'tests/surface_tests.cpp')
+    digest = hashlib.sha256()
+    for name in files:
+        digest.update(name.encode())
+        digest.update(hashlib.sha256((root/name).read_bytes().replace(b'\r\n',b'\n')).digest())
+    return digest.hexdigest()
+
+
+def suite(directory, repeats):
+    """Collect only executable digests and benchmark rows. No host names or user paths."""
+    import platform
+    require(repeats>=3, 'portable suite requires at least three trials')
+    build = directory.parent if directory.name=='Release' else directory
+    cache = (build/'CMakeCache.txt').read_text(encoding='utf-8')
+    require(('CMAKE_BUILD_TYPE:STRING=Release\n' in cache or
+             (build!=directory and 'CMAKE_CONFIGURATION_TYPES:' in cache)) and
+            'FUYA_ASAN:BOOL=OFF' in cache, 'use a Release build without instrumentation')
+    root = re.search(r'^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$',cache,re.M)
+    require(root and Path(root[1]).resolve()==Path(__file__).resolve().parents[1], 'foreign source tree')
+    configs = (build/'CMakeFiles').glob('*/CMakeCXXCompiler.cmake')
+    compiler = max(configs,key=lambda f:f.stat().st_mtime_ns).read_text(encoding='utf-8')
+    toolchain = ' '.join(re.search(r'set\(CMAKE_CXX_COMPILER_'+key+r' "([^"]+)"',compiler)[1]
+                         for key in ['ID','VERSION'])
+    if os.name=='nt':
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'HARDWARE\DESCRIPTION\System\CentralProcessor\0') as key:
+            model = winreg.QueryValueEx(key,'ProcessorNameString')[0].strip()
+    else:
+        info = Path('/proc/cpuinfo').read_text() if Path('/proc/cpuinfo').exists() else ''
+        fields = dict(re.findall(r'^(model name|CPU implementer|CPU part|CPU revision)\s*:\s*(.+)$',info,re.M))
+        model = fields.get('model name') or ' '.join(fields.values()) or platform.processor()
+    exe = {k:(directory/(k+'_tests'+('.exe' if os.name=='nt' else ''))).resolve() for k in PORTABLE}
+    def digests():
+        return {k:hashlib.sha256(path.read_bytes()).hexdigest() for k,path in exe.items()}
+    binaries, source = digests(), portable_source()
+    samples = [[subprocess.run([str(path),'--benchmark'],check=True,text=True,capture_output=True,
+                               timeout=120).stdout.strip() for path in exe.values()] for _ in range(repeats)]
+    require(binaries==digests() and source==portable_source(), 'benchmark inputs changed during collection')
+    core = cpu_rows(samples[0][0])[0]
+    host = {k:core[k] for k in ('platform','arch','logical')}
+    host.update(model=model,system=platform.release(),compiler=toolchain)
+    result = dict(schema='fuya.portable.1',revision=os.environ.get('GITHUB_SHA','local'),
+                  host=host,source=source,binaries=binaries,samples=samples)
+    result['medians'] = portable_medians(result)
+    return result
+
+
+def host_key(d):
+    return tuple(d['host'][k] for k in ('platform','arch','model','logical','system','compiler'))
+
+
+def fleet(reports, hosted=False):
+    """Validate the matrix without averaging different CPU families together."""
+    rows = []
+    hosts = set()
+    for report in reports:
+        medians = portable_medians(report)
+        require(report.get('medians',medians)==medians, 'inconsistent CPU summary')
+        key = host_key(report)
+        require(key not in hosts, 'duplicate host configuration')
+        hosts.add(key)
+        rows.append(dict(report,medians=medians))
+    require(rows and len({(r['revision'],r['source'],len(r['samples'])) for r in rows})==1,
+            'missing runs or mixed revisions, sources or trial counts')
+    if hosted:
+        expected = {('windows','x64'),('linux','x64'),('linux','arm64')}
+        require(len(rows)==3 and {h[:2] for h in hosts}==expected and
+                re.fullmatch('[0-9a-f]{40}',rows[0]['revision']), 'incomplete hosted coverage')
+    return dict(schema='fuya.fleet.1',reports=sorted(rows,key=host_key))
+
+
+def compare_fleet(current, reference):
+    require(reference['schema']==current['schema']=='fuya.fleet.1', 'unsupported CPU matrix')
+    prior = fleet(reference['reports'])['reports']
+    now = fleet(current['reports'])['reports']
+    require([host_key(r) for r in now]==[host_key(r) for r in prior] and
+            len(now[0]['samples'])==len(prior[0]['samples']), 'CPU, compiler, OS or trial count changed')
+    issues = []
+    for a,b in zip(now,prior):
+        require([r['workers'] for r in cpu_rows(a['samples'][0][0])]==
+                [r['workers'] for r in cpu_rows(b['samples'][0][0])], 'worker count changed')
+        for name,cost in a['medians'].items():
+            for k in ('median_ms','p99_ms'):
+                baseline = b['medians'][name][k]
+                if cost[k]>baseline*1.20:
+                    issues.append(f"{host_key(a)[:2]} {name} {k}: {baseline} -> {cost[k]}")
+    return issues
+
+
 def gpu(reports):
     buckets = {}
     protocol = None
@@ -292,6 +423,7 @@ class FrameWork:
         self.record5 = self.physics4 = self.pending_frames = self.calls = self.pending = 0
         self.previous = None
         self.pace = 0.
+        self.wake = None
         self.run = 0
 
     def add(self, row):
@@ -307,6 +439,16 @@ class FrameWork:
         require(submit <= record+.00001, 'queue submission is nested in recording')
         require(scopes >= 0 and not (scopes and int(row['native_only'])), 'native frame touched D3D11 state')
         require(pending in (0,1,2) and (not pending or int(row['ticks'])>0), 'unbounded tick backlog')
+        if 'pace_target_ms' in row:
+            target = number(float(row['pace_target_ms']))
+            require(target <= 2.5 and (not pace or target), 'unexpected pacing request')
+            if self.wake is None:
+                self.wake = dict(requests=0,over1ms=0,maxLateMs=0.)
+            if target:
+                late = max(0.,pace-target)
+                self.wake['requests'] += 1
+                self.wake['over1ms'] += int(late>1)
+                self.wake['maxLateMs'] = max(self.wake['maxLateMs'],late)
         self.pace += pace
         self.pending = pending
         self.pending_frames += int(pending > 0)
@@ -345,10 +487,31 @@ class FrameWork:
                 require(value==int(totals[key]), 'summary mismatch: '+key)
         return dict(chains=self.chains,recordThenPhysics=self.record_physics,drawAfterWait=self.after_wait,
                     record5=self.record5,physics4=self.physics4,pendingFrames=self.pending_frames,
-                    pending=self.pending,paceMs=self.pace,sceneSubmits=self.calls if 'scene_submits' in totals else None,
+                    pending=self.pending,paceMs=self.pace,wake=self.wake,sceneSubmits=self.calls if 'scene_submits' in totals else None,
                     maxSubmitMs=self.max_submit if 'scene_submits' in totals else None,
                     startup=dict(firstMs=self.first,firstTenMs=self.ten,
                                  waitMs=self.startup_wait if 'startup_wait_ms' in totals else None))
+
+
+def queue_intervals(row, start, prior_end, hz):
+    """Calibrated GPU marker vs first DIRECT call. None denotes missing evidence."""
+    names = ('qpc_submit','qpc_return','qpc_signal')
+    if not any(k in row for k in names):
+        return None
+    require(all(k in row for k in names), 'incomplete queue markers')
+    enter, leave, signal = (int(row[k]) for k in names)
+    if not (enter or leave or signal) and not int(row.get('native_timing',0)):
+        return None
+    require(hz>0 and int(row['scene_submits'])>0 and
+            0 < int(row['qpc_record']) <= enter <= leave <= int(row['qpc_present'])
+            <= signal <= int(row['qpc_end']), 'unordered queue markers')
+    # The GPU can begin before ExecuteCommandLists returns. Never infer
+    # negative latency or extrapolate an unobserved previous interval.
+    post = max(0,start-leave)
+    preceding = min(post,max(0,prior_end-leave)) if prior_end else None
+    return dict(firstCallMs=(leave-enter)*1000/hz, postReturnMs=post*1000/hz,
+                previousMs=preceding*1000/hz if preceding is not None else None,
+                gapMs=(post-preceding)*1000/hz if preceding is not None else None)
 
 
 def capture(path):
@@ -366,6 +529,7 @@ def capture(path):
     deadline, levels, controls = Counter(), Counter(), {}
     stages = FrameWork()
     recent, peaks = {}, []
+    calls, queue, worst = {}, Counter(), []
     hz = int(totals['qpc_freq'])
     require(hz > 0, 'QPC unavailable')
     with (path/'frames.csv').open(encoding='utf-8-sig') as file, (path/'gpu.csv').open(encoding='utf-8-sig') as query:
@@ -376,6 +540,10 @@ def capture(path):
             require(n == int(f['frame']) and int(f['cold']) == (n==1), 'frame gap')
             require(not prior or int(f['qpc_begin'])==prior, 'clock gap')
             prior = int(f['qpc_end'])
+            if 'qpc_submit' in f or 'qpc_signal' in f or 'qpc_return' in f:
+                if queue_intervals(f,0,None,hz) is not None:
+                    queue['marked'] += 1
+                    calls[n] = f
             while result and int(result['observed_frame'])<=n:
                 key = int(result['frame'])
                 require(key < n and key not in recent and int(result['observed_frame'])==n, 'query ordering')
@@ -384,9 +552,25 @@ def capture(path):
                     if int(result['gpu_start_qpc']) and int(result['gpu_end_qpc']) >= int(result['gpu_start_qpc']):
                         stats['calibrated'] += 1
                         recent[key]=result
+                        if key in calls:
+                            prev=recent.get(key-1)
+                            same=prev and prev['calibration_qpc']==result['calibration_qpc']
+                            end=int(prev['gpu_end_qpc']) if same else None
+                            delta=queue_intervals(calls.pop(key),int(result['gpu_start_qpc']),end,hz)
+                            result['intervals']=delta
+                            queue['matched']+=1
+                            if end:
+                                queue['adjacent']+=1
+                                gap=delta['gapMs']
+                                if gap>1000/60:
+                                    queue['overBudget']+=1
+                                heapq.heappush(worst,(gap,key,delta))
+                                if len(worst)>12:
+                                    heapq.heappop(worst)
                 result = next(queries,None)
             if n%32 == 0:
                 recent={k:v for k,v in recent.items() if k>=n-32}
+                calls={k:v for k,v in calls.items() if k>=n-32}
             for field in fields:
                 value = int(f[field])
                 require(value>=0, 'negative counter')
@@ -431,6 +615,8 @@ def capture(path):
             entry = dict(frame=n, source=src, wallMs=wall, waitMs=(b-a)*1000/hz, startQpc=a, endQpc=b,
                          gpuMs=float(data['gpu_ms']), beforeMs=values[0], overlapMs=values[1],
                          afterMs=values[2], calibrationQpc=int(data['calibration_qpc']))
+            if 'intervals' in data:
+                entry['queue']=data['intervals']
             heapq.heappush(peaks, (b-a, n, entry))
             if len(peaks)>12:
                 heapq.heappop(peaks)
@@ -453,7 +639,16 @@ def capture(path):
     if (path/'memory.csv').exists():
         with (path/'memory.csv').open(encoding='utf-8-sig') as file:
             memory=memory_windows(csv.DictReader(file))
-    return dict(schema='fuya.wait.1', frames=n, counters=sums, active=hot, stats=stats, memory=memory,
+    if queue:
+        require(queue['matched']==stats['calibrated'] and queue['marked']==n,'queue coverage')
+        # Missing readbacks at shutdown and calibration boundaries provide
+        # no evidence of the gap. Never count these frames as zero-delay.
+        queue['available']=bool(queue['adjacent'])
+        queue['unmatched']=queue['marked']-queue['matched']
+        queue['adjacentCoverage']=queue['adjacent']/max(1,n-1)
+        queue['overBudget']=queue.get('overBudget',0) if queue['adjacent'] else None
+    return dict(schema='fuya.wait.1', frames=n,
+                queue=dict(**queue,largest=[dict(frame=i,**v) for _,i,v in sorted(worst,reverse=True)]) if queue else None, counters=sums, active=hot, stats=stats, memory=memory,
                 deadline=deadline, levels=levels, controls=controls, stages=stages.finish(totals),
                 longest=longest, nodes=nodes)
 
@@ -484,7 +679,7 @@ def trace_window(path, target, out):
     first = int(rows[0]['qpc_begin'])
     def us(dt):
         return dt*1000000/hz
-    for tid,name in enumerate(['Frame','CPU stages','Admission','GPU clock','Node utilisation'],1):
+    for tid,name in enumerate(['Frame','CPU stages','Admission','GPU clock','Node utilisation','DIRECT submission','After CPU return','GPU marker gap'],1):
         events.append(dict(ph='M',pid=1,tid=tid,name='thread_name',args=dict(name=name)))
     def span(tid,name,a,b,**args):
         if a>0 and b>a:
@@ -499,17 +694,31 @@ def trace_window(path, target, out):
              drawCalls=int(r['draws']),triangles=int(r['triangles']),reload=int(r['reload']))
         for a,b,label in zip(pts,pts[1:],('Trace / loop','Input','Streaming','Update','Begin','Record','Present')):
             span(2,label,a,b,frame=n)
+        if 'qpc_submit' in r:
+            span(6,'First ExecuteCommandLists',int(r['qpc_submit']),int(r['qpc_return']),frame=n)
+            span(6,'Tail and signal',int(r['qpc_present']),int(r['qpc_signal']),frame=n)
         if int(r['fence_reason']):
             span(3,'Wait for '+r['fence_source'],int(r['wait_start_qpc']),int(r['wait_end_qpc']),
                  frame=n,source=int(r['fence_source']))
     require(found,'target frame not in capture')
     previous=0
+    submitted={int(r['frame']):r for r in rows}
+    previous_gpu=None
     for r in window(sources[1]):
         if int(r['status'])!=2:
             continue
         span(4,'GPU '+r['frame'],int(r['gpu_start_qpc']),int(r['gpu_end_qpc']),
              opaqueMs=float(r['solid_ms']),shadowMs=float(r['shadow_ms']),
              foliageMs=float(r['foliage_ms']),postMs=float(r['post_ms']))
+        n=int(r['frame'])
+        if n in submitted and 'qpc_return' in submitted[n] and int(r['gpu_start_qpc']):
+            leave=int(submitted[n]['qpc_return'])
+            start=int(r['gpu_start_qpc'])
+            span(7,'Return to first GPU marker',leave,start,frame=n)
+            if (previous_gpu and int(previous_gpu['frame'])==n-1 and
+                    previous_gpu['calibration_qpc']==r['calibration_qpc'] and int(previous_gpu['gpu_end_qpc'])):
+                span(8,'After previous GPU marker and return',max(leave,int(previous_gpu['gpu_end_qpc'])),start,frame=n)
+        previous_gpu=r
         stamp=int(r.get('health_end_qpc',0))
         if stamp>=first and stamp>previous and int(r['app_node'])>=0:
             events.append(dict(ph='C',pid=1,tid=5,ts=us(stamp-first),name='Node '+r['app_node'],
@@ -523,6 +732,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--out',type=Path,required=True)
     ap.add_argument('--cpu',type=Path)
+    ap.add_argument('--suite',type=Path,help='Directory of the three Release portable test executables')
+    ap.add_argument('--fleet',type=Path,nargs='+',help='Validate and combine CPU suite JSON files')
+    ap.add_argument('--hosted',action='store_true',help='Require Linux x64/ARM64 and Windows x64')
     ap.add_argument('--frames',type=Path)
     ap.add_argument('--around',type=int,help='Export a Perfetto-compatible JSON window around this frame')
     ap.add_argument('--repeat',type=int,choices=range(1,16),default=3)
@@ -533,7 +745,9 @@ def main():
     ap.add_argument('--strict60',action='store_true')
     a = ap.parse_args()
     require(bool(a.inventory)==bool(a.recommend), 'recommendation requires a live device inventory')
-    require(sum(map(bool,(a.cpu,a.frames,a.gpu,a.recommend)))==1 and (a.gpu or not (a.reference or a.strict60)),
+    require((not a.hosted or a.fleet) and (not a.strict60 or a.gpu) and
+            (not a.reference or a.gpu or a.fleet) and
+            sum(map(bool,(a.cpu,a.frames,a.gpu,a.recommend,a.suite,a.fleet)))==1,
             'select one benchmark')
     issues = []
     if a.around is not None:
@@ -547,6 +761,20 @@ def main():
     elif a.frames:
         result = capture(a.frames)
         print('Frames',result['frames'],'counters',dict(result['stats']))
+    elif a.suite:
+        result = suite(a.suite,a.repeat)
+    elif a.fleet:
+        require(a.out.resolve() not in [v.resolve() for v in a.fleet], 'never replace inputs')
+        result = fleet((json.loads(v.read_text(encoding='utf-8-sig')) for v in a.fleet),a.hosted)
+        if a.hosted:
+            first = result['reports'][0]
+            require(first['source']==portable_source() and
+                    first['revision']==os.environ.get('GITHUB_SHA',first['revision']),
+                    'reports do not match this checkout')
+        if a.reference:
+            require(a.reference.resolve()!=a.out.resolve(), 'never replace the reference')
+            issues = compare_fleet(result,json.loads(a.reference.read_text(encoding='utf-8-sig')))
+        result['issues'] = issues
     elif a.cpu:
         result = cpu(a.cpu,a.repeat)
     else:
@@ -562,6 +790,17 @@ def main():
         result['issues'] = issues
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    if a.fleet:
+        lines = ['### Fuya CPU workloads · Release, milliseconds per measured batch',
+                 '|OS / ISA|Case|Trials|Median|P99|','|---|---|---:|---:|---:|']
+        for r in result['reports']:
+            for case,t in r['medians'].items():
+                label = ' / '.join(host_key(r)[:2])
+                lines.append(f"|{label}|{case}|{len(r['samples'])}|{t['median_ms']:.3f}|{t['p99_ms']:.3f}|")
+        print('\n'.join(lines))
+        if os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+                print('\n'.join(lines),file=f)
     if a.cpu and os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
             print('### Fuya scheduling · median of',a.repeat,'runs',file=f)

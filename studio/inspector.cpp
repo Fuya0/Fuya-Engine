@@ -710,7 +710,7 @@ void flightStep(App& app,const FirstFlight& flight,int step,int choice){
     auto& session=app.s;
     auto& p=session.project;
     const int needed=step==0?1:step==1?3-flight.crystals:step==2?5:0;
-    if(p.entities.size()+needed>4096){session.say(L"当前场景的对象数量已达上限",true);return;}
+    if(needed>0&&!session.canAddEntities(std::size_t(needed)))return;
     constexpr const char* edits[]{"添加玩家飞船","布置星核","布置危险物","设置收集目标与生命值"};
     session.mark(edits[step]);
     app.stopPreview();app.extras.clear();app.stale=true;app.treeQuery.clear();

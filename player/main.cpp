@@ -139,38 +139,6 @@ public:
     ~FramePriority(){active(false);}
 };
 
-// Short process-local sleeps can split a long idle interval. Never spin,
-// change the machine's timer resolution or make resource reuse timer-based.
-class InputPacer {
-    HANDLE timer_{};
-    double previous_{};
-public:
-    InputPacer(){
-#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-        timer_=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                      SYNCHRONIZE|TIMER_MODIFY_STATE);
-#endif
-    }
-    InputPacer(const InputPacer&)=delete;
-    InputPacer& operator=(const InputPacer&)=delete;
-    ~InputPacer(){if(timer_)CloseHandle(timer_);}
-    double wait(const FramePacing& last,double renderMs,int pending){
-        using Timer=std::chrono::steady_clock;
-        const auto part=last.beforeInputMs(previous_,renderMs,pending);
-        previous_=0;
-        if(!timer_||part==0)return 0;
-        LARGE_INTEGER due{};
-        due.QuadPart=-static_cast<LONGLONG>(10000*part);
-        const auto start=Timer::now();
-        if(!SetWaitableTimer(timer_,&due,0,nullptr,nullptr,FALSE))return 0;
-        const auto result=MsgWaitForMultipleObjectsEx(1,&timer_,4,QS_INPUT|QS_POSTMESSAGE,MWMO_INPUTAVAILABLE);
-        const auto elapsed=std::chrono::duration<double,std::milli>(Timer::now()-start).count();
-        if(result==WAIT_OBJECT_0)previous_=std::min(part,elapsed);
-        else CancelWaitableTimer(timer_);
-        return elapsed;
-    }
-};
-
 struct Options {
     bool replay{},smoke{},invalid{};
     bool compare{},walk{},adaptiveWalk{},poolWalk{};
@@ -989,7 +957,7 @@ struct RuntimeTrace {
     std::unique_ptr<Stage> incoming;
     bool swapped{},started{};
     double elapsed{},dropped{},lastDropped{},waitBefore{},loadMs{};
-    double startupWaitMs{},firstTenMs{},queueSubmitMs{},paceMs{};
+    double startupWaitMs{},firstTenMs{},queueSubmitMs{},paceMs{},paceTargetMs{};
     std::uint64_t debtFrames{},sceneSubmits{};
     unsigned prepared{};
     SIZE_T privateBytes{},workingBytes{};
@@ -1029,7 +997,7 @@ struct RuntimeTrace {
                 "fence_target,fence_before,fence_after,fence_source,fence_deferrals,fence_progress,fence_reason,fence_max_gap_ms,fence_overshoots,bridge_lists,prepass_draws,prepass_triangles,"
                 "native_output,native_timing,bridge_targets,bridge_flushes,adapter_index,task_active,task_pending,"
                 "helpers,assists,assist_denied,assist_yields,local_slices,"
-                "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,wait_start_qpc,wait_end_qpc,direct_fields,direct_field_bytes,gpu_shared,other_gpu_pct,adaptive,scale_changes,scale_undo,queue_limit,startup_wait_ms,queue_submit_ms,scene_submits,bridge_scopes,pending_tick,pace_ms\n";
+                "native_only,native_hud_draws,native_hud_items,native_hud_bytes,native_hud_labels,copy_batches,copy_regions,copy_waits,copy_bytes,gpu_segments,native_mesh_uploads,field_reuse,native_texture_uploads,mip_draws,wait_start_qpc,wait_end_qpc,direct_fields,direct_field_bytes,gpu_shared,other_gpu_pct,adaptive,scale_changes,scale_undo,queue_limit,startup_wait_ms,queue_submit_ms,scene_submits,bridge_scopes,pending_tick,pace_ms,qpc_submit,qpc_return,qpc_signal,pace_target_ms,swap_buffers\n";
         gpu<<"frame,observed_frame,status,gpu_ms,spatial_ms,prepare_ms,shadow_ms,opaque_ms,post_ms,"
              "gpu_busy_pct,gpu_clock_mhz,gpu_temp_c,local_used_mib,local_budget_mib,solid_ms,visibility_ms,foliage_ms,overlay_ms,gpu_process_pct,gpu_age_ms,health_sample,gpu_start_qpc,gpu_end_qpc,calibration_qpc,ui_ms,health_start_qpc,health_end_qpc,app_node,node_busy_pct,node_process_pct,node_switches,app_switches\n";
     }
@@ -1249,7 +1217,8 @@ struct RuntimeTrace {
               <<pacing.directFields<<','<<pacing.directFieldBytes<<','<<unsigned(pacing.sharedGpu)<<','
               <<pacing.externalGpuPct<<','<<unsigned(adaptive)<<','<<policy.changes<<','<<policy.ineffective
               <<','<<pacing.limit<<','<<(count==1?startupWaitMs:0.)<<','<<pacing.queueSubmitMs
-              <<','<<pacing.sceneSubmits<<','<<pacing.bridgeScopes<<','<<clock.pending()<<','<<paceMs<<'\n';
+              <<','<<pacing.sceneSubmits<<','<<pacing.bridgeScopes<<','<<clock.pending()<<','<<paceMs
+              <<','<<pacing.firstSubmitQpc<<','<<pacing.firstReturnQpc<<','<<pacing.signalQpc<<','<<paceTargetMs<<','<<pacing.swapBuffers<<'\n';
         if(sample||count%128==0||elapsed>=requested)
             log.push(std::move(frames).str(),std::move(gpu).str(),load.takeRuntimeRows(),std::move(memory).str(),std::move(stalls).str());
         previous=end;
@@ -1475,7 +1444,6 @@ int run(HINSTANCE instance, const Options& options) {
 #endif
     int frame = 0;
     FramePriority scheduling;
-    InputPacer pacer;
     double lastRenderCpuMs{};
     bool interactive=!smoke;
 #if FUYA_TEST_ROUTES
@@ -1488,9 +1456,10 @@ int run(HINSTANCE instance, const Options& options) {
 #endif
         const bool pace=interactive&&presented&&!window.paused&&!window.minimized&&!menu.open&&
                         !album&&game.world().space.enabled&&(smoke||GetForegroundWindow()==window.handle);
-        [[maybe_unused]] const double pacedMs=pace?pacer.wait(canvas.framePacing(),lastRenderCpuMs,clock.pending()):0.;
+        double requestedMs=0;
+        [[maybe_unused]] const double pacedMs=pace?canvas.paceInput(lastRenderCpuMs,clock.pending(),requestedMs):0.;
 #if FUYA_TEST_ROUTES
-        if(trace)trace->paceMs=pacedMs;
+        if(trace){trace->paceMs=pacedMs;trace->paceTargetMs=requestedMs;}
 #endif
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {

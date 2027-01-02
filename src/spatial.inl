@@ -3181,15 +3181,32 @@ struct Recorder {
         const auto& s=target.size;
         auto screen=[&](const char* ps,UINT out,UINT w,UINT h,std::initializer_list<UINT> inputs,bool z=false){
             const bool swap=out==Count;
+            // All these transitions precede the same fullscreen draw. Keep
+            // their order while handing the driver one contiguous packet.
+            D3D12_RESOURCE_BARRIER batch[8]{};
+            UINT used=0;
+            auto transition=[&](Resource* image,State prior,State next){
+                if(prior==next)return;
+                if(used==std::size(batch)){
+                    cmd->ResourceBarrier(used,batch);
+                    used=0;
+                }
+                batch[used++].Transition={image,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,prior,next};
+            };
+            auto move=[&](UINT index,State next){
+                transition(target.textures[index].Get(),target.states[index],next);
+                target.states[index]=next;
+            };
             UINT tableBase=table(),idx=0;
             for(auto i:inputs){
-                if(i!=Count){target.to(cmd,i,read);view(tableBase+idx,i);}
+                if(i!=Count){move(i,read);view(tableBase+idx,i);}
                 ++idx;
             }
-            if(swap)barrier(cmd,dx.active->target12.Get(),common,rt);
-            else target.to(cmd,out,rt);
+            if(swap)transition(dx.active->target12.Get(),common,rt);
+            else move(out,rt);
             D3D12_CPU_DESCRIPTOR_HANDLE color[]{swap?dx.active->rtv:target.targets.at(out),target.targets.at(Depth0+history.next)};
-            if(z)target.to(cmd,Depth0+history.next,rt);
+            if(z)move(Depth0+history.next,rt);
+            if(used)cmd->ResourceBarrier(used,batch);
             cmd->OMSetRenderTargets(z?2:1,color,FALSE,nullptr);
             viewport(w,h);program("temporalVertex",ps,Programs::Screen,tableBase);
             cmd->DrawInstanced(3,1,0,0);++draws;++triangles;
@@ -3558,7 +3575,10 @@ class Renderer {
                     ground?"terrainSinglePS":batch->onlyImported?
                     (m->plain?(mask?"propMaskPS":"propSolidPS"):(mask?"modelMaskPS":"modelSolidPS")):
                     mask?"worldPS":m==glow?"auraPS":"solidPS";
-                const UINT table=descriptors(&sec,shadow,m->skin,gpuDraw);
+                // shadowVS deforms positions using only instance data and
+                // bones. Only flux and cutout pixel shaders need the maps.
+                const bool maps=RenderLoad::needsMaps(shadow,mask,size.flux);
+                const UINT table=descriptors(maps?&sec:nullptr,shadow,m->skin,gpuDraw);
                 r.program(shadow?"shadowVS":"worldVS",pixel,
                     ground&&!shadow&&plan.taa?Programs::Aniso:Programs::World,table,m->skin,gpuDraw);
                 auto count=sec.count?sec.count:m->vertices;

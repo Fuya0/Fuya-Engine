@@ -135,6 +135,21 @@ bool adventureProject(const Project& p) {
     return adventure(p)||std::any_of(p.scenes.begin(),p.scenes.end(),adventure);
 }
 
+// The slot may refer to another level in this project. Check the saved
+// scene's identity before either restoring or replacing a slot. Reuse the
+// stamp already computed for an autosave of the same (possibly large) map.
+const Scene* readSlotScene(std::istream& in,SlotFormat format,const Project& project,
+                           const Scene* current=nullptr,unsigned currentStamp=0){
+    int id{};unsigned stamp{};
+    if(!(in>>id>>stamp))return nullptr;
+    auto* scene=project.scene(id);
+    if(!scene||stamp!=(scene==current?currentStamp:levelStamp(project,*scene)))return nullptr;
+    if(format==SlotFormat::Scripts)return adventureProject(project)?nullptr:scene;
+    if(!scene->space.adventure||scene->space.coordinates.enabled!=(format==SlotFormat::Adventure3))
+        return nullptr;
+    return scene;
+}
+
 const char* manualSlot(const Project& p) {
     return adventureProject(p)?"manual.sav":"scripts.sav";
 }
@@ -160,6 +175,20 @@ bool readScripts(std::istream& in,const Project& project,ScriptBank& bank,std::s
     }
     return true;
 }
+// Match the project's ±1,000,000 authored range. Streaming can move
+// non-player objects further away horizontally, but a floating-origin
+// player must remain close to the current local origin. Never publish
+// a pose the loader would reject.
+bool checkpointPose(const World& w,const Object3D& o){
+    const auto& space=w.space;
+    const auto horizontal=[&](float value){
+        return space.terrain.endless?std::abs(value)<1e8f:std::abs(value)<=1e6f;
+    };
+    if(!horizontal(o.pos.x)||!horizontal(o.pos.z)||!(std::abs(o.pos.y)<=1e6f)||
+       !(std::abs(o.rotation.y)<1e7f))return false;
+    return o.id!=w.expedition.player||(o.visible&&o.pos.y>space.fall&&
+        (!space.coordinates.enabled||std::max(std::abs(o.pos.x),std::abs(o.pos.z))<=4096));
+}
 bool stored(Role3D r){
     return r==Role3D::Player||r==Role3D::Enemy||r==Role3D::Crate||r==Role3D::Pickup||r==Role3D::Heal;
 }
@@ -177,7 +206,8 @@ bool Game::saveSlot(const fs::path& file,std::string& error) const{
     if(!scriptsOnly&&(!f.player||w.lives<=0)){error="请在可操作的冒险区域存档";return false;}
     try{
         std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(9);
-        out<<w.sceneId<<' '<<levelStamp(*ctx.project,*ctx.scene);
+        const auto stamp=levelStamp(*ctx.project,*ctx.scene);
+        out<<w.sceneId<<' '<<stamp;
         if(scriptsOnly)out<<'\n';
         else{
             out<<' '<<w.score<<' '<<w.totalScore<<' '<<w.time<<' '<<w.totalTime
@@ -188,8 +218,10 @@ bool Game::saveSlot(const fs::path& file,std::string& error) const{
             if(w.space.coordinates.enabled)
                 out<<std::setprecision(17)<<w.space.terrain.offsetX<<' '<<w.space.terrain.offsetZ<<' '<<w.space.shifts<<'\n'<<std::setprecision(9);
             for(auto& a:f.actors)out<<a.id<<' '<<a.hp<<' '<<a.yaw<<'\n';
-            for(auto& o:w.space.objects)if(stored(o.role))
+            for(auto& o:w.space.objects)if(stored(o.role)){
+                if(!checkpointPose(w,o)){error="对象位置超出存档范围，已保留旧进度";return false;}
                 out<<o.id<<' '<<o.visible<<' '<<o.pos.x<<' '<<o.pos.y<<' '<<o.pos.z<<' '<<o.rotation.y<<'\n';
+            }
         }
         ScriptBank bank;
         if(!impl_->collect(bank,error))return false;
@@ -204,8 +236,15 @@ bool Game::saveSlot(const fs::path& file,std::string& error) const{
         if(!file.parent_path().empty())fs::create_directories(file.parent_path());
         SlotEnvelope prior;
         if(!inspectSlot(file,prior,error,true))return false;
-        if(prior.format!=SlotFormat::Missing&&scriptsOnly!=(prior.format==SlotFormat::Scripts)){
-            error="存档类型不同，请另存进度";return false;
+        if(prior.format!=SlotFormat::Missing){
+            // Only the two leading numbers are needed. Do not construct a
+            // second runtime or run any user scripts during an autosave.
+            std::istringstream header(prior.bytes.substr(prior.payload,64));
+            header.imbue(std::locale::classic());
+            if(!readSlotScene(header,prior.format,*ctx.project,ctx.scene,stamp)){
+                error="原存档与当前工程或关卡版本不匹配，请先备份并移走原存档";
+                return false;
+            }
         }
         if(prior.format==SlotFormat::Adventure1&&!retainOldSlot(file,prior,error))return false;
         std::string data=scriptsOnly?"FUYA-LUA-1 ":w.space.coordinates.enabled?"FUYA-SAVE-3 ":"FUYA-SAVE-2 ";
@@ -226,13 +265,12 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
         auto body=saved.bytes.substr(saved.payload);
         std::istringstream in(body);in.imbue(std::locale::classic());
         auto p=impl_->ctx.project;
-        int scene{};unsigned stamp{};
-        if(!(in>>scene>>stamp))return false;
-        auto* s=p->scene(scene);if(!s||stamp!=levelStamp(*p,*s))return false;
+        auto* s=readSlotScene(in,saved.format,*p);
+        if(!s)return false;
         auto candidate=std::make_unique<Impl>();std::string reason;
         if(scriptsOnly){
             ScriptBank bank;
-            if(adventureProject(*p)||!readScripts(in,*p,bank,error)||bank.empty())return false;
+            if(!readScripts(in,*p,bank,error)||bank.empty())return false;
             in>>std::ws;if(!in.eof())return false;
             // For 2D and non-adventure 3D restore the scene from authored data
             // plus script state. No transient physics or arbitrary VM globals.
@@ -241,7 +279,6 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
             notice.notice="脚本状态已恢复";notice.noticeTime=2;
             impl_->shutdown();impl_=std::move(candidate);error.clear();return true;
         }
-        if(!s->space.adventure||s->space.coordinates.enabled!=floating)return false;
         if(!candidate->prepare(p,*s,nullptr,nullptr,reason,nullptr,true))return false;
         auto& w=candidate->ctx.world;auto& j=w.journal;auto& f=w.expedition;
         if(!f.player||!(in>>w.score>>w.totalScore>>w.time>>w.totalTime>>f.heading>>f.pitch>>f.checkpoint
@@ -278,9 +315,7 @@ bool Game::loadSlot(const fs::path& file,std::string& error){
         for(auto& o:w.space.objects)if(stored(o.role)){
             int id{};
             if(!(in>>id>>o.visible>>o.pos.x>>o.pos.y>>o.pos.z>>o.rotation.y)||id!=o.id||
-                !(std::abs(o.pos.x)<(w.space.terrain.endless?1e8f:1e5f)&&std::abs(o.pos.y)<1e5f&&std::abs(o.pos.z)<(w.space.terrain.endless?1e8f:1e5f)&&std::abs(o.rotation.y)<1e7f))return false;
-            if(o.id==f.player&&(!o.visible||o.pos.y<=w.space.fall||
-                (floating&&std::max(std::abs(o.pos.x),std::abs(o.pos.z))>4096)))return false;
+               !checkpointPose(w,o))return false;
         }
         // Snap defeated actors to the end of their death animation. Saves
         // can be triggered on the lethal hit, before the visual fade completes.
@@ -316,7 +351,7 @@ void Game::updateSave(bool automatic){
     std::string error;
     if(saveSlot(saves_/(automatic?"journey.sav":manualSlot(*impl_->ctx.project)),error)){
         if(automatic){j.available=true;return;}
-        j.notice=world().expedition.player?"手动存档已写入    F3 读取":"脚本状态已写入    F3 读取";
+        j.notice=world().expedition.player?"手动存档已写入":"脚本状态已写入";
     }else j.notice=error;
     j.noticeTime=2.3f;
 }
